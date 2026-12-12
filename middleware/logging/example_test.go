@@ -2,6 +2,7 @@ package logging_test
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -81,4 +82,29 @@ func ExampleWithEnrichLogs() {
 	mux.ServeHTTP(httptest.NewRecorder(), req)
 	// Output:
 	// level=INFO msg="loading user" req=abc user=u-7 method=GET route=/users/{id}
+}
+
+// ExampleWithStats counts the request loggers that were built: a request that logs nothing builds none.
+func ExampleWithStats() {
+	var stats logging.Stats
+
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("example", "1.0.0"))
+	api.UseMiddleware(logging.New(logging.WithLogger(slog.New(slog.DiscardHandler)), logging.WithStats(&stats)))
+	huma.Get(api, "/quiet", func(context.Context, *struct{}) (*struct{}, error) { return &struct{}{}, nil })
+	huma.Get(api, "/noisy", func(ctx context.Context, _ *struct{}) (*struct{}, error) {
+		logging.FromContext(ctx).InfoContext(ctx, "hello")
+
+		return &struct{}{}, nil
+	})
+
+	for _, path := range []string{"/quiet", "/noisy", "/noisy"} {
+		mux.ServeHTTP(
+			httptest.NewRecorder(),
+			httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, http.NoBody),
+		)
+	}
+	fmt.Println("loggers built:", stats.LoggersBuilt())
+	// Output:
+	// loggers built: 2
 }

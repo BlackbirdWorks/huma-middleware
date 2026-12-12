@@ -3,6 +3,7 @@ package logging
 import (
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/danielgtaylor/huma/v2"
 )
@@ -50,6 +51,7 @@ type Option func(*config)
 
 type config struct {
 	logger    *slog.Logger
+	stats     *Stats
 	fields    Fields
 	requestID string
 	// idKey is requestID in the canonical form of header keys, so that looking it up does not allocate.
@@ -94,6 +96,25 @@ func WithRequestIDHeader(name string) Option { return func(c *config) { c.reques
 // WithoutRequestAttrs stops the request logger from carrying the built-in request attributes (method, route,
 // operation ID, request and trace IDs).
 func WithoutRequestAttrs() Option { return func(c *config) { c.noRequestA = true } }
+
+// Stats counts what the request logging middleware built. The zero value is ready to use and it is safe for
+// concurrent use. Give it to [New] or [Handler] with [WithStats]; one Stats can serve several middlewares.
+type Stats struct{ built atomic.Uint64 }
+
+// LoggersBuilt returns the number of request loggers built so far. A request builds its logger the first time
+// something asks for it ([FromContext], or an enricher of [WithEnrichLogs] or [WithRequestEnrichLogs]) and builds
+// none when nothing does, so the figure is the number of requests that paid for a logger. It is safe to call
+// while requests are served, for example from a metric collector.
+func (s *Stats) LoggersBuilt() uint64 { return s.built.Load() }
+
+// WithStats counts in s the request loggers that the middleware builds. A nil s counts nothing, which is also the
+// default and costs nothing. Counting adds one atomic increment per logger built and nothing to a request that
+// builds none.
+//
+// Enrichment defeats the lazy build: with [WithEnrichLogs] or [WithRequestEnrichLogs] the middleware builds the
+// logger of every request before the handler runs (an enricher is given the logger), so the counter then rises
+// by one per request, whether or not the request logs.
+func WithStats(s *Stats) Option { return func(c *config) { c.stats = s } }
 
 // WithEnrichLogs registers fn, called once per request, before next, with the request-scoped logger; the logger it
 // returns is stored in the context ([FromContext]) and used for the access log, so additions show on both. A nil fn

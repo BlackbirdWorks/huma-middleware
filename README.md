@@ -155,6 +155,39 @@ propagates) and `WithRequestEnrichLogs(fn)` for `Handler`. The enrich function s
 logging middleware runs; put authentication before it, or use `AddAttrs`. The cost is one allocation per request (the
 request state, which is also the context handed on) and the logger when it is first asked for.
 
+Count the loggers that were built with `logging.WithStats(&stats)` (a `logging.Stats`, safe for concurrent use):
+`stats.LoggersBuilt()` is the number of requests that asked for their logger, so a request that logs nothing is
+visible as no increase, and the figure can be exported as a metric. `WithEnrichLogs` and `WithRequestEnrichLogs` are
+given the logger, so with one of them the middleware builds it for every request and the counter rises by one per
+request.
+
+<!-- example: logging ExampleWithStats -->
+```go
+func ExampleWithStats() {
+	var stats logging.Stats
+
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("example", "1.0.0"))
+	api.UseMiddleware(logging.New(logging.WithLogger(slog.New(slog.DiscardHandler)), logging.WithStats(&stats)))
+	huma.Get(api, "/quiet", func(context.Context, *struct{}) (*struct{}, error) { return &struct{}{}, nil })
+	huma.Get(api, "/noisy", func(ctx context.Context, _ *struct{}) (*struct{}, error) {
+		logging.FromContext(ctx).InfoContext(ctx, "hello")
+
+		return &struct{}{}, nil
+	})
+
+	for _, path := range []string{"/quiet", "/noisy", "/noisy"} {
+		mux.ServeHTTP(
+			httptest.NewRecorder(),
+			httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, http.NoBody),
+		)
+	}
+	fmt.Println("loggers built:", stats.LoggersBuilt())
+	// Output:
+	// loggers built: 2
+}
+```
+
 ## accesslog
 
 One access log record per request, after the response, without allocating: no context value, no request copy, no

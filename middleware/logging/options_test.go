@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -405,6 +406,185 @@ func TestWithRequestIDHeader(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			runOption(t, tt)
+		})
+	}
+}
+
+// registerLogs registers GET /logs/{id}, whose handler asks for the request logger calls times (zero: never) and,
+// with attrs, only adds attributes to the request.
+func registerLogs(api huma.API, calls int, attrs bool) {
+	huma.Register(api, huma.Operation{
+		OperationID: "logs", Method: http.MethodGet, Path: "/logs/{id}",
+	}, func(ctx context.Context, _ *idIn) (*struct{}, error) {
+		if attrs {
+			logging.AddAttrs(ctx, slog.String("k", "v"))
+		}
+		for range calls {
+			logging.FromContext(ctx).InfoContext(ctx, msgHandler)
+		}
+
+		return &struct{}{}, nil
+	})
+}
+
+// statsRun serves n requests to a handler that asks for the logger calls times and returns the count.
+type statsRun struct {
+	enrich bool
+	attrs  bool
+	plain  bool
+	calls  int
+	n      int
+}
+
+func (r statsRun) do(t *testing.T, b builder) uint64 {
+	t.Helper()
+	l, _ := newLogger(slog.LevelDebug)
+	stats := &logging.Stats{}
+	opts := []logging.Option{logging.WithLogger(l), logging.WithStats(stats)}
+	var h http.Handler
+	if r.plain {
+		if r.enrich {
+			opts = append(
+				opts,
+				logging.WithRequestEnrichLogs(func(_ *http.Request, l *slog.Logger) *slog.Logger { return l }),
+			)
+		}
+		h = logging.Handler(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			for range r.calls {
+				logging.FromContext(req.Context()).InfoContext(req.Context(), msgHandler)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}), opts...)
+	} else {
+		var api huma.API
+		h, api = b(t)
+		if r.enrich {
+			opts = append(opts, logging.WithEnrichLogs(func(_ huma.Context, l *slog.Logger) *slog.Logger { return l }))
+		}
+		api.UseMiddleware(logging.New(opts...))
+		registerLogs(api, r.calls, r.attrs)
+	}
+	for range r.n {
+		serve(h, "/logs/1")
+	}
+
+	return stats.LoggersBuilt()
+}
+
+// runStatsRows runs one scenario on every adapter and on the plain handler form.
+func runStatsRows(t *testing.T, r statsRun, want uint64) {
+	t.Helper()
+	for name, b := range builders() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, want, r.do(t, b))
+		})
+	}
+	t.Run("handler", func(t *testing.T) {
+		t.Parallel()
+		p := r
+		p.plain = true
+		assert.Equal(t, want, p.do(t, nil))
+	})
+}
+
+// TestWithStats covers the count of the request loggers that were built.
+func TestWithStats(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		run  func(t *testing.T)
+		name string
+	}{
+		{name: "nothing logged", run: func(t *testing.T) { t.Helper(); runStatsRows(t, statsRun{n: 3}, 0) }},
+		{name: "attrs only", run: func(t *testing.T) { t.Helper(); runStatsRows(t, statsRun{n: 2, attrs: true}, 0) }},
+		{name: "one record", run: func(t *testing.T) { t.Helper(); runStatsRows(t, statsRun{n: 1, calls: 1}, 1) }},
+		{name: "many records", run: func(t *testing.T) { t.Helper(); runStatsRows(t, statsRun{n: 1, calls: 5}, 1) }},
+		{name: "two requests", run: func(t *testing.T) { t.Helper(); runStatsRows(t, statsRun{n: 2, calls: 2}, 2) }},
+		{name: "enricher builds every request", run: func(t *testing.T) {
+			t.Helper()
+			runStatsRows(t, statsRun{n: 3, enrich: true}, 3)
+		}},
+		{name: "enricher and records", run: func(t *testing.T) {
+			t.Helper()
+			runStatsRows(t, statsRun{n: 2, enrich: true, calls: 4}, 2)
+		}},
+		{name: "nil stats", run: runStatsNil},
+		{name: "given logger", run: runStatsContextLogger},
+		{name: "concurrent", run: runStatsConcurrent},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tt.run(t)
+		})
+	}
+}
+
+// runStatsNil checks that no Stats is the default and that a nil one is accepted.
+func runStatsNil(t *testing.T) {
+	t.Helper()
+	for _, opts := range [][]logging.Option{nil, {logging.WithStats(nil)}} {
+		l, buf := newLogger(slog.LevelDebug)
+		h, api := newAPI(t)
+		api.UseMiddleware(logging.New(append([]logging.Option{logging.WithLogger(l)}, opts...)...))
+		registerLogs(api, 1, false)
+		serve(h, "/logs/1")
+		assert.NotNil(t, find(buf.lines(t), msgHandler))
+	}
+}
+
+// runStatsContextLogger checks that a logger given by NewContext is not built by the middleware.
+func runStatsContextLogger(t *testing.T) {
+	t.Helper()
+	l, _ := newLogger(slog.LevelDebug)
+	ctx := logging.NewContext(context.Background(), l)
+	assert.Same(t, l, logging.FromContext(ctx))
+}
+
+// runStatsConcurrent serves requests from many goroutines: the counter sums them.
+func runStatsConcurrent(t *testing.T) {
+	t.Helper()
+	const workers, each = 8, 25
+	l, _ := newLogger(slog.LevelDebug)
+	stats := &logging.Stats{}
+	h, api := newAPI(t)
+	api.UseMiddleware(logging.New(logging.WithLogger(l), logging.WithStats(stats)))
+	registerLogs(api, 2, false)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for range each {
+				serve(h, "/logs/1")
+			}
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, uint64(workers*each), stats.LoggersBuilt())
+}
+
+// TestStats_LoggersBuilt covers reading the counter.
+func TestStats_LoggersBuilt(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		calls int
+		want  uint64
+	}{
+		{name: "zero value", calls: -1, want: 0},
+		{name: "after a logging request", calls: 1, want: 1},
+		{name: "after a quiet request", calls: 0, want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if tt.calls < 0 {
+				assert.Equal(t, tt.want, (&logging.Stats{}).LoggersBuilt())
+
+				return
+			}
+			assert.Equal(t, tt.want, statsRun{n: 1, calls: tt.calls}.do(t, builders()["humago"]))
 		})
 	}
 }
