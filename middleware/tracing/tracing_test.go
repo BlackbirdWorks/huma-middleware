@@ -315,8 +315,9 @@ func runPooledViewsAreNeverShared(t *testing.T) {
 	}
 }
 
-// runViewsAreCleanAfterAPanic panics behind tracing and recovery with a request that carries a user agent and a parent
-// trace, then serves more requests: none of them shows anything of the panicked one.
+// runViewsAreCleanAfterAPanic panics through tracing, recovery being outside it so that the panic crosses tracing,
+// with a request that carries a user agent and a parent trace, then serves more requests: none shows anything of the
+// panicked one.
 func runViewsAreCleanAfterAPanic(t *testing.T) {
 	t.Helper()
 
@@ -326,8 +327,8 @@ func runViewsAreCleanAfterAPanic(t *testing.T) {
 	mux := http.NewServeMux()
 	api := humago.New(mux, huma.DefaultConfig("t", "1"))
 	api.UseMiddleware(
-		tracing.New(tracing.WithTracerProvider(tp), tracing.WithPropagators(propagation.TraceContext{})),
 		recovery.New(api, recovery.WithLogger(slog.New(slog.DiscardHandler))),
+		tracing.New(tracing.WithTracerProvider(tp), tracing.WithPropagators(propagation.TraceContext{})),
 	)
 	huma.Get(api, "/boom", func(context.Context, *struct{}) (*struct{}, error) { panic(panicMsg) })
 	huma.Get(api, "/ok", func(context.Context, *struct{}) (*struct{}, error) { return &struct{}{}, nil })

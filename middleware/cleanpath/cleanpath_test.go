@@ -862,9 +862,9 @@ func TestClean(t *testing.T) {
 		{name: "encoded backslash lower", in: "/%5cevil.com", want: "/%5cevil.com", slash: keep},
 		{name: "empty path", in: "", want: "/", slash: keep},
 		{name: "no leading slash", in: "a/b", want: pathAB, slash: keep},
-		{name: "non-ASCII raw", in: "/caf\u00e9/../x", want: "/x", slash: keep},
-		{name: "non-ASCII raw kept", in: "/\u00e9//\u00fc", want: "/\u00e9/\u00fc", slash: keep},
-		{name: "non-ASCII escaped", in: "/%C3%A9/./y", want: "/%C3%A9/y", slash: keep},
+		{name: "non-ascii raw", in: "/caf\u00e9/../x", want: "/x", slash: keep},
+		{name: "non-ascii raw kept", in: "/\u00e9//\u00fc", want: "/\u00e9/\u00fc", slash: keep},
+		{name: "non-ascii escaped", in: "/%C3%A9/./y", want: "/%C3%A9/y", slash: keep},
 		{
 			name:  "long path",
 			in:    "/" + strings.Repeat("seg/", 100) + "../end",

@@ -150,10 +150,11 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 	}
 }
 
-// Clean returns the cleaned form of an escaped path (the form of [url.URL.EscapedPath]): the function [Handler] applies
-// to every request, for code that has to agree with it, such as a filter or an access rule that sees the path before
-// the middleware does. It returns p itself, without allocating, when p is already clean, and a new string only when it
-// changes something.
+// Clean returns the cleaned form of an escaped path (the form of [url.URL.EscapedPath]): the path cleaning step that
+// [Handler] applies to the requests it cleans (with the same [TrailingSlash] policy; it leaves CONNECT, "OPTIONS *",
+// opaque URLs and the requests of [WithSkip] untouched), for code that has to agree with it, such as a filter or an
+// access rule that sees the path before the middleware does. It returns p itself, without allocating, when p is
+// already clean, and a new string only when it changes something.
 //
 // The rules are those of the package documentation, applied to the segments of p as they are written, never to the
 // decoded path:
