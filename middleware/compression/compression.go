@@ -48,8 +48,8 @@
 // sets one for a content type, which inherits what it leaves at the zero value.
 // The entry that matches a response is the most specific one: an exact type
 // ("application/json"), then a suffix ("+json", the longest), then a wildcard
-// ("text/*", the longest; "*/*" last), then the default. Encoders are pooled per
-// encoding and level.
+// ("text/*", the longest; "*/*" last), then the default. The encoder is made per
+// response, with the encoding and level of the entry.
 //
 // # What is compressed
 //
@@ -94,7 +94,7 @@
 // earlier. HEAD responses are not compressed (they have no body), so their
 // Content-Encoding differs from the matching GET.
 //
-// Encoders are pooled per encoding. A write error to the client is returned
+// An encoder is made for each compressed response and never reused. A write error to the client is returned
 // to the handler by Write; the middleware has nobody to report a failure of
 // the final flush to.
 package compression
@@ -106,7 +106,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -134,21 +133,14 @@ type patternSettings struct {
 	pattern string // "+json", or the prefix "text/" of "text/*" ("" for "*/*")
 }
 
-type poolKey struct {
-	enc   Encoding
-	level int
-}
-
 type compressor struct {
-	bufPool   sync.Pool
 	cfg       *config
 	def       *settings
 	exact     map[string]*settings
-	pools     map[poolKey]*encoderPool
 	allow     []string
-	respPool  sync.Pool
 	suffixes  []patternSettings
 	wildcards []patternSettings
+	maxMin    int // the largest minimum size of any settings: the capacity of a response buffer
 }
 
 // overlay returns base with the non-zero fields of cfg applied.
@@ -181,7 +173,6 @@ func New(opts ...Option) (Middleware, error) {
 		allow: allowList(cfg),
 		def:   overlay(defaultSettings(), cfg.def),
 		exact: map[string]*settings{},
-		pools: map[poolKey]*encoderPool{},
 	}
 	all := []*settings{c.def}
 	for _, e := range cfg.entries {
@@ -209,24 +200,8 @@ func New(opts ...Option) (Middleware, error) {
 	maxMin := 0
 	for _, s := range all {
 		maxMin = max(maxMin, s.minSize)
-		for _, e := range s.pref {
-			key := poolKey{e, s.levels.of(e)}
-			if c.pools[key] == nil {
-				c.pools[key] = newEncoderPool(e, key.level)
-			}
-		}
 	}
-	c.respPool.New = func() any {
-		r := &response{c: c}
-		r.collect = r.collectAccept
-
-		return r
-	}
-	c.bufPool.New = func() any {
-		b := make([]byte, 0, maxMin)
-
-		return &b
-	}
+	c.maxMin = maxMin
 
 	return c.handle, nil
 }
@@ -304,11 +279,11 @@ func globMatch(pattern, name string) bool {
 	return ok
 }
 
-// acquire returns a response for the request, from the pool: it is reset here, not when released, so that a
-// late write by a handler that kept the writer finds the finished state until the object is reused.
+// acquire returns a new response for the request. It is never reused: the handler, a stream callback or a goroutine
+// of the handler can keep it after the request ends, and a late write then finds the finished state.
 func (c *compressor) acquire(ctx huma.Context) *response {
-	r, _ := c.respPool.Get().(*response)
-	*r = response{c: c, collect: r.collect, base: ctx, sink: ctx.BodyWriter(), method: ctx.Method()}
+	r := &response{c: c, base: ctx, sink: ctx.BodyWriter(), method: ctx.Method()}
+	r.collect = r.collectAccept
 
 	return r
 }
@@ -344,16 +319,15 @@ func (c *compressor) handle(ctx huma.Context, next func(huma.Context)) {
 	done := false
 	defer func() {
 		if !done {
-			r.abort() // a panic: the response is not reused, whatever still holds it
+			r.abort() // a panic: nothing more is written
 		}
 	}()
 	next(r)
 	done = true
 	if r.streaming {
-		return // a stream callback may outlive the handler: the response is not reused
+		return // a stream callback may outlive the handler and finishes the response itself
 	}
 	r.finish()
-	c.respPool.Put(r)
 }
 
 type state int
@@ -379,7 +353,6 @@ type response struct {
 	// collect is collectAccept as a value, made once so that reading the header lines does not allocate.
 	collect         func(name, value string)
 	c               *compressor
-	pool            *encoderPool
 	bufp            *[]byte
 	set             *settings
 	contentEncoding string
@@ -589,7 +562,8 @@ func (r *response) buffered() int {
 
 func (r *response) buffer(p []byte) {
 	if r.bufp == nil {
-		r.bufp, _ = r.c.bufPool.Get().(*[]byte)
+		b := make([]byte, 0, r.c.maxMin)
+		r.bufp = &b
 	}
 	*r.bufp = append(*r.bufp, p...)
 }
@@ -642,8 +616,7 @@ func (r *response) decide(size int) {
 	}
 	r.state = passthrough
 	if compress {
-		r.pool = r.c.pools[poolKey{enc, r.set.levels.of(enc)}]
-		r.enc = r.pool.get(r.sink)
+		r.enc = newEncoder(enc, r.set.levels.of(enc), r.sink)
 		r.state = compressing
 	}
 	if r.bufp != nil {
@@ -680,13 +653,8 @@ func (r *response) plan(size int) (Encoding, bool, bool) {
 	return enc, ok, true
 }
 
-func (r *response) releaseBuffer() {
-	if r.bufp != nil {
-		*r.bufp = (*r.bufp)[:0]
-		r.c.bufPool.Put(r.bufp)
-		r.bufp = nil
-	}
-}
+// releaseBuffer drops the buffer of the response.
+func (r *response) releaseBuffer() { r.bufp = nil }
 
 // finish ends the response: it decides on what was buffered and closes the encoder.
 func (r *response) finish() {
@@ -695,19 +663,15 @@ func (r *response) finish() {
 	}
 	if r.state == compressing {
 		_ = r.enc.Close()
-		r.pool.put(r.enc)
 		r.enc = nil
 	}
 	r.state = finished
 }
 
 // abort is finish for a handler that panicked: nothing more is written, and the
-// encoder and the buffer go back to their pools.
+// encoder and the buffer are dropped.
 func (r *response) abort() {
-	if r.state == compressing {
-		r.pool.put(r.enc)
-		r.enc = nil
-	}
+	r.enc = nil
 	r.releaseBuffer()
 	r.state = finished
 }

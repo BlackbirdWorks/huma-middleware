@@ -320,7 +320,7 @@ func headerCases4() []headerCase {
 	}
 }
 
-// TestNew covers the middleware: what it compresses and how, the headers, streaming and the pooled objects.
+// TestNew covers the middleware: what it compresses and how, the headers, streaming and the objects of a request.
 func TestNew(t *testing.T) {
 	t.Parallel()
 
@@ -341,8 +341,8 @@ func TestNew(t *testing.T) {
 		{name: "stream body hook", run: runStreamBodyAdapters},
 		{name: "write deadline", run: runWriteDeadlineReachesTheWriter},
 		{name: "sse write deadline", run: runServerSentEventsKeepTheirWriteDeadline},
-		{name: "pool reuse", run: runConcurrentPoolReuse},
-		{name: "pooled responses", run: runPooledResponsesAreNeverShared},
+		{name: "concurrent requests", run: runConcurrentRequests},
+		{name: "unshared responses", run: runResponsesAreNeverShared},
 		{name: "panic", run: runPanicReturnsResourcesAndWritesNothing},
 		{name: "sink errors", run: runSinkErrors},
 		{name: "lifecycle", run: runLifecycle},
@@ -823,7 +823,7 @@ func runServerSentEventsKeepTheirWriteDeadline(t *testing.T) {
 	}
 }
 
-func runConcurrentPoolReuse(t *testing.T) {
+func runConcurrentRequests(t *testing.T) {
 	t.Helper()
 
 	mw := mustNew(t, compression.WithDefault(compression.Config{MinSize: 1}))
@@ -851,10 +851,10 @@ func runConcurrentPoolReuse(t *testing.T) {
 	wg.Wait()
 }
 
-// runPooledResponsesAreNeverShared runs, through one middleware and from many goroutines, requests that finish
-// normally, that panic, and that stream from a goroutine outliving the handler: a pooled response must never be
-// used by two requests at once, nor by a stream after it was given back. Run it with -race.
-func runPooledResponsesAreNeverShared(t *testing.T) {
+// runResponsesAreNeverShared runs, through one middleware and from many goroutines, requests that finish
+// normally, that panic, and that stream from a goroutine outliving the handler: a response must never be
+// used by two requests at once, and a writer kept after the request ended must find it finished. Run it with -race.
+func runResponsesAreNeverShared(t *testing.T) {
 	t.Helper()
 
 	mw := mustNew(t, compression.WithDefault(compression.Config{MinSize: 1}))
@@ -875,6 +875,32 @@ func runPooledResponsesAreNeverShared(t *testing.T) {
 				reply(200, []string{hdrCT, ctText}, payload),
 			)
 			assert.Equal(t, payload, decodeNoRequire(encGzip, rec.Body.Bytes()))
+		}},
+		{name: "writer kept and written after return", run: func(t *testing.T, i int) {
+			t.Helper()
+			payload := string(bytes.Repeat([]byte(strconv.Itoa(i)+"-"), 100+i))
+			marker := []byte("late-" + strconv.Itoa(i) + "-late")
+			var kept huma.Context
+			rec := httptest.NewRecorder()
+			serveRec(mw, http.MethodGet, "/x", []string{hdrAE, encGzip}, rec, func(ctx huma.Context) {
+				kept = ctx
+				reply(200, []string{hdrCT, ctText}, payload)(ctx)
+			})
+			// The next request may take whatever the first one left; the late write must reach neither.
+			other := httptest.NewRecorder()
+			serveRec(
+				mw,
+				http.MethodGet,
+				"/x",
+				[]string{hdrAE, encGzip},
+				other,
+				reply(200, []string{hdrCT, ctText}, "other"),
+			)
+			n, err := kept.BodyWriter().Write(marker)
+			assert.Zero(t, n)
+			require.ErrorIs(t, err, io.ErrClosedPipe)
+			assert.Equal(t, payload, decodeNoRequire(encGzip, rec.Body.Bytes()))
+			assert.Equal(t, "other", decodeNoRequire(encGzip, other.Body.Bytes()))
 		}},
 		{name: "panic", run: func(t *testing.T, i int) {
 			t.Helper()
@@ -952,7 +978,7 @@ func runPanicReturnsResourcesAndWritesNothing(t *testing.T) {
 					panic("boom")
 				})
 			})
-			// The pools still hand out working encoders.
+			// The next responses get working encoders.
 			for _, enc := range []string{encGzip, encBrotli, encZstd} {
 				res := serve(t, mw, http.MethodGet, []string{hdrAE, enc}, reply(200, []string{hdrCT, ctText}, big()))
 				assert.Equal(t, enc, res.Header.Get(hdrCE))
