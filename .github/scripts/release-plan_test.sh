@@ -7,7 +7,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failures=0
 
-# run_case name "tags (space separated, on the first commit)" head_tag_is_on_head bump dry ref expected_tag expected_resume
+# run_case name "tags (space separated, on the first commit)" last_tag_moved_to_head(no|yes|annotated) bump dry ref expected_tag expected_resume
 # expected_tag "ERR" means the plan must be refused.
 run_case() {
   local name=$1 tags=$2 tag_head=$3 bump=$4 dry=$5 ref=$6 want_tag=$7 want_resume=${8:-false}
@@ -20,7 +20,10 @@ run_case() {
     local t
     for t in $tags; do git tag "$t"; done
     git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m second
-    if [[ "$tag_head" == yes ]]; then git tag -f "${tags##* }" > /dev/null; fi
+    case "$tag_head" in
+      yes) git tag -f "${tags##* }" > /dev/null ;; # a lightweight tag, as v0.1.0 and v0.2.0 were made by hand
+      annotated) git -c user.name=t -c user.email=t@example.com tag -f -a -m release "${tags##* }" > /dev/null ;;
+    esac
   )
   local sha got_tag got_resume status=0 outfile="$repo.out"
   sha=$(git -C "$repo" rev-parse HEAD)
@@ -47,6 +50,12 @@ run_case major             "v0.1.0 v0.2.0"              no  major false refs/hea
 run_case prerelease-skip   "v0.2.0 v0.3.0-rc.1"         no  minor true  refs/heads/main v0.3.0
 run_case numeric-sort      "v0.9.0 v0.10.0"             no  patch true  refs/heads/main v0.10.1
 run_case resume            "v0.1.0 v0.2.0"              yes minor false refs/heads/main v0.2.0 true
+run_case resume-annotated  "v0.1.0 v0.2.0"              annotated minor false refs/heads/main v0.2.0 true
+run_case resume-dry        "v0.2.0"                     yes patch true  refs/heads/main v0.2.0 true
+run_case junk-tags         "v0.2.0 v0.2 v0.2.0.1 vfoo 0.3.0 v00.3.0 v0.3.0+meta v01.0.0 v0.02.0" no patch false refs/heads/main v0.2.1
+run_case junk-only         "v0.2 vfoo 0.3.0 v0.3.0+meta" no  minor true  refs/heads/main v0.1.0
+run_case rc-above-first    "v1.0.0-rc.1"                no  minor true  refs/heads/main ERR
+run_case rc-below-first    "v0.1.0-rc.1"                no  minor true  refs/heads/main v0.1.0
 run_case major-v2-refused  "v1.4.0"                     no  major true  refs/heads/main ERR
 run_case real-off-main     "v0.2.0"                     no  minor false refs/heads/feature ERR
 run_case bad-bump          "v0.2.0"                     no  huge  true  refs/heads/main ERR

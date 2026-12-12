@@ -31,6 +31,12 @@ latest=$(git tag --list 'v*' | grep -E "$stable_re" | sort -V | tail -1 || true)
 resume=false
 if [[ -z "$latest" ]]; then
   tag=v0.1.0 # first release, whatever the bump
+  # A pre-release of a higher version (v1.0.0-rc.1) with no stable tag: v0.1.0 would be a release below it.
+  pre_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-[0-9A-Za-z.-]+$'
+  highest_pre=$(git tag --list 'v*' | grep -E "$pre_re" | sed 's/-.*//' | sort -V | tail -1 || true)
+  if [[ -n "$highest_pre" && "$(printf '%s\n%s\n' "$tag" "$highest_pre" | sort -V | tail -1)" != "$tag" ]]; then
+    fail "only pre-release tags exist and the highest is for $highest_pre: tag the first stable version by hand, not $tag"
+  fi
 elif [[ "$(git rev-list -n 1 "refs/tags/$latest")" == "$sha" ]]; then
   # The commit is already tagged: an earlier run failed after pushing the tag. Never move or recreate it.
   tag="$latest"
