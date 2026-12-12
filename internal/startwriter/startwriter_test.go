@@ -2,9 +2,11 @@ package startwriter_test
 
 import (
 	"bufio"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -19,6 +21,24 @@ type hijackRecorder struct {
 }
 
 func (hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) { return nil, nil, nil }
+
+// readerFromRecorder is a response writer that has ReadFrom, like the one of net/http.
+type readerFromRecorder struct {
+	*httptest.ResponseRecorder
+}
+
+func (r readerFromRecorder) ReadFrom(src io.Reader) (int64, error) {
+	return io.Copy(r.ResponseRecorder, struct{ io.Reader }{src}) //nolint:wrapcheck // test double
+}
+
+// bothRecorder can be hijacked and has ReadFrom.
+type bothRecorder struct {
+	hijackRecorder
+}
+
+func (r bothRecorder) ReadFrom(src io.Reader) (int64, error) {
+	return io.Copy(r.ResponseRecorder, struct{ io.Reader }{src}) //nolint:wrapcheck // test double
+}
 
 // TestInterim checks which statuses start the final response.
 func TestInterim(t *testing.T) {
@@ -85,5 +105,40 @@ func TestWrap(t *testing.T) {
 		_, _, err := h.Hijack()
 		require.NoError(t, err)
 		assert.True(t, started())
+	})
+
+	t.Run("read from", func(t *testing.T) {
+		t.Parallel()
+		w, started := startwriter.Wrap(readerFromRecorder{httptest.NewRecorder()})
+		_, isHijacker := w.(http.Hijacker)
+		assert.False(t, isHijacker)
+		rf, ok := w.(io.ReaderFrom)
+		require.True(t, ok, "a ReaderFrom when the writer is")
+		assert.False(t, started())
+		n, err := rf.ReadFrom(strings.NewReader("abc"))
+		require.NoError(t, err)
+		assert.Equal(t, int64(3), n)
+		assert.True(t, started())
+	})
+
+	t.Run("hijack and read from", func(t *testing.T) {
+		t.Parallel()
+		w, started := startwriter.Wrap(bothRecorder{hijackRecorder{httptest.NewRecorder()}})
+		h, isHijacker := w.(http.Hijacker)
+		require.True(t, isHijacker)
+		rf, isReaderFrom := w.(io.ReaderFrom)
+		require.True(t, isReaderFrom)
+		_, err := rf.ReadFrom(strings.NewReader("abc"))
+		require.NoError(t, err)
+		assert.True(t, started())
+		_, _, err = h.Hijack()
+		require.NoError(t, err)
+	})
+
+	t.Run("no read from", func(t *testing.T) {
+		t.Parallel()
+		w, _ := startwriter.Wrap(httptest.NewRecorder())
+		_, ok := w.(io.ReaderFrom)
+		assert.False(t, ok, "not a ReaderFrom when the writer is not")
 	})
 }

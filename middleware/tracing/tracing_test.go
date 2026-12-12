@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humachi"
@@ -491,6 +495,7 @@ func TestHandler(t *testing.T) {
 		{name: "no pattern", run: runHandlerNameFormatterWithoutPattern},
 		{name: "route on the span", run: runHandlerPutsTheRouteOnTheSpan},
 		{name: "multipart and pattern", run: runHandlerGivesBackWhatItsCopyLearned},
+		{name: "read from", run: runHandlerKeepsReadFrom},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -595,6 +600,148 @@ func runHandlerPutsTheRouteOnTheSpan(t *testing.T) {
 			assert.Equal(t, tt.wantRoute != "", ok)
 			assert.Equal(t, tt.wantRoute, route.AsString())
 		})
+	}
+}
+
+// runHandlerKeepsReadFrom checks, on a real server, that the wrappers keep io.ReaderFrom (the sendfile path of
+// io.Copy and http.ServeContent) in every order, that the bytes arrive, that a panic after ReadFrom sees a started
+// response, and that a range request still answers 206.
+func runHandlerKeepsReadFrom(t *testing.T) {
+	t.Helper()
+
+	const size = 1 << 20
+	content := make([]byte, size)
+	for i := range content {
+		content[i] = byte(i * 7)
+	}
+	file := filepath.Join(t.TempDir(), "data.bin")
+	require.NoError(t, os.WriteFile(file, content, 0o600))
+
+	type stack func(next http.Handler, tp *sdktrace.TracerProvider, started chan<- bool) http.Handler
+	rec := func(started chan<- bool) func(http.Handler) http.Handler {
+		return recovery.Handler(
+			recovery.WithLogger(slog.New(slog.DiscardHandler)),
+			recovery.WithOnPanic(func(_ context.Context, _ any, responseStarted bool) { started <- responseStarted }),
+		)
+	}
+	stacks := map[string]stack{
+		"tracing": func(next http.Handler, tp *sdktrace.TracerProvider, _ chan<- bool) http.Handler {
+			return tracing.Handler(next, tracing.WithTracerProvider(tp))
+		},
+		"recovery": func(next http.Handler, _ *sdktrace.TracerProvider, started chan<- bool) http.Handler {
+			return rec(started)(next)
+		},
+		"recovery outside tracing": func(next http.Handler, tp *sdktrace.TracerProvider, started chan<- bool) http.Handler {
+			return rec(started)(tracing.Handler(next, tracing.WithTracerProvider(tp)))
+		},
+		"tracing outside recovery": func(next http.Handler, tp *sdktrace.TracerProvider, started chan<- bool) http.Handler {
+			return tracing.Handler(rec(started)(next), tracing.WithTracerProvider(tp))
+		},
+	}
+	tests := []struct {
+		name    string
+		handler func(t *testing.T, w http.ResponseWriter, r *http.Request)
+		header  string
+		// panics is true when the handler panics after the copy; the stack must then have a recovery layer.
+		panics     bool
+		wantStatus int
+		wantBody   []byte
+	}{
+		{
+			name: "copy", wantStatus: http.StatusOK, wantBody: content,
+			handler: func(t *testing.T, w http.ResponseWriter, _ *http.Request) {
+				t.Helper()
+				_, ok := w.(io.ReaderFrom)
+				assert.True(t, ok, "ReaderFrom kept")
+				f, err := os.Open(file)
+				if !assert.NoError(t, err) {
+					return
+				}
+				defer f.Close()
+				n, err := io.Copy(w, f)
+				assert.NoError(t, err)
+				assert.Equal(t, int64(size), n)
+			},
+		},
+		{
+			name: "panic after copy", panics: true, wantStatus: http.StatusOK, wantBody: content,
+			handler: func(t *testing.T, w http.ResponseWriter, _ *http.Request) {
+				t.Helper()
+				f, err := os.Open(file)
+				if !assert.NoError(t, err) {
+					return
+				}
+				defer f.Close()
+				rf, ok := w.(io.ReaderFrom)
+				assert.True(t, ok)
+				if ok {
+					_, err = rf.ReadFrom(f)
+				} else {
+					_, err = io.Copy(w, f)
+				}
+				assert.NoError(t, err)
+				panic("after the copy")
+			},
+		},
+		{
+			name: "range", header: "bytes=100-199", wantStatus: http.StatusPartialContent, wantBody: content[100:200],
+			handler: func(t *testing.T, w http.ResponseWriter, r *http.Request) {
+				t.Helper()
+				f, err := os.Open(file)
+				if !assert.NoError(t, err) {
+					return
+				}
+				defer f.Close()
+				http.ServeContent(w, r, "data.bin", time.Time{}, f)
+			},
+		},
+	}
+	for name, build := range stacks {
+		for _, tt := range tests {
+			if tt.panics && name == "tracing" {
+				continue
+			}
+			t.Run(name+"/"+tt.name, func(t *testing.T) {
+				t.Parallel()
+				exp := tracetest.NewInMemoryExporter()
+				tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+				started := make(chan bool, 1)
+				done := make(chan struct{}, 1)
+				inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { tt.handler(t, w, r) })
+				h := build(inner, tp, started)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					defer func() { done <- struct{}{} }()
+					h.ServeHTTP(w, r)
+				}))
+				defer srv.Close()
+
+				req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/data", http.NoBody)
+				require.NoError(t, err)
+				if tt.header != "" {
+					req.Header.Set("Range", tt.header)
+				}
+				resp, err := srv.Client().Do(req)
+				require.NoError(t, err)
+				body, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				<-done
+
+				assert.Equal(t, tt.wantStatus, resp.StatusCode)
+				assert.Equal(t, tt.wantBody, body)
+				if tt.panics {
+					assert.True(t, <-started, "the hook sees a started response")
+					for _, sp := range exp.GetSpans() {
+						for _, kv := range sp.Attributes {
+							if kv.Key == "http.response.status_code" {
+								assert.NotEqual(t, int64(http.StatusInternalServerError), kv.Value.AsInt64(),
+									"no 500 on a started response")
+							}
+						}
+					}
+				}
+			})
+		}
 	}
 }
 
