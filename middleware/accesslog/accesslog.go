@@ -306,7 +306,7 @@ func (a *accessLog) write(ctx context.Context, src reqlog.Source, o *output, r *
 		return
 	}
 	f := &cfg.fields
-	o.rec = slog.NewRecord(time.Now(), level, cfg.message, 0)
+	o.rec = slog.NewRecord(cfg.clock().UTC(), level, cfg.message, 0)
 	attrs := o.attrs[:]
 	if cfg.retain {
 		attrs = make([]slog.Attr, maxAttrs) // a handler that keeps the record needs slices nobody reuses

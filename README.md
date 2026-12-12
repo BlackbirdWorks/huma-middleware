@@ -217,7 +217,7 @@ The record has `method`, `path` (never the query string), `route`, `operation_id
 plain routes (the route is the `ServeMux` pattern).
 
 Options: `WithLogger` (nil or absent means `slog.Default()`, resolved on every request), `WithFields`, `WithLevels`,
-`WithClock`, `WithMessage`, `WithSkip(fn)` and `WithRequestSkip(fn)`, `WithAttrs(fn)` (extra attributes),
+`WithClock` (the source of the duration and of the record's time, which is logged in UTC), `WithMessage`, `WithSkip(fn)` and `WithRequestSkip(fn)`, `WithAttrs(fn)` (extra attributes),
 `WithHeaders(names...)` with `WithRedactedHeaders(names...)` (Authorization, cookies and API key headers are redacted by
 default), `WithRequestIDHeader(name)` (the request's ID, else the same header of the response when the record is
 written) and `WithRequestIDGenerator(fn)` (creates the ID when the request has none and sets it on the response), and
