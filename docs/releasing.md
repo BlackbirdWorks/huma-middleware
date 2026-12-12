@@ -47,14 +47,13 @@ module proxy may need a few minutes before it serves a new tag.
 ## When a run fails half way
 
 - A gate failed in `verify`: nothing was created. Fix `main` and run again.
-- The tag was created but the release was not: run the workflow again with the same inputs while `main` is still on
-  that commit. The plan finds that the latest stable tag already points at the commit, keeps the tag and only creates
-  the release.
-- If `main` moved on in between, create the release by hand for the existing tag:
-
-  ```shell
-  gh release create <tag> --verify-tag --generate-notes
-  ```
+- The tag was created but the release was not: open the original run on the Actions tab and choose **Re-run all
+  jobs**, or run `gh run rerun <run id>` (without `--failed`). This works whether or not `main` moved on. GitHub keeps
+  the commit and the inputs of the original run, so the plan finds that the latest stable tag already points at that
+  commit, keeps the tag and only creates the release. It works only while no newer stable tag exists.
+- Do not use **Re-run failed jobs** (`gh run rerun <run id> --failed`). It keeps the old plan result, which says the tag
+  still has to be created. The tag exists now, so the `release` job stops with "tag already exists".
+- Do not tag or release by hand.
 
 - A tag with a release is final. A wrong release is fixed by a new patch release, not by moving or deleting the tag.
 

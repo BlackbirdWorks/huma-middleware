@@ -20,10 +20,10 @@ name: Release
 #
 # dry_run=true (the default) plans and verifies and creates nothing. A real run is refused on any ref but main.
 #
-# When a run fails half way: the tag is made before the release. If the release step failed, run the workflow again
-# with the same inputs on the same commit: the plan sees that the latest stable tag points at this commit, keeps the tag
-# and only creates the release. If main moved on since, create the release by hand:
-#   gh release create <tag> --verify-tag --generate-notes
+# When a run fails half way: the tag is made before the release. If the release step failed, use "Re-run all jobs" on
+# the original run (gh run rerun <run id>, no --failed), whether or not main moved on: the run keeps its commit, so the
+# plan sees that the latest stable tag points at it, keeps the tag and only creates the release. "Re-run failed jobs"
+# does not work: it keeps the old plan output (resume=false) and the release job stops because the tag exists.
 # See docs/releasing.md.
 
 on:
