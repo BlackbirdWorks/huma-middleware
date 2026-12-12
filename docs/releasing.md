@@ -6,8 +6,8 @@ It is made by the `Release` workflow (`.github/workflows/release.yml`), never by
 ## Cut a release
 
 1. Make sure `main` is green.
-2. Try it first. A dry run is the default: it computes the next version, runs every CI gate on the head of `main` and
-   creates nothing.
+2. Try it first. A dry run is the default: it computes the next version, runs the build, test, lint and
+   vulnerability gates of CI on the head of `main` and creates nothing.
 
    ```shell
    gh workflow run release.yml --ref main -f bump=minor
@@ -22,7 +22,9 @@ It is made by the `Release` workflow (`.github/workflows/release.yml`), never by
 The run does three things in order:
 
 - `plan` reads the latest stable `vMAJOR.MINOR.PATCH` tag, computes the next version (pre-release tags such as
-  `v0.3.0-rc.1` are ignored) and prints it in the job summary. With no tag the first release is `v0.1.0`.
+  `v0.3.0-rc.1` are ignored) and prints it in the job summary. With no tag the first release is `v0.1.0`. It stops, before anything
+  is verified or written, when the tag already exists in the repository, when the commit is already released, or when only
+  a pre-release tag of a higher version exists.
 - `verify` runs the task targets of `ci.yml` (build, tests with the 100% coverage floor, allocations, lint, tidy,
   govulncheck) on the commit to be tagged. When a gate fails, nothing is tagged.
 - `release` (skipped on a dry run) creates the annotated tag on that commit and the GitHub Release with generated notes,
