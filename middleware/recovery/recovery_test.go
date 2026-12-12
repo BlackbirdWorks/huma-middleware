@@ -204,7 +204,7 @@ type hijackRecorder struct {
 
 func (hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) { return nil, nil, nil }
 
-// TestNew covers the middleware: recovered responses, options, skips, tracing, streams and the pooled guards.
+// TestNew covers the middleware: recovered responses, options, skips, tracing, streams and the guards.
 func TestNew(t *testing.T) {
 	t.Parallel()
 
@@ -220,7 +220,7 @@ func TestNew(t *testing.T) {
 		{name: "early hints", run: runEarlyHintsDoNotStartTheResponse},
 		{name: "adapter unwrap", run: runAdapterUnwrapSeesThroughTheGuard},
 		{name: "stream body hook", run: runStreamBodyHook},
-		{name: "pooled guards", run: runPooledGuardsAreNeverShared},
+		{name: "unshared guards", run: runGuardsAreNeverShared},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -547,10 +547,10 @@ func runStreamBodyHook(t *testing.T) {
 	}
 }
 
-// runPooledGuardsAreNeverShared runs, through one middleware and from many goroutines, requests that finish
-// normally, that panic and that stream from a goroutine outliving the handler: a pooled guard must never be used
+// runGuardsAreNeverShared runs, through one middleware and from many goroutines, requests that finish
+// normally, that panic and that stream from a goroutine outliving the handler: a guard must never be used
 // by two requests at once, nor by a stream after it was given back. Run it with -race.
-func runPooledGuardsAreNeverShared(t *testing.T) {
+func runGuardsAreNeverShared(t *testing.T) {
 	t.Helper()
 
 	logger, _ := newLogger()
