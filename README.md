@@ -8,7 +8,7 @@ own package, so an application links only the dependencies of the ones it uses.
 | `middleware/cleanpath` | Cleans the request path (`//a/../b` to `/b`) before routing | `net/http` middleware, in front of the router |
 | `middleware/tracing` | OpenTelemetry server spans and HTTP server metrics, through `otelhttp` | huma middleware |
 | `middleware/logging` | Request-scoped `log/slog` logger in the context, with enrichment | huma middleware |
-| `middleware/accesslog` | One allocation-free access log record per request | huma middleware |
+| `middleware/accesslog` | One access log record per request | huma middleware |
 | `middleware/recovery` | Recovers panics: logs them, marks the span, answers 500 | huma middleware |
 | `middleware/compression` | zstd, brotli and gzip response compression | huma middleware |
 
@@ -67,7 +67,7 @@ Options: `WithTracerProvider`, `WithMeterProvider`, `WithPropagators`, `WithSpan
 `tracing.Handler(next, opts...)` is the same for plain `net/http` routes.
 
 **Panics.** When the rest of the chain panics, the panic is recorded on the span (exception event with the stack and
-error status), the span is ended, the pooled view is returned, and the panic continues with its original value for a
+error status), the span is ended, and the panic continues with its original value for a
 recovery middleware to answer. Status code 500 is set on the span, and reported to otelhttp for its metrics, only when
 the response had not started; after a started response the real status stays. In the huma form (`tracing.New`),
 "started" means a final status was set on the huma context: a handler that writes a body without setting a status, and
@@ -76,8 +76,7 @@ final status, a body write, a flush, a `ReadFrom` copy or a hijack count. `http.
 unrecorded. `tracing.Handler` records the panic the same way but cannot report a status to otelhttp without writing a
 500 itself, so that request is missing from the metrics.
 
-**Disabled.** When both providers are no-op the middleware is a pass-through: it adds no allocation and no pooled
-view, and logs one line at construction (level Info, through `WithLogger`, `slog.Default()` when nil).
+**Disabled.** When both providers are no-op the middleware is a pass-through: it adds no allocation, and logs one line at construction (level Info, through `WithLogger`, `slog.Default()` when nil).
 
 <!-- example: tracing ExampleWithEnabled -->
 ```go
@@ -104,8 +103,8 @@ only one of the two being a no-op (it then works normally). Pass providers expli
 propagator declares are copied into the view; without it every request header is visible to the global propagator,
 so one registered after the middleware was built still works.
 
-How it reuses otelhttp: one `otelhttp` handler is built at construction. Per request the middleware fills a pooled
-`http.Request` view of the `huma.Context` (method, URL, host, remote address, protocol, TLS, the propagator headers,
+How it reuses otelhttp: one `otelhttp` handler is built at construction. Per request the middleware fills an
+`http.Request` view (allocated for each request, never reused) of the `huma.Context` (method, URL, host, remote address, protocol, TLS, the propagator headers,
 `User-Agent`, `X-Forwarded-For`, and the route as the request `Pattern`, which is how otelhttp learns `http.route`),
 the inner handler calls the rest of the chain, and reports `ctx.Status()` back to otelhttp.
 
@@ -194,9 +193,10 @@ func ExampleWithStats() {
 
 ## accesslog
 
-One access log record per request, after the response, without allocating: no context value, no request copy, no
-per-request logger or closure. The state of a request (the response wrapper, the byte counter and the log record) is
-pooled, the level is checked first (a disabled level costs nothing more), and the attributes are typed.
+One access log record per request, after the response: no context value, no request copy, no per-request logger or
+closure. The state of a request (the response wrapper, the byte counter and the log record) is allocated for each
+request and never reused, because the handler or the framework can still hold the writer when the request ends. The
+level is checked first (a disabled level builds no record), and the attributes are typed.
 
 <!-- example: accesslog ExampleNew -->
 ```go
@@ -225,8 +225,7 @@ Options: `WithLogger` (nil or absent means `slog.Default()`, resolved on every r
 `WithHeaders(names...)` with `WithRedactedHeaders(names...)` (Authorization, cookies and API key headers are redacted by
 default), `WithRequestIDHeader(name)` (the request's ID, else the same header of the response when the record is
 written) and `WithRequestIDGenerator(fn)` (creates the ID when the request has none and sets it on the response), and
-`WithRetainedRecords` (for a log handler that keeps the record after `Handle` returns, as an asynchronous one does: the
-attribute slices are allocated per record instead of pooled), and `WithRecordFunc(fn)`, which replaces the record entirely with your own function, for applications that must keep an
+`WithRetainedRecords` (kept for compatibility, no effect: the attribute slices are allocated per record and never reused, so a log handler may keep the record after `Handle` returns), and `WithRecordFunc(fn)`, which replaces the record entirely with your own function, for applications that must keep an
 existing log format:
 
 <!-- example: accesslog ExampleWithRecordFunc -->
@@ -254,7 +253,7 @@ func ExampleWithRecordFunc() {
 }
 ```
 
-The `*Record` your function receives is pooled state: use it during the call and copy what you keep (`Record.Header` and
+The `*Record` your function receives is valid only during the call: use it during the call and copy what you keep (`Record.Header` and
 `Record.RequestURI` read the request, call them before the function returns). `WithHeaders`, `WithAttrs`,
 `WithRecordFunc` and `WithRequestIDGenerator` allocate what their feature needs, only when used. What the log handler
 allocates to format the record is the handler's: `slog.JSONHandler` and `slog.TextHandler` allocate, a handler that does
@@ -464,8 +463,8 @@ Configuration is one fallback `Config` (`WithDefault`) plus optional per-content
 `Config` has `Preference` (order), `Levels` (`compression.Levels{Gzip, Brotli, Zstd}`, each a pointer written with `new(n)`, so that level 0 is selectable: gzip -2 to 9, brotli 0 to 11, zstd 1 to 22; nil keeps the default), `MinSize`
 (1024 by default) and `Disabled`; a content type's config inherits what it leaves at the zero value. The entry for a
 response is the most specific match: exact (`application/json`), then suffix (`+json`, the longest), then wildcard
-(`text/*`, the longest; `*/*` last), then the default. An entry also makes its type compressible. Encoder pools are keyed
-by encoding and level. Invalid configuration is an error from `New`.
+(`text/*`, the longest; `*/*` last), then the default. An entry also makes its type compressible. The encoder is made for each
+compressed response, with the encoding and level of the entry. Invalid configuration is an error from `New`.
 
 Other options: `WithContentTypes(patterns...)` (the allow-list, replacing the default one), `WithSkipPathPrefixes`,
 `WithSkipPathPatterns`, `WithOnlyPathPrefixes`, `WithSkipOperations`, `WithSkip(fn)`. Images other than SVG, video, audio,
@@ -621,6 +620,10 @@ allocations and about 440 ns per request, which is huma's own). The numbers are 
 rows differ by about 4% between the two binaries (the same huma code): read the ns column with that offset, the
 allocation columns are exact.
 
+The table was measured on v0.3.0, which pooled the objects that are handed to handlers. v0.3.1 pools nothing that a
+handler, a callback or the framework can hold, so the rows of `accesslog`, `recovery`, `tracing` and `compression` (when
+it touches the response) allocate more than shown: the per-middleware numbers below are the current ones.
+
 | Case | v0.1.0 | this version | ns | allocs v0.1.0 | allocs now | B/op v0.1.0 | B/op now |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `bare/tiny` | 426 ns | 447 ns | +5% | 5 | 5 | 144 | 144 |
@@ -663,19 +666,23 @@ allocation columns are exact.
 
 How to read it, per middleware (allocations on top of `bare`):
 
-- `accesslog` adds **0** allocations in both forms, when the record is written, when its level is off and when the
-  request is skipped (`TestAllocs` pins this against a handler that does not allocate; `slog.JSONHandler` and
-  `slog.TextHandler` allocate when they format, that is theirs). v0.1.0's access log added 4 to 11 per request.
+- `accesslog` adds 1 allocation in both forms when its level is off or the request is skipped (the state of the
+  request), and 2 when the record is written (that state and the attribute array of the record), pinned by `TestAllocs`;
+  `slog.JSONHandler` and `slog.TextHandler` allocate when they format, that is theirs. v0.1.0's access log added 4 to
+  11 per request.
 - `logging` adds 1: the request state, which is also the context handed on (the logger is made when first asked for, +1).
-- `recovery` adds 0 when nothing panics.
-- `compression` adds 0 when the request is skipped, not compressible or below the minimum size, 1 for the `Vary`
-  header when it is not accepted, and 2 when compressing (the encoder state is pooled; the library's own writes remain).
+- `recovery` adds 1 when nothing panics: the guard handed to the handler.
+- `compression` adds 0 when the request is skipped, 2 when the response is not compressible (the response wrapper and
+  its header callback), 3 when the client accepts nothing (and `Vary` is added), 5 for a body below the minimum size
+  (the buffer too) and 29 for a gzip response (the encoder of the library is made for each response and never reused).
 - `cleanpath` adds 0 on a clean path, including an encoded one, and 2 on a rewrite (the request copy and the new path).
-- `tracing` adds 0 when disabled or filtered. An enabled middleware adds 32 in all: 4 of its own, which its
-  design needs (the context value, the request copy handed to otelhttp and huma's two context wrappers), and the rest
+- `tracing` adds 0 when disabled or filtered. An enabled middleware adds 38 in all: 10 of its own, which its
+  design needs (the view of the request with its header maps, the context value, the request copy handed to otelhttp and huma's two context wrappers), and the rest
   `otelhttp`'s.
 
-Every pool has a parallel `-race` test, the allocation pins skip under the race detector and run in `task allocs`
+Nothing that a handler, a callback or the framework can hold is pooled: the response wrapper, the guard, the view and
+the encoder are made for each request, and `-race` tests run requests in parallel (the compression one also keeps a writer after the request).
+The allocation pins skip under the race detector and run in `task allocs`
 (also in CI).
 
 ## Upgrading from v0.1.0
@@ -693,7 +700,7 @@ deprecated, the access log options are gone from `logging`.
 | `WithLevels`, `Levels`, `DefaultLevels`, `DefaultFields`, `WithClock`, `WithMessage`, `WithHeaders`, `WithRedactedHeaders`, `WithRequestIDGenerator` | the same names in `accesslog` |
 | `WithSkip`, `WithRequestSkip` | the same names in `accesslog` (they skip the record) |
 | `WithAccessAttrs(func(Record) []slog.Attr)` | `accesslog.WithAttrs(func(*Record) []slog.Attr)` |
-| `WithAccessLogFunc(func(ctx, *slog.Logger, Record))` | `accesslog.WithRecordFunc(func(ctx, *slog.Logger, *Record))`: the `*Record` is pooled, copy what you keep |
+| `WithAccessLogFunc(func(ctx, *slog.Logger, Record))` | `accesslog.WithRecordFunc(func(ctx, *slog.Logger, *Record))`: the `*Record` is valid only during the call, copy what you keep |
 | `WithoutAccessLog` | do not install `accesslog` |
 | `logging.Record` | `accesslog.Record` (a pointer) |
 
