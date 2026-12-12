@@ -21,18 +21,20 @@ import (
 )
 
 const (
-	pathEvil      = "/evil.example"
-	pathDotInside = "/a/./b"
-	pathAB        = "/a/b"
-	pathEncLead   = "/%2Fa"
-	pathDouble    = "/a//b"
-	pathABC       = "/a/b/c"
-	pathDotDot    = "/a/../b"
-	pathATrail    = "/a/"
-	pathABTrail   = "/a/b/"
-	pathAdmin     = "/admin"
-	pathEncMid    = "/a%2Fb/c"
-	pathEncDots   = "/a%2F..%2Fb"
+	pathEvil         = "/evil.example"
+	pathEncBackslash = "/%5Cevil.com"
+	pathDotInside    = "/a/./b"
+	pathAB           = "/a/b"
+	pathEncLead      = "/%2Fa"
+	pathDouble       = "/a//b"
+	pathABC          = "/a/b/c"
+	pathDotDot       = "/a/../b"
+	pathATrail       = "/a/"
+	pathABTrail      = "/a/b/"
+	pathAdmin        = "/admin"
+	pathEncMid       = "/a%2Fb/c"
+	pathEncDots      = "/a%2F..%2Fb"
+	pathEndsDotDot   = "/a/b/.."
 )
 
 // seen is what the wrapped handler observed.
@@ -168,7 +170,7 @@ func runRewriteKeepSlash(t *testing.T) {
 			wantEscaped: pathEvil,
 			wantPath:    pathEvil,
 		},
-		{name: "root", target: "/", wantEscaped: "/", wantPath: "/"},
+		{name: "slash", target: "/", wantEscaped: "/", wantPath: "/"},
 		{
 			name:        "leading double slash",
 			target:      pathEncLead,
@@ -185,7 +187,7 @@ func runRewriteKeepSlash(t *testing.T) {
 		{name: "dotdot many above root", target: "/../../a", wantEscaped: "/a", wantPath: "/a"},
 		{name: "trailing slash kept", target: pathATrail, wantEscaped: pathATrail, wantPath: pathATrail},
 		{name: "trailing slash after clean", target: "/a//b/", wantEscaped: pathABTrail, wantPath: pathABTrail},
-		{name: "trailing dotdot has no slash", target: "/a/b/..", wantEscaped: "/a", wantPath: "/a"},
+		{name: "trailing dotdot has no slash", target: pathEndsDotDot, wantEscaped: "/a", wantPath: "/a"},
 		{name: "trailing dot has no slash", target: "/a/.", wantEscaped: "/a", wantPath: "/a"},
 		{name: "dotdot then slash", target: "/a/b/../", wantEscaped: pathATrail, wantPath: pathATrail},
 		{name: "admin bypass", target: "/public/../admin", wantEscaped: pathAdmin, wantPath: pathAdmin},
@@ -618,7 +620,7 @@ func runTrailingSlashPolicy(t *testing.T) {
 		{name: "add without", policy: cleanpath.AddSlash, target: "/a", want: pathATrail},
 		{name: "add with", policy: cleanpath.AddSlash, target: pathATrail, want: pathATrail},
 		{name: "add root", policy: cleanpath.AddSlash, target: "/", want: "/"},
-		{name: "add after dotdot", policy: cleanpath.AddSlash, target: "/a/b/..", want: pathATrail},
+		{name: "add after dotdot", policy: cleanpath.AddSlash, target: pathEndsDotDot, want: pathATrail},
 		{name: "add to root dotdot", policy: cleanpath.AddSlash, target: "/a/..", want: "/"},
 	}
 	for _, tt := range tests {
@@ -721,7 +723,7 @@ func runNoAllocationsOnCleanPaths(t *testing.T) {
 		wantAllocs float64
 	}{
 		{name: "plain", target: pathABC},
-		{name: "root", target: "/"},
+		{name: "slash", target: "/"},
 		{name: "trailing", target: pathABTrail},
 		{name: "encoded", target: "/caf%C3%A9/a%2Fb"},
 		{name: "strip", target: pathAB, opts: []cleanpath.Option{cleanpath.WithTrailingSlash(cleanpath.StripSlash)}},
@@ -805,4 +807,93 @@ func assertSameOrigin(t *testing.T, loc string) {
 	assert.False(t, strings.HasPrefix(loc, "//"))
 	assert.False(t, strings.HasPrefix(loc, "/\\"))
 	assert.NotContains(t, loc[:min(len(loc), 3)], "\t")
+}
+
+// TestClean covers the exported clean function: the rules the middleware applies to an escaped path.
+func TestClean(t *testing.T) {
+	t.Parallel()
+
+	const (
+		keep, strip, add = cleanpath.KeepSlash, cleanpath.StripSlash, cleanpath.AddSlash
+		encodedSlash     = "/a%2fb/c"
+	)
+	tests := []struct {
+		name  string
+		in    string
+		want  string
+		slash cleanpath.TrailingSlash
+		// viaMiddleware: the middleware, given the URL of this path, cleans it to the same result.
+		viaMiddleware bool
+	}{
+		{name: "already clean", in: pathABC, want: pathABC, slash: keep},
+		{name: "slash only", in: "/", want: "/", slash: strip},
+		{name: "slash only add", in: "/", want: "/", slash: add},
+		{name: "dot segment", in: pathDotInside, want: pathAB, slash: keep},
+		{name: "dotdot segment", in: "/a/b/../c", want: "/a/c", slash: keep},
+		{name: "dotdot above root", in: "/../../a", want: "/a", slash: keep},
+		{name: "ends in dotdot", in: pathEndsDotDot, want: "/a", slash: keep},
+		{name: "ends in dotdot add", in: pathEndsDotDot, want: "/a/", slash: add},
+		{name: "ends in dot", in: "/a/b/.", want: pathAB, slash: keep},
+		{name: "dotdot to root", in: "/a/..", want: "/", slash: keep},
+		{name: "doubled slashes", in: "//a///b", want: pathAB, slash: keep},
+		{name: "trailing slash kept", in: pathABTrail, want: pathABTrail, slash: keep},
+		{name: "trailing slash stripped", in: pathABTrail, want: pathAB, slash: strip},
+		{name: "trailing slash added", in: pathAB, want: pathABTrail, slash: add},
+		{name: "doubled trailing slash", in: "/a/b//", want: pathABTrail, slash: keep},
+		{name: "encoded dot lower", in: "/a/%2e/b", want: pathAB, slash: keep},
+		{name: "encoded dot upper", in: "/a/%2E/b", want: pathAB, slash: keep},
+		{name: "encoded dotdot lower", in: "/a/x/%2e%2e/b", want: pathAB, slash: keep},
+		{name: "encoded dotdot upper", in: "/a/x/%2E%2E/b", want: pathAB, slash: keep},
+		{name: "mixed dotdot", in: "/a/x/.%2e/b", want: pathAB, slash: keep},
+		{name: "mixed dotdot reversed", in: "/a/x/%2E./b", want: pathAB, slash: keep},
+		{name: "encoded dots over a guard", in: "/public/%2e%2e/admin", want: pathAdmin, slash: keep},
+		{name: "encoded slash is data", in: encodedSlash, want: encodedSlash, slash: keep},
+		{name: "upper encoded slash is data", in: "/a%2Fb/c", want: "/a%2Fb/c", slash: keep},
+		{name: "encoded slash segment", in: "/a/%2f/../b", want: pathAB, slash: keep},
+		{name: "encoded slash with dots", in: pathEncDots, want: pathEncDots, slash: keep},
+		{name: "other escapes kept", in: "/a%20b/./c", want: "/a%20b/c", slash: keep},
+		{name: "slash backslash", in: `/\evil.com`, want: pathEncBackslash, slash: keep, viaMiddleware: true},
+		{name: "slash two backslashes", in: `/\\evil.com`, want: "/%5C%5Cevil.com", slash: keep, viaMiddleware: true},
+		{name: "backslash inside", in: `/a/b\c/d\`, want: "/a/b%5Cc/d%5C", slash: keep, viaMiddleware: true},
+		{name: "backslash with dots", in: `/a/..\x/../\y`, want: "/a/%5Cy", slash: keep},
+		{name: "double slash host", in: "//evil.com", want: "/evil.com", slash: keep, viaMiddleware: true},
+		{name: "triple slash", in: "///evil.com", want: "/evil.com", slash: strip, viaMiddleware: true},
+		{name: "encoded backslash upper", in: pathEncBackslash, want: pathEncBackslash, slash: keep},
+		{name: "encoded backslash lower", in: "/%5cevil.com", want: "/%5cevil.com", slash: keep},
+		{name: "empty path", in: "", want: "/", slash: keep},
+		{name: "no leading slash", in: "a/b", want: pathAB, slash: keep},
+		{name: "non-ascii raw", in: "/caf\u00e9/../x", want: "/x", slash: keep},
+		{name: "non-ascii raw kept", in: "/\u00e9//\u00fc", want: "/\u00e9/\u00fc", slash: keep},
+		{name: "non-ascii escaped", in: "/%C3%A9/./y", want: "/%C3%A9/y", slash: keep},
+		{
+			name:  "long path",
+			in:    "/" + strings.Repeat("seg/", 100) + "../end",
+			want:  "/" + strings.Repeat("seg/", 99) + "end",
+			slash: keep,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := cleanpath.Clean(tt.in, tt.slash)
+			assert.Equal(t, tt.want, got)
+			assert.False(t, strings.HasPrefix(got, "//"), "never scheme-relative")
+			assert.False(t, strings.HasPrefix(got, `/\`), "never scheme-relative")
+			if unescaped, err := url.PathUnescape(tt.in); err == nil && strings.HasPrefix(tt.in, "/") {
+				// The function and the middleware agree on what the middleware accepts: the escaped path of a URL.
+				u := &url.URL{Path: unescaped, RawPath: tt.in}
+				served := ""
+				h := cleanpath.Handler(cleanpath.WithTrailingSlash(tt.slash))(
+					http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { served = r.URL.EscapedPath() }),
+				)
+				req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", http.NoBody)
+				req.URL = u
+				h.ServeHTTP(httptest.NewRecorder(), req)
+				assert.Equal(t, cleanpath.Clean(u.EscapedPath(), tt.slash), served)
+				if tt.viaMiddleware {
+					assert.Equal(t, served, got, "the same as the middleware")
+				}
+			}
+		})
+	}
 }

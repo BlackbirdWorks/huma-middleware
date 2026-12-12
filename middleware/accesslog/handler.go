@@ -72,7 +72,7 @@ func (a *accessLog) servePlain(w http.ResponseWriter, r *http.Request, next http
 			RemoteAddr: r.RemoteAddr,
 			UserAgent:  r.UserAgent(),
 			RequestID:  reqID,
-			Duration:   cfg.clock().Sub(start),
+			Duration:   max(0, cfg.clock().Sub(start)), // a clock that went backwards gives zero, not a negative time
 			Size:       p.w.n,
 			Status:     statusOf(p.w.status),
 		}

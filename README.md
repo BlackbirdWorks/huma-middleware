@@ -66,11 +66,15 @@ Options: `WithTracerProvider`, `WithMeterProvider`, `WithPropagators`, `WithSpan
 `WithSkipPaths(routes...)`, `WithPublicEndpoint()`, `WithServerName`, `WithSpanOptions`, `WithEnabled`, `WithLogger`.
 `tracing.Handler(next, opts...)` is the same for plain `net/http` routes.
 
-**Panics.** When the rest of the chain panics, the panic is recorded on the span (exception event with the stack,
-error status, status code 500; otelhttp also records the 500 in its metrics), the span is ended, the pooled view is
-returned, and the panic continues with its original value for a recovery middleware to answer. `http.ErrAbortHandler`
-is passed through unrecorded. `tracing.Handler` records the panic the same way but cannot report a status to otelhttp
-without writing a 500 itself, so that request is missing from the metrics.
+**Panics.** When the rest of the chain panics, the panic is recorded on the span (exception event with the stack and
+error status), the span is ended, the pooled view is returned, and the panic continues with its original value for a
+recovery middleware to answer. Status code 500 is set on the span, and reported to otelhttp for its metrics, only when
+the response had not started; after a started response the real status stays. In the huma form (`tracing.New`),
+"started" means a final status was set on the huma context: a handler that writes a body without setting a status, and
+then panics, is not seen as started (the span gets the 500 although the client got a 200). In `tracing.Handler`, a
+final status, a body write, a flush, a `ReadFrom` copy or a hijack count. `http.ErrAbortHandler` is passed through
+unrecorded. `tracing.Handler` records the panic the same way but cannot report a status to otelhttp without writing a
+500 itself, so that request is missing from the metrics.
 
 **Disabled.** When both providers are no-op the middleware is a pass-through: it adds no allocation and no pooled
 view, and logs one line at construction (level Info, through `WithLogger`, `slog.Default()` when nil).
@@ -155,6 +159,39 @@ propagates) and `WithRequestEnrichLogs(fn)` for `Handler`. The enrich function s
 logging middleware runs; put authentication before it, or use `AddAttrs`. The cost is one allocation per request (the
 request state, which is also the context handed on) and the logger when it is first asked for.
 
+Count the loggers that were built with `logging.WithStats(&stats)` (a `logging.Stats`, safe for concurrent use):
+`stats.LoggersBuilt()` is the number of requests that asked for their logger, so a request that logs nothing is
+visible as no increase, and the figure can be exported as a metric. `WithEnrichLogs` and `WithRequestEnrichLogs` are
+given the logger, so with one of them the middleware builds it for every request and the counter rises by one per
+request.
+
+<!-- example: logging ExampleWithStats -->
+```go
+func ExampleWithStats() {
+	var stats logging.Stats
+
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("example", "1.0.0"))
+	api.UseMiddleware(logging.New(logging.WithLogger(slog.New(slog.DiscardHandler)), logging.WithStats(&stats)))
+	huma.Get(api, "/quiet", func(context.Context, *struct{}) (*struct{}, error) { return &struct{}{}, nil })
+	huma.Get(api, "/noisy", func(ctx context.Context, _ *struct{}) (*struct{}, error) {
+		logging.FromContext(ctx).InfoContext(ctx, "hello")
+
+		return &struct{}{}, nil
+	})
+
+	for _, path := range []string{"/quiet", "/noisy", "/noisy"} {
+		mux.ServeHTTP(
+			httptest.NewRecorder(),
+			httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, http.NoBody),
+		)
+	}
+	fmt.Println("loggers built:", stats.LoggersBuilt())
+	// Output:
+	// loggers built: 2
+}
+```
+
 ## accesslog
 
 One access log record per request, after the response, without allocating: no context value, no request copy, no
@@ -184,7 +221,7 @@ The record has `method`, `path` (never the query string), `route`, `operation_id
 plain routes (the route is the `ServeMux` pattern).
 
 Options: `WithLogger` (nil or absent means `slog.Default()`, resolved on every request), `WithFields`, `WithLevels`,
-`WithClock`, `WithMessage`, `WithSkip(fn)` and `WithRequestSkip(fn)`, `WithAttrs(fn)` (extra attributes),
+`WithClock` (the source of the duration and of the record's time, which is logged in UTC), `WithMessage`, `WithSkip(fn)` and `WithRequestSkip(fn)`, `WithAttrs(fn)` (extra attributes),
 `WithHeaders(names...)` with `WithRedactedHeaders(names...)` (Authorization, cookies and API key headers are redacted by
 default), `WithRequestIDHeader(name)` (the request's ID, else the same header of the response when the record is
 written) and `WithRequestIDGenerator(fn)` (creates the ID when the request has none and sets it on the response), and
@@ -263,10 +300,43 @@ func ExampleNew() {
 ```
 
 It logs at error level through the request logger (`logging.FromContext`, so the record carries the request attributes)
-with the panic value and the stack, marks the active span as error if one is still recording (OpenTelemetry API only),
+with the panic value and the stack, marks the active span as error if one is still recording (OpenTelemetry API only; status code 500 is set on it only when the response had not started),
 and, if nothing was written yet (a final status, a body write or a flush counts as written; an early hint does not), answers 500 in huma's error model (`huma.WriteErr`), or with your `WithHandler`; with a nil `api` and no handler it answers a plain text 500.
 `http.ErrAbortHandler` is raised again, not swallowed. Options: `WithLogger`, `WithStack(bool)`, `WithStackSize(n)`,
-`WithHandler`, `WithSkip`; `recovery.Handler(opts...)` is the `net/http` form (`WithRequestHandler`, `WithRequestSkip`).
+`WithHandler`, `WithSkip`, `WithOnPanic`, `WithMaxValueRunes`; `recovery.Handler(opts...)` is the `net/http` form (`WithRequestHandler`, `WithRequestSkip`).
+
+`recovery.WithOnPanic(fn)` calls `fn(ctx, recovered, responseStarted)` once for every recovered panic, after the panic was
+logged and the response written, so an application can count it or raise an alert (`recovered` is the value as it was
+passed to `panic`; `responseStarted` is true when the 500 could not be written; a panic in `fn` is recovered and logged;
+`http.ErrAbortHandler` does not call it; it also runs when a `WithHandler` function panics). `ctx` keeps the request values but is
+not cancelled when the client goes away and has no deadline. `fn` runs synchronously after the response was written, so a slow
+`fn` holds the connection: count or push a metric there and hand long work to a goroutine. `recovery.WithMaxValueRunes(n)` bounds the panic value written to the log
+record, to the span status and to the recorded exception: it is cut on a rune boundary after `n` runes (default 1024;
+`n <= 0` means the default). A string is cut before it is copied and a `[]byte` is formatted from its first `n` bytes only; a value
+of another type is formatted in full first, then cut. `tracing` bounds the panic text it records with the same default.
+
+<!-- example: recovery ExampleWithOnPanic -->
+```go
+func ExampleWithOnPanic() {
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("example", "1.0.0"))
+	api.UseMiddleware(recovery.New(api,
+		recovery.WithLogger(slog.New(slog.DiscardHandler)),
+		recovery.WithMaxValueRunes(16),
+		recovery.WithOnPanic(func(_ context.Context, recovered any, responseStarted bool) {
+			fmt.Println("panic:", recovered, "started:", responseStarted)
+		}),
+	))
+	huma.Get(api, "/boom", func(context.Context, *struct{}) (*struct{}, error) { panic("something broke") })
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/boom", http.NoBody))
+	fmt.Println(rec.Code)
+	// Output:
+	// panic: something broke started: false
+	// 500
+}
+```
 
 ## compression
 
@@ -450,6 +520,25 @@ StripSlash | AddSlash)` must match how the router registers its routes (with `St
 a `/docs/` subtree pattern, `/docs/` becomes `/docs`, which the mux redirects back: a loop). `WithSkip(fn)`; `CONNECT` and
 `OPTIONS *` are untouched. An already clean path costs no allocation.
 
+`cleanpath.Clean(escapedPath, trailingSlash)` is the cleaning step the middleware applies to the requests it cleans (with
+the same trailing slash policy; skipped requests, `CONNECT`, `OPTIONS *` and opaque URLs are left alone), for code that has
+to agree with it (a filter or an access rule that sees the path before the middleware does): it works on the escaped
+path, treats `%2e` and `%2E` as dots, keeps `%2f` as data, percent-encodes a raw backslash (`%5C`, so a result is never scheme-relative), gives an empty path `/`, and returns its argument without
+allocating when it is already clean.
+
+<!-- example: cleanpath ExampleClean -->
+```go
+func ExampleClean() {
+	fmt.Println(cleanpath.Clean("/public/%2e%2e/admin", cleanpath.KeepSlash))
+	fmt.Println(cleanpath.Clean("/a//b/./c/", cleanpath.StripSlash))
+	fmt.Println(cleanpath.Clean("/a%2fb/..", cleanpath.KeepSlash))
+	// Output:
+	// /admin
+	// /a/b/c
+	// /
+}
+```
+
 ## All together
 
 ```go
@@ -514,8 +603,9 @@ func main() {
   combination records:
   - recovery inside tracing (above): recovery marks the span (exception `*recovery.PanicError`), writes the 500, and
     tracing and its metrics see the 500 as a normal response;
-  - recovery outside tracing: tracing records the panic on the span first (exception `*tracing.PanicError`, status 500,
-    the 500 also in the metrics) and raises it again; recovery logs it and answers; the span is not marked twice;
+  - recovery outside tracing: tracing records the panic on the span first (exception `*tracing.PanicError`, status 500
+    when the response had not started, the 500 then also in the metrics of the huma form) and raises it again;
+    recovery logs it and answers; the span is not marked twice;
   - recovery outside accesslog: the panic crosses it, and no access log record is written for that request.
 - **compression innermost**: it wraps the handler's response, and everything outside it sees the final status and the
   bytes actually sent (`accesslog` counts the compressed size).

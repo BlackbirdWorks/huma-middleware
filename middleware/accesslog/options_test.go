@@ -622,34 +622,89 @@ func TestRecord_RequestURI(t *testing.T) {
 	}
 }
 
-// TestWithClock covers the clock of the durations.
+// TestWithClock covers the clock of the durations and of the time of the record.
 func TestWithClock(t *testing.T) {
 	t.Parallel()
 
-	tests := []optionCase{
-		{
-			name: "nil clock ignored",
-			opts: []accesslog.Option{accesslog.WithClock(nil)},
-			check: func(t *testing.T, lines []map[string]any) {
-				t.Helper()
-				requestLine(t, lines)
-			},
-		},
-		{
-			name: "stepping clock",
-			opts: []accesslog.Option{accesslog.WithClock(stepClock(time.Second))},
-			check: func(t *testing.T, lines []map[string]any) {
-				t.Helper()
-				assert.Positive(t, requestLine(t, lines)["duration"])
-			},
-		},
+	tests := []struct {
+		run  func(t *testing.T)
+		name string
+	}{
+		{name: "nil clock ignored", run: func(t *testing.T) {
+			t.Helper()
+			runOption(t, optionCase{
+				opts:  []accesslog.Option{accesslog.WithClock(nil)},
+				check: func(t *testing.T, lines []map[string]any) { t.Helper(); requestLine(t, lines) },
+			})
+		}},
+		{name: "stepping clock", run: func(t *testing.T) {
+			t.Helper()
+			runOption(t, optionCase{
+				opts: []accesslog.Option{accesslog.WithClock(stepClock(time.Second))},
+				check: func(t *testing.T, lines []map[string]any) {
+					t.Helper()
+					assert.Positive(t, requestLine(t, lines)["duration"])
+				},
+			})
+		}},
+		{name: "clock going backwards", run: func(t *testing.T) {
+			t.Helper()
+			runOption(t, optionCase{
+				opts: []accesslog.Option{accesslog.WithClock(stepClock(-time.Second))},
+				check: func(t *testing.T, lines []map[string]any) {
+					t.Helper()
+					assert.EqualValues(t, 0, requestLine(t, lines)["duration"], "never a negative duration")
+				},
+			})
+			buf := &syncBuffer{}
+			h := accesslog.Handler(
+				accesslog.WithLogger(slog.New(slog.NewJSONHandler(buf, nil))),
+				accesslog.WithClock(stepClock(-time.Second)),
+			)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			serve(h, "/users/1")
+			assert.EqualValues(t, 0, requestLine(t, buf.lines(t))["duration"])
+		}},
+		{name: "record time in utc", run: runRecordTimeUTC},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			runOption(t, tt)
+			tt.run(t)
 		})
 	}
+}
+
+// runRecordTimeUTC checks that the time of the record is the instant of the clock, in UTC, under every adapter and in
+// the net/http form: the clock is set in a zone that is not UTC.
+func runRecordTimeUTC(t *testing.T) {
+	t.Helper()
+	zone := time.FixedZone("far", 5*3600+1800)
+	instant := time.Date(2026, 3, 4, 10, 36, 7, 123, zone)
+	clock := accesslog.WithClock(func() time.Time { return instant })
+	want := "2026-03-04T05:06:07.000000123Z"
+	read := func(t *testing.T, buf *syncBuffer) {
+		t.Helper()
+		assert.Equal(t, want, requestLine(t, buf.lines(t))["time"])
+	}
+	for an, b := range builders() {
+		t.Run(an, func(t *testing.T) {
+			t.Parallel()
+			buf := &syncBuffer{}
+			h, api := b(t)
+			api.UseMiddleware(accesslog.New(accesslog.WithLogger(slog.New(slog.NewJSONHandler(buf, nil))), clock))
+			register(api)
+			serve(h, "/users/1")
+			read(t, buf)
+		})
+	}
+	t.Run("handler", func(t *testing.T) {
+		t.Parallel()
+		buf := &syncBuffer{}
+		h := accesslog.Handler(accesslog.WithLogger(slog.New(slog.NewJSONHandler(buf, nil))), clock)(
+			http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		serve(h, "/users/1")
+		read(t, buf)
+	})
 }
 
 // TestWithRequestSkip covers the requests that are not logged in the net/http form.

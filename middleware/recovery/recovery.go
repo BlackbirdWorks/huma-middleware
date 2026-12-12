@@ -9,10 +9,16 @@
 //     falls back to [slog.Default]) or the logger given with [WithLogger];
 //   - the active span, if there is one that is still recording, gets the
 //     exception (with the stack), the error status and status code 500 (the
-//     OpenTelemetry API only; no SDK is imported);
+//     OpenTelemetry API only; no SDK is imported); the status code is set only when
+//     the response had not started, because then it is the one this middleware
+//     writes;
 //   - if nothing was written yet, a 500 response is written: through huma's
 //     error model by default (huma.WriteErr), or by the function given with
-//     [WithHandler] / [WithRequestHandler].
+//     [WithHandler] / [WithRequestHandler];
+//   - the function given with [WithOnPanic], if any, is called last.
+//
+// The panic value is written to the log record and to the span as text of at
+// most [WithMaxValueRunes] runes (1024 by default).
 //
 // [http.ErrAbortHandler] is not recovered: it is the standard way for a handler
 // to abort a response, and it is raised again as the net/http contract says.
@@ -33,13 +39,11 @@
 package recovery
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"runtime"
 	"sync"
@@ -51,13 +55,18 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/blackbirdworks/huma-middleware/internal/bodywriter"
+	"github.com/blackbirdworks/huma-middleware/internal/panictext"
+	"github.com/blackbirdworks/huma-middleware/internal/startwriter"
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 )
 
 // Middleware is the huma middleware signature.
 type Middleware = func(ctx huma.Context, next func(huma.Context))
 
-const defaultStackSize = 4096
+const (
+	defaultStackSize = 4096
+	defaultMaxRunes  = 1024
+)
 
 // Option configures [New] and [Handler].
 type Option func(*config)
@@ -68,12 +77,14 @@ type config struct {
 	reqHandler func(http.ResponseWriter, *http.Request, any)
 	skip       func(huma.Context) bool
 	reqSkip    func(*http.Request) bool
+	onPanic    func(context.Context, any, bool)
 	stackSize  int
+	maxRunes   int
 	noStack    bool
 }
 
 func newConfig(opts []Option) *config {
-	c := &config{stackSize: defaultStackSize}
+	c := &config{stackSize: defaultStackSize, maxRunes: defaultMaxRunes}
 	for _, o := range opts {
 		o(c)
 	}
@@ -91,6 +102,40 @@ func WithStack(enabled bool) Option { return func(c *config) { c.noStack = !enab
 // WithStackSize sets the size in bytes of the buffer the stack is captured in
 // (default 4096). Longer stacks are cut.
 func WithStackSize(n int) Option { return func(c *config) { c.stackSize = max(n, 1) } }
+
+// WithMaxValueRunes bounds the panic value written to the log record, to the span status and to the exception
+// recorded on the span: the text of the value is cut after n runes, on a rune boundary (a multi-byte character is never
+// split). The default is 1024; n <= 0 means the default. The value given to [WithOnPanic] and [WithHandler] is
+// never cut.
+//
+// The bound also limits the work for the common big values: a string is cut before anything is copied, and a []byte
+// is formatted from its first n bytes only. A value of another type is formatted in full first, and then cut (an error
+// or a [fmt.Stringer] builds its text itself, so it cannot be bounded earlier).
+func WithMaxValueRunes(n int) Option {
+	return func(c *config) {
+		c.maxRunes = defaultMaxRunes
+		if n > 0 {
+			c.maxRunes = n
+		}
+	}
+}
+
+// WithOnPanic calls fn once for every recovered panic, on the request goroutine, after the middleware has logged it,
+// marked the span and written the response, so that an application can count it or raise an alert. recovered is the
+// value passed to panic, not cut; responseStarted tells whether the response had already started when the panic
+// happened (the 500 is then not written). It is not called for [http.ErrAbortHandler]. A panic in fn is recovered
+// and logged, and does not leave the middleware. A nil fn is ignored.
+//
+// It is also called when the function given with [WithHandler] or [WithRequestHandler] panics: the order is the log
+// record, the span, the handler function, then fn (also after a handler function that failed to write).
+//
+// ctx carries the values of the request context (the span, the logger), is not cancelled when the client goes away
+// and has no deadline: work bound to it keeps running after a dropped connection. fn runs synchronously, after the
+// response was written to the response writer: a slow fn holds the connection and the server's pooled objects. Count
+// the panic or push a metric in fn, and hand long work (an alert call, a retry) to a goroutine of its own.
+func WithOnPanic(fn func(ctx context.Context, recovered any, responseStarted bool)) Option {
+	return func(c *config) { c.onPanic = fn }
+}
 
 // WithHandler sets the function that writes the response for a recovered panic
 // in [New], instead of the default 500 in huma's error model. It is only called
@@ -113,12 +158,23 @@ func WithRequestSkip(fn func(*http.Request) bool) Option { return func(c *config
 
 // PanicError is the error recorded on a span for a recovered panic.
 type PanicError struct {
-	// Value is what was passed to panic.
+	// Value is what was passed to panic, always the original value whatever its length.
 	Value any
+
+	// text is the text of Value cut by [WithMaxValueRunes], used by Error when cut is true.
+	text string
+	cut  bool
 }
 
-// Error implements error.
-func (e *PanicError) Error() string { return fmt.Sprintf("panic: %v", e.Value) }
+// Error implements error. The text of a value longer than the bound of [WithMaxValueRunes] is cut; Value is not
+// changed.
+func (e *PanicError) Error() string {
+	if e.cut {
+		return "panic: " + e.text
+	}
+
+	return fmt.Sprintf("panic: %v", e.Value)
+}
 
 // isAbort reports whether v is [http.ErrAbortHandler].
 func isAbort(v any) bool {
@@ -127,25 +183,51 @@ func isAbort(v any) bool {
 	return ok && errors.Is(err, http.ErrAbortHandler)
 }
 
-// report logs the panic and marks the active span.
-func (c *config) report(ctx context.Context, v any) {
-	logger := c.logger
-	if logger == nil {
-		logger = logging.FromContext(ctx)
+// log returns the logger of the recovered panics.
+func (c *config) log(ctx context.Context) *slog.Logger {
+	if c.logger != nil {
+		return c.logger
 	}
+
+	return logging.FromContext(ctx)
+}
+
+// report logs the panic and marks the active span; started tells whether the response had started.
+func (c *config) report(ctx context.Context, v any, started bool) {
+	text, wasCut := panictext.Of(v, c.maxRunes)
 	attrs := make([]slog.Attr, 0, 2) //nolint:mnd // the panic value and the stack
-	attrs = append(attrs, slog.String("panic", fmt.Sprint(v)))
+	attrs = append(attrs, slog.String("panic", text))
 	if !c.noStack {
 		attrs = append(attrs, slog.String("stack", c.stack()))
 	}
-	logger.LogAttrs(ctx, slog.LevelError, "panic recovered", attrs...)
+	c.log(ctx).LogAttrs(ctx, slog.LevelError, "panic recovered", attrs...)
 
 	if span := trace.SpanFromContext(ctx); span.IsRecording() {
 		err := &PanicError{Value: v}
+		if wasCut {
+			err.text, err.cut = text, true
+		}
 		span.RecordError(err, trace.WithStackTrace(!c.noStack))
 		span.SetStatus(codes.Error, err.Error())
-		span.SetAttributes(attribute.Int("http.response.status_code", http.StatusInternalServerError))
+		if !started {
+			// The 500 is the status written by this middleware; after a started response the status is not ours.
+			span.SetAttributes(attribute.Int("http.response.status_code", http.StatusInternalServerError))
+		}
 	}
+}
+
+// notify calls the hook of [WithOnPanic]; a panic in it is logged and goes no further.
+func (c *config) notify(ctx context.Context, v any, started bool) {
+	if c.onPanic == nil {
+		return
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			text, _ := panictext.Of(p, c.maxRunes)
+			c.log(ctx).LogAttrs(ctx, slog.LevelError, "panic hook panicked", slog.String("panic", text))
+		}
+	}()
+	c.onPanic(context.WithoutCancel(ctx), v, started)
 }
 
 func (c *config) stack() string {
@@ -184,8 +266,10 @@ func New(api huma.API, opts ...Option) Middleware {
 			if isAbort(v) {
 				panic(v)
 			}
-			cfg.report(ctx.Context(), v)
-			if g.wrote.Load() {
+			started := g.wrote.Load()
+			cfg.report(ctx.Context(), v, started)
+			defer cfg.notify(ctx.Context(), v, started)
+			if started {
 				return // the response is already on its way, there is nothing left to write
 			}
 			switch {
@@ -253,7 +337,7 @@ func (t *tracker) FlushError() error {
 
 // SetStatus notes the status; an informational one (103 Early Hints) does not start the final response.
 func (g *guard) SetStatus(code int) {
-	if !interim(code) {
+	if !startwriter.Interim(code) {
 		g.wrote.Store(true)
 	}
 	g.ctxBase.SetStatus(code)
@@ -297,11 +381,7 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 
 				return
 			}
-			tw := &trackWriter{ResponseWriter: w}
-			var out http.ResponseWriter = tw
-			if _, ok := w.(http.Hijacker); ok {
-				out = hijackTracker{tw}
-			}
+			out, wasStarted := startwriter.Wrap(w)
 			defer func() {
 				v := recover()
 				if v == nil {
@@ -310,69 +390,18 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 				if isAbort(v) {
 					panic(v)
 				}
-				cfg.report(r.Context(), v)
+				started := wasStarted()
+				cfg.report(r.Context(), v, started)
+				defer cfg.notify(r.Context(), v, started)
 				switch {
-				case tw.wrote:
+				case started:
 				case cfg.reqHandler != nil:
-					cfg.reqHandler(tw, r, v)
+					cfg.reqHandler(out, r, v)
 				default:
-					http.Error(tw, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+					http.Error(out, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 				}
 			}()
 			next.ServeHTTP(out, r)
 		})
 	}
 }
-
-// interim reports whether the status is informational (103 Early Hints): not the final one.
-// 101 Switching Protocols ends the exchange and is final.
-func interim(code int) bool {
-	return code >= http.StatusContinue && code < http.StatusOK && code != http.StatusSwitchingProtocols
-}
-
-// trackWriter remembers whether the response was started.
-type trackWriter struct {
-	http.ResponseWriter
-
-	wrote bool
-}
-
-func (w *trackWriter) WriteHeader(code int) {
-	// An informational status (103 Early Hints) does not start the final response.
-	w.wrote = w.wrote || !interim(code)
-	w.ResponseWriter.WriteHeader(code)
-}
-
-// hijackTracker is the writer given to handlers when the underlying writer is an
-// [http.Hijacker], so that a direct w.(http.Hijacker) assertion succeeds exactly
-// when it would have on the underlying writer.
-type hijackTracker struct {
-	*trackWriter
-}
-
-// Hijack lets handlers take over the connection (upgrades).
-func (w hijackTracker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	w.wrote = true
-
-	return http.NewResponseController(w.ResponseWriter).Hijack() //nolint:wrapcheck // the writer's own error
-}
-
-func (w *trackWriter) Write(p []byte) (int, error) {
-	w.wrote = true
-
-	return w.ResponseWriter.Write(p) //nolint:wrapcheck // transparent pass-through of the response writer error
-}
-
-// Flush keeps streaming responses working.
-func (w *trackWriter) Flush() { _ = w.FlushError() }
-
-// FlushError flushes the response, noting that it started, and returns what the
-// underlying writer reports, for [http.ResponseController].
-func (w *trackWriter) FlushError() error {
-	w.wrote = true
-
-	return http.NewResponseController(w.ResponseWriter).Flush() //nolint:wrapcheck // the writer's own error
-}
-
-// Unwrap exposes the underlying writer to [http.ResponseController].
-func (w *trackWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }

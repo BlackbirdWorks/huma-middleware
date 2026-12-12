@@ -4,12 +4,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humachi"
@@ -29,6 +35,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
+	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
 )
 
@@ -176,6 +183,8 @@ func TestNew(t *testing.T) {
 		{name: "default propagator", run: runDefaultPropagatorAndNoOperation},
 		{name: "pooled views", run: runPooledViewsAreNeverShared},
 		{name: "panic", run: runPanicIsRecordedAndRaisedAgain},
+		{name: "clean views after a panic", run: runViewsAreCleanAfterAPanic},
+		{name: "recovery outside", run: runRecoveryOutsideTracing},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -310,16 +319,132 @@ func runPooledViewsAreNeverShared(t *testing.T) {
 	}
 }
 
+// runViewsAreCleanAfterAPanic panics through tracing, recovery being outside it so that the panic crosses tracing,
+// with a request that carries a user agent and a parent trace, then serves more requests: none shows anything of the
+// panicked one.
+func runViewsAreCleanAfterAPanic(t *testing.T) {
+	t.Helper()
+
+	const leakyAgent, parent = "leaky-agent", "4bf92f3577b34da6a3ce929d0e0e4736"
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("t", "1"))
+	api.UseMiddleware(
+		recovery.New(api, recovery.WithLogger(slog.New(slog.DiscardHandler))),
+		tracing.New(tracing.WithTracerProvider(tp), tracing.WithPropagators(propagation.TraceContext{})),
+	)
+	huma.Get(api, "/boom", func(context.Context, *struct{}) (*struct{}, error) { panic(panicMsg) })
+	huma.Get(api, "/ok", func(context.Context, *struct{}) (*struct{}, error) { return &struct{}{}, nil })
+
+	serve := func(path string, hdr ...string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, http.NoBody)
+		for i := 0; i+1 < len(hdr); i += 2 {
+			req.Header.Set(hdr[i], hdr[i+1])
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		return rec
+	}
+	rec := serve("/boom", "User-Agent", leakyAgent, "Traceparent", "00-"+parent+"-00f067aa0ba902b7-01")
+	assert.Equal(t, http.StatusInternalServerError, rec.Code, "recovery answers, the panic crossed tracing")
+	for range 20 {
+		assert.Equal(t, http.StatusNoContent, serve("/ok").Code)
+	}
+
+	spans := exp.GetSpans()
+	require.Len(t, spans, 21)
+	assert.Equal(t, parent, spans[0].SpanContext.TraceID().String())
+	assert.Equal(t, codes.Error, spans[0].Status.Code)
+	for _, sp := range spans[1:] {
+		assert.NotEqual(t, parent, sp.SpanContext.TraceID().String(), "no parent from the panicked request")
+		assert.False(t, sp.Parent.IsValid())
+		assert.Equal(t, codes.Unset, sp.Status.Code)
+		for _, kv := range sp.Attributes {
+			assert.NotContains(t, kv.Value.String(), leakyAgent, "attribute %s", kv.Key)
+		}
+		assert.Empty(t, sp.Events, "no exception of the panicked request")
+	}
+}
+
+// panicRow is a panic served through one form of the middleware.
+type panicRow struct {
+	value        any
+	name         string
+	wantMessage  string
+	wantRecorded bool
+	// late means the handler started the response (202 and a body) before it panicked.
+	late bool
+}
+
+// serve runs the row through the form and returns the value the panic was raised again with.
+func (tt panicRow) serve(form string, opts []tracing.Option) any {
+	var raised any
+	func() {
+		defer func() { raised = recover() }()
+		tt.run(form, opts)
+	}()
+
+	return raised
+}
+
+// run serves the row through the form.
+func (tt panicRow) run(form string, opts []tracing.Option) {
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/boom", http.NoBody)
+	if form == formHandler {
+		tracing.Handler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if tt.late {
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte("partial"))
+			}
+			panic(tt.value)
+		}), opts...).ServeHTTP(httptest.NewRecorder(), req)
+
+		return
+	}
+	op := &huma.Operation{OperationID: panicMsg, Path: "/boom"}
+	hctx := humatest.NewContext(op, req, httptest.NewRecorder())
+	tracing.New(opts...)(hctx, func(c huma.Context) {
+		if tt.late {
+			c.SetStatus(http.StatusAccepted)
+		}
+		panic(tt.value)
+	})
+}
+
+// check asserts what the span of the row holds: the exception, and status code 500 only before the response started.
+func (tt panicRow) check(t *testing.T, s tracetest.SpanStub) {
+	t.Helper()
+	assert.Equal(t, codes.Error, s.Status.Code)
+	recorded := panicEvents(s)
+	require.Len(t, recorded, 1)
+	assert.Equal(t, tt.wantMessage, recorded[0]["exception.message"])
+	assert.Contains(t, recorded[0]["exception.stacktrace"], "tracing_test.go")
+	code, ok := attr(s.Attributes, "http.response.status_code")
+	if tt.late {
+		assert.False(t, ok && code.AsInt64() == http.StatusInternalServerError, "no 500 after a started response")
+
+		return
+	}
+	require.True(t, ok)
+	assert.EqualValues(t, http.StatusInternalServerError, code.AsInt64())
+}
+
 func runPanicIsRecordedAndRaisedAgain(t *testing.T) {
 	t.Helper()
 
-	tests := []struct {
-		value        any
-		name         string
-		wantMessage  string
-		wantRecorded bool
-	}{
-		{name: "string", value: panicMsg, wantMessage: "panic: boom", wantRecorded: true},
+	tests := []panicRow{
+		{name: "string", value: panicMsg, wantMessage: wantPanicBoom, wantRecorded: true},
+		{name: "after a started response", value: panicMsg, wantMessage: wantPanicBoom, wantRecorded: true, late: true},
+		{
+			name: "big string", value: strings.Repeat("x", 5000), wantMessage: "panic: " + strings.Repeat("x", 1024),
+			wantRecorded: true,
+		},
+		{
+			name: "big bytes", value: bytes.Repeat([]byte{7}, 5000),
+			wantMessage: "panic: " + ("[" + strings.Repeat("7 ", 600))[:1024], wantRecorded: true, late: true,
+		},
 		{name: "error", value: errDomain, wantMessage: "panic: domain failure", wantRecorded: true},
 		{name: "abort handler is not an error", value: http.ErrAbortHandler, wantRecorded: false},
 	}
@@ -331,43 +456,21 @@ func runPanicIsRecordedAndRaisedAgain(t *testing.T) {
 				reader := sdkmetric.NewManualReader()
 				tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
 				mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-				opts := []tracing.Option{
+				raised := tt.serve(form, []tracing.Option{
 					tracing.WithTracerProvider(tp), tracing.WithMeterProvider(mp),
 					tracing.WithPropagators(propagation.TraceContext{}),
-				}
-				req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/boom", http.NoBody)
-				run := func() {
-					if form == formHandler {
-						h := tracing.Handler(
-							http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(tt.value) }),
-							opts...)
-						h.ServeHTTP(httptest.NewRecorder(), req)
-
-						return
-					}
-					op := &huma.Operation{OperationID: panicMsg, Path: "/boom"}
-					hctx := humatest.NewContext(op, req, httptest.NewRecorder())
-					tracing.New(opts...)(hctx, func(huma.Context) { panic(tt.value) })
-				}
-				assert.PanicsWithValue(t, tt.value, run, "the original value is raised again")
+				})
+				assert.Equal(t, tt.value, raised, "the original value is raised again")
 
 				spans := exp.GetSpans()
 				require.Len(t, spans, 1, "the span is ended")
-				s := spans[0]
-				recorded := panicEvents(s)
 				if !tt.wantRecorded {
-					assert.Empty(t, recorded)
+					assert.Empty(t, panicEvents(spans[0]))
 
 					return
 				}
-				assert.Equal(t, codes.Error, s.Status.Code)
-				require.Len(t, recorded, 1)
-				assert.Equal(t, tt.wantMessage, recorded[0]["exception.message"])
-				assert.Contains(t, recorded[0]["exception.stacktrace"], "tracing_test.go")
-				code, ok := attr(s.Attributes, "http.response.status_code")
-				require.True(t, ok)
-				assert.EqualValues(t, http.StatusInternalServerError, code.AsInt64())
-				if form == formHuma {
+				tt.check(t, spans[0])
+				if form == formHuma && !tt.late {
 					assert.Equal(
 						t,
 						[]string{"/boom"},
@@ -392,6 +495,8 @@ func TestHandler(t *testing.T) {
 		{name: "no pattern", run: runHandlerNameFormatterWithoutPattern},
 		{name: "route on the span", run: runHandlerPutsTheRouteOnTheSpan},
 		{name: "multipart and pattern", run: runHandlerGivesBackWhatItsCopyLearned},
+		{name: "read from", run: runHandlerKeepsReadFrom},
+		{name: "panic value", run: runHandlerKeepsThePanicValue},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -496,6 +601,256 @@ func runHandlerPutsTheRouteOnTheSpan(t *testing.T) {
 			assert.Equal(t, tt.wantRoute != "", ok)
 			assert.Equal(t, tt.wantRoute, route.AsString())
 		})
+	}
+}
+
+// longError is an error with a long message.
+type longError string
+
+func (e longError) Error() string { return string(e) }
+
+// capturedSpan keeps the errors recorded on a span.
+type capturedSpan struct {
+	trace.Span
+
+	errs *[]error
+}
+
+func (s capturedSpan) RecordError(err error, opts ...trace.EventOption) {
+	*s.errs = append(*s.errs, err)
+	s.Span.RecordError(err, opts...)
+}
+
+// capturingTracer starts spans that keep their recorded errors.
+type capturingTracer struct {
+	trace.Tracer
+
+	errs *[]error
+}
+
+func (c capturingTracer) Start(
+	ctx context.Context, name string, opts ...trace.SpanStartOption,
+) (context.Context, trace.Span) {
+	ctx, span := c.Tracer.Start(ctx, name, opts...) //nolint:spancheck // the caller ends the span
+	wrapped := capturedSpan{Span: span, errs: c.errs}
+
+	return trace.ContextWithSpan(ctx, wrapped), wrapped //nolint:spancheck // see above
+}
+
+// capturingProvider hands out capturingTracers.
+type capturingProvider struct {
+	trace.TracerProvider
+
+	errs *[]error
+}
+
+func (c capturingProvider) Tracer(name string, opts ...trace.TracerOption) trace.Tracer {
+	return capturingTracer{Tracer: c.TracerProvider.Tracer(name, opts...), errs: c.errs}
+}
+
+// runHandlerKeepsThePanicValue checks that PanicError.Value is the original value, a string or not, long or short,
+// while its message is bounded.
+func runHandlerKeepsThePanicValue(t *testing.T) {
+	t.Helper()
+
+	long := strings.Repeat("x", 10<<20)
+	tests := []struct {
+		value   any
+		name    string
+		wantLen int
+	}{
+		{name: "short string", value: panicMsg, wantLen: len("panic: boom")},
+		{name: "long string", value: long, wantLen: len("panic: ") + 1024},
+		{name: "long error", value: longError(long), wantLen: len("panic: ") + 1024},
+		{name: "other type", value: 42, wantLen: len("panic: 42")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var errs []error
+			tp := capturingProvider{TracerProvider: sdktrace.NewTracerProvider(), errs: &errs}
+			h := tracing.Handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(tt.value) }),
+				tracing.WithTracerProvider(tp))
+			assert.PanicsWithValue(t, tt.value, func() {
+				h.ServeHTTP(
+					httptest.NewRecorder(),
+					httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody),
+				)
+			})
+			require.Len(t, errs, 1)
+			var pe *tracing.PanicError
+			require.ErrorAs(t, errs[0], &pe)
+			assert.Equal(t, tt.value, pe.Value, "the original value, whatever its length")
+			assert.Len(t, pe.Error(), tt.wantLen)
+		})
+	}
+}
+
+// The ways readFromHandler serves the file.
+const (
+	modeCopy  = "copy"
+	modePanic = "panic after copy"
+	modeRange = "range"
+)
+
+// readFromStack builds one nesting of tracing.Handler and recovery.Handler around next.
+type readFromStack func(next http.Handler, tp *sdktrace.TracerProvider, started chan<- bool) http.Handler
+
+// readFromStacks returns the nestings by name; withRecovery tells which have a recovery layer.
+func readFromStacks() (map[string]readFromStack, map[string]bool) {
+	rec := func(started chan<- bool) func(http.Handler) http.Handler {
+		return recovery.Handler(
+			recovery.WithLogger(slog.New(slog.DiscardHandler)),
+			recovery.WithOnPanic(func(_ context.Context, _ any, responseStarted bool) { started <- responseStarted }),
+		)
+	}
+	stacks := map[string]readFromStack{
+		"tracing": func(next http.Handler, tp *sdktrace.TracerProvider, _ chan<- bool) http.Handler {
+			return tracing.Handler(next, tracing.WithTracerProvider(tp))
+		},
+		"recovery": func(next http.Handler, _ *sdktrace.TracerProvider, started chan<- bool) http.Handler {
+			return rec(started)(next)
+		},
+		"recovery outside tracing": func(next http.Handler, tp *sdktrace.TracerProvider, started chan<- bool) http.Handler {
+			return rec(started)(tracing.Handler(next, tracing.WithTracerProvider(tp)))
+		},
+		"tracing outside recovery": func(next http.Handler, tp *sdktrace.TracerProvider, started chan<- bool) http.Handler {
+			return tracing.Handler(rec(started)(next), tracing.WithTracerProvider(tp))
+		},
+	}
+
+	return stacks, map[string]bool{"recovery": true, "recovery outside tracing": true, "tracing outside recovery": true}
+}
+
+// readFromHandler serves file in the given way and reports what it saw on problems (it runs on the server goroutine).
+func readFromHandler(mode, file string, problems chan<- string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f, err := os.Open(file)
+		if err != nil {
+			problems <- err.Error()
+
+			return
+		}
+		defer func() { _ = f.Close() }()
+		rf, isReaderFrom := w.(io.ReaderFrom)
+		if !isReaderFrom {
+			problems <- "not an io.ReaderFrom"
+		}
+		switch {
+		case mode == modeRange:
+			http.ServeContent(w, r, "data.bin", time.Time{}, f)
+		case isReaderFrom && mode == modePanic:
+			if _, err = rf.ReadFrom(f); err != nil {
+				problems <- err.Error()
+			}
+			panic("after the copy")
+		default:
+			if _, err = io.Copy(w, f); err != nil {
+				problems <- err.Error()
+			}
+		}
+	})
+}
+
+// getAll serves one request on a real server and returns the status and the body once the handler has returned.
+func getAll(t *testing.T, h http.Handler, rangeHeader string) (int, []byte) {
+	t.Helper()
+
+	done := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { done <- struct{}{} }()
+		h.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/data", http.NoBody)
+	require.NoError(t, err)
+	if rangeHeader != "" {
+		req.Header.Set("Range", rangeHeader)
+	}
+	resp, err := srv.Client().Do(req)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	<-done
+
+	return resp.StatusCode, body
+}
+
+// assertNo500 checks that no span got status code 500.
+func assertNo500(t *testing.T, exp *tracetest.InMemoryExporter) {
+	t.Helper()
+
+	for _, sp := range exp.GetSpans() {
+		for _, kv := range sp.Attributes {
+			if kv.Key == "http.response.status_code" {
+				assert.NotEqual(
+					t,
+					int64(http.StatusInternalServerError),
+					kv.Value.AsInt64(),
+					"no 500 on a started response",
+				)
+			}
+		}
+	}
+}
+
+// runHandlerKeepsReadFrom checks, on a real server, that the wrappers keep [io.ReaderFrom] (the sendfile path of
+// [io.Copy] and [http.ServeContent]) in every order, that the bytes arrive, that a panic after ReadFrom sees a
+// started response, and that a range request still answers 206.
+func runHandlerKeepsReadFrom(t *testing.T) {
+	t.Helper()
+
+	content := make([]byte, 1<<20)
+	for i := range content {
+		content[i] = byte(i * 7)
+	}
+	file := filepath.Join(t.TempDir(), "data.bin")
+	require.NoError(t, os.WriteFile(file, content, 0o600))
+
+	tests := []struct {
+		name       string
+		mode       string
+		header     string
+		wantBody   []byte
+		wantStatus int
+	}{
+		{name: "copy", mode: modeCopy, wantStatus: http.StatusOK, wantBody: content},
+		{name: "panic after copy", mode: modePanic, wantStatus: http.StatusOK, wantBody: content},
+		{
+			name:       "range",
+			mode:       "range",
+			header:     "bytes=100-199",
+			wantStatus: http.StatusPartialContent,
+			wantBody:   content[100:200],
+		},
+	}
+	stacks, withRecovery := readFromStacks()
+	for name, build := range stacks {
+		for _, tt := range tests {
+			if tt.mode == modePanic && !withRecovery[name] {
+				continue
+			}
+			t.Run(name+"/"+tt.name, func(t *testing.T) {
+				t.Parallel()
+				exp := tracetest.NewInMemoryExporter()
+				tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+				started := make(chan bool, 1)
+				problems := make(chan string, 8)
+				status, body := getAll(t, build(readFromHandler(tt.mode, file, problems), tp, started), tt.header)
+
+				close(problems)
+				for p := range problems {
+					assert.Fail(t, "handler", p)
+				}
+				assert.Equal(t, tt.wantStatus, status)
+				assert.Equal(t, tt.wantBody, body)
+				if tt.mode == modePanic {
+					assert.True(t, <-started, "the hook sees a started response")
+					assertNo500(t, exp)
+				}
+			})
+		}
 	}
 }
 
@@ -650,9 +1005,10 @@ func detectionCases() []detectionCase {
 }
 
 const (
-	formHuma    = "huma"
-	formHandler = "handler"
-	panicMsg    = "boom"
+	formHuma      = "huma"
+	formHandler   = "handler"
+	panicMsg      = "boom"
+	wantPanicBoom = "panic: boom"
 )
 
 var errDomain = errors.New("domain failure")
@@ -671,4 +1027,62 @@ func panicEvents(s tracetest.SpanStub) []map[string]string {
 	}
 
 	return out
+}
+
+// runRecoveryOutsideTracing puts recovery outside tracing: tracing alone records the panic on the span, with status
+// code 500 only when the response had not started, while recovery answers the client.
+func runRecoveryOutsideTracing(t *testing.T) {
+	t.Helper()
+
+	tests := []struct {
+		name       string
+		wantStatus int
+		late       bool
+		want500    bool
+	}{
+		{name: "before the response", wantStatus: http.StatusInternalServerError, want500: true},
+		{name: "after the response started", late: true, wantStatus: http.StatusAccepted},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			exp := tracetest.NewInMemoryExporter()
+			tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+			mux := http.NewServeMux()
+			api := humago.New(mux, huma.DefaultConfig("t", "1"))
+			api.UseMiddleware(
+				recovery.New(api, recovery.WithLogger(slog.New(slog.DiscardHandler))),
+				tracing.New(tracing.WithTracerProvider(tp), tracing.WithPropagators(propagation.TraceContext{})),
+			)
+			huma.Register(api, huma.Operation{OperationID: "p", Method: http.MethodGet, Path: "/p"},
+				func(context.Context, *struct{}) (*huma.StreamResponse, error) {
+					return &huma.StreamResponse{Body: func(ctx huma.Context) {
+						if tt.late {
+							ctx.SetStatus(http.StatusAccepted)
+							_, _ = ctx.BodyWriter().Write([]byte("partial"))
+						}
+						panic(strings.Repeat("y", 3000))
+					}}, nil
+				})
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/p", http.NoBody))
+			assert.Equal(t, tt.wantStatus, rec.Code)
+
+			spans := exp.GetSpans()
+			require.Len(t, spans, 1)
+			assert.Equal(t, codes.Error, spans[0].Status.Code)
+			recorded := panicEvents(spans[0])
+			require.Len(t, recorded, 1)
+			assert.Equal(
+				t,
+				"panic: "+strings.Repeat("y", 1024),
+				recorded[0]["exception.message"],
+				"the text is bounded",
+			)
+			code, ok := attr(spans[0].Attributes, "http.response.status_code")
+			require.True(t, ok)
+			assert.EqualValues(t, tt.wantStatus, code.AsInt64(), "the status of the client, never a 500 it did not get")
+			assert.Equal(t, tt.want500, code.AsInt64() == http.StatusInternalServerError)
+		})
+	}
 }

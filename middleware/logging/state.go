@@ -50,6 +50,9 @@ func (s *state) requestLogger() *slog.Logger {
 	defer s.mu.Unlock()
 	if s.logger == nil {
 		s.logger = slog.New(&s.handler)
+		if st := s.handler.cfg.stats; st != nil {
+			st.built.Add(1)
+		}
 	}
 
 	return s.logger

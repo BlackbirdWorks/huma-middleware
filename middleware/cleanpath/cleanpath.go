@@ -150,6 +150,40 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 	}
 }
 
+// Clean returns the cleaned form of an escaped path (the form of [url.URL.EscapedPath]): the path cleaning step that
+// [Handler] applies to the requests it cleans (with the same [TrailingSlash] policy; it leaves CONNECT, "OPTIONS *",
+// opaque URLs and the requests of [WithSkip] untouched), for code that has to agree with it, such as a filter or an
+// access rule that sees the path before the middleware does. It returns p itself, without allocating, when p is
+// already clean, and a new string only when it changes something.
+//
+// The rules are those of the package documentation, applied to the segments of p as they are written, never to the
+// decoded path:
+//
+//   - the result always starts with a slash; an empty path, or one without a leading slash, gets one ("" is "/");
+//   - repeated slashes collapse into one ("/a//b" is "/a/b");
+//   - "." segments disappear and ".." segments remove the segment before them, never going above the root ("/a/./b"
+//     is "/a/b", "/../a" is "/a");
+//   - a segment is a dot segment also when its dots are percent-encoded, in any letter case: "%2e" and "%2E" are
+//     ".", and ".%2e", "%2e." and "%2e%2e" are ".." ("/a/%2e%2e/b" is "/b");
+//   - any other escape, in particular "%2f" or "%2F", is data and stays in its segment: it is never a separator and
+//     never decoded ("/a%2fb/c" is unchanged); non-ASCII bytes are kept as they are;
+//   - a path that ends in a "." or ".." segment ("/a/b/..") has no trailing slash, as with [path.Clean];
+//   - a backslash is percent-encoded ("%5C"), as [url.URL.EscapedPath] writes it, so that no result starts with "/\"
+//     (a browser reads it as "//host") or with "//", and a caller that builds a redirect from the result never
+//     gets a scheme-relative URL ("/\evil.com" is "/%5Cevil.com", "//evil.com" is "/evil.com"); an escape written
+//     "%5c" or "%5C" is data and stays as written;
+//   - otherwise the trailing slash follows ts: [KeepSlash] keeps it as written, [StripSlash] removes it,
+//     [AddSlash] adds it; the root "/" is always "/".
+//
+// The input has to be escaped: a decoded path holding a literal "%" or "/" inside a segment would be read wrongly.
+func Clean(p string, ts TrailingSlash) string {
+	if isClean(p, ts) {
+		return p
+	}
+
+	return clean(p, ts)
+}
+
 // serveRewritten serves the request with the cleaned path. net/http removes the temporary files of an
 // upload through the original request, and wrappers around this one read the routing pattern from it:
 // the multipart form and the pattern of the copy are given back to it.
@@ -316,7 +350,7 @@ func isClean(p string, ts TrailingSlash) bool {
 	if p == "/" {
 		return true
 	}
-	if p[1] == '/' || p[1] == '\\' { // "//" and "/\" are scheme-relative: never a clean path
+	if p[1] == '/' { // "//" is scheme-relative: never a clean path
 		return false
 	}
 	trailing := p[len(p)-1] == '/'
@@ -325,7 +359,7 @@ func isClean(p string, ts TrailingSlash) bool {
 	}
 	for rest := p[1:]; rest != ""; {
 		seg, after, _ := strings.Cut(rest, "/")
-		if seg == "" || isDot(seg) || isDotDot(seg) {
+		if seg == "" || isDot(seg) || isDotDot(seg) || strings.IndexByte(seg, '\\') >= 0 {
 			return false
 		}
 		rest = after
@@ -350,7 +384,7 @@ func clean(p string, ts TrailingSlash) string {
 			}
 		default:
 			buf = append(buf, '/')
-			buf = append(buf, seg...)
+			buf = appendSegment(buf, seg)
 		}
 	}
 	if len(buf) == 0 {
@@ -361,4 +395,18 @@ func clean(p string, ts TrailingSlash) string {
 	}
 
 	return string(buf)
+}
+
+// appendSegment appends the segment with its backslashes percent-encoded: an escaped path never holds one, and a
+// leading one would make the result a scheme-relative URL ("/\host").
+func appendSegment(buf []byte, seg string) []byte {
+	for {
+		i := strings.IndexByte(seg, '\\')
+		if i < 0 {
+			return append(buf, seg...)
+		}
+		buf = append(buf, seg[:i]...)
+		buf = append(buf, "%5C"...)
+		seg = seg[i+1:]
+	}
 }

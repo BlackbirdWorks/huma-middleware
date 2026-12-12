@@ -30,6 +30,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
@@ -437,7 +438,7 @@ func runEarlyHintsDoNotStartTheResponse(t *testing.T) {
 	recovery.New(nil, recovery.WithLogger(logger))(hctx, func(c huma.Context) {
 		c.SetStatus(http.StatusEarlyHints)
 		codes = append(codes, rec.last)
-		panic("boom")
+		panic(valBoom)
 	})
 	assert.Equal(t, []int{http.StatusEarlyHints}, codes)
 	assert.Equal(t, http.StatusInternalServerError, rec.last, "the 500 follows the early hints")
@@ -642,7 +643,7 @@ func runHandlerForm(t *testing.T) {
 		wantPanic  bool
 	}{
 		{
-			name: "default plain 500", next: func(http.ResponseWriter, *http.Request) { panic("boom") },
+			name: "default plain 500", next: func(http.ResponseWriter, *http.Request) { panic(valBoom) },
 			wantStatus: 500, wantBody: "Internal Server Error\n",
 		},
 		{
@@ -673,17 +674,17 @@ func runHandlerForm(t *testing.T) {
 			wantBody:   teapotBody,
 			opts: []recovery.Option{
 				recovery.WithRequestHandler(func(w http.ResponseWriter, _ *http.Request, recovered any) {
-					assert.Equal(t, "boom", recovered)
+					assert.Equal(t, valBoom, recovered)
 					w.WriteHeader(http.StatusTeapot)
 					_, _ = w.Write([]byte(teapotBody))
 				}),
 			},
-			next: func(http.ResponseWriter, *http.Request) { panic("boom") },
+			next: func(http.ResponseWriter, *http.Request) { panic(valBoom) },
 		},
 		{
 			name: "skipped", wantPanic: true,
 			opts: []recovery.Option{recovery.WithRequestSkip(func(*http.Request) bool { return true })},
-			next: func(http.ResponseWriter, *http.Request) { panic("boom") },
+			next: func(http.ResponseWriter, *http.Request) { panic(valBoom) },
 		},
 		{
 			name: "abort is raised again", wantPanic: true,
@@ -739,14 +740,14 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 			name: "an early hint does not count as a started response", wantStatus: http.StatusInternalServerError,
 			next: func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusEarlyHints)
-				panic("boom")
+				panic(valBoom)
 			},
 		},
 		{
 			name: "101 does", wantStatus: http.StatusSwitchingProtocols,
 			next: func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusSwitchingProtocols)
-				panic("boom")
+				panic(valBoom)
 			},
 		},
 		{
@@ -757,7 +758,7 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 				assert.False(t, ok, "the capability is not advertised when the writer lacks it")
 				_, _, err := http.NewResponseController(w).Hijack()
 				assert.ErrorIs(t, err, http.ErrNotSupported)
-				panic("boom")
+				panic(valBoom)
 			},
 		},
 		{
@@ -768,14 +769,14 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 					_, _, err := h.Hijack()
 					assert.NoError(t, err)
 				}
-				panic("boom")
+				panic(valBoom)
 			},
 		},
 		{
 			name: "a flush starts the response", wantStatus: 0,
 			next: func(w http.ResponseWriter, _ *http.Request) {
 				assert.NoError(t, http.NewResponseController(w).Flush())
-				panic("boom")
+				panic(valBoom)
 			},
 		},
 		{
@@ -784,7 +785,7 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 				if f, ok := w.(http.Flusher); assert.True(t, ok) {
 					f.Flush()
 				}
-				panic("boom")
+				panic(valBoom)
 			},
 		},
 	}
@@ -814,6 +815,7 @@ func TestPanicError_Error(t *testing.T) {
 		name string
 	}{
 		{name: "message", run: runPanicErrorMessage},
+		{name: "raw value", run: runPanicErrorKeepsTheValue},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -830,7 +832,7 @@ func runPanicErrorMessage(t *testing.T) {
 		value any
 		want  string
 	}{
-		{value: "boom", want: "panic: boom"},
+		{value: valBoom, want: "panic: boom"},
 		{value: errDomain, want: "panic: domain failure"},
 		{value: 42, want: "panic: 42"},
 	}
@@ -838,6 +840,53 @@ func runPanicErrorMessage(t *testing.T) {
 		t.Run(tt.want, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tt.want, (&recovery.PanicError{Value: tt.value}).Error())
+		})
+	}
+}
+
+// capturingSpan keeps the errors recorded on a span.
+type capturingSpan struct {
+	trace.Span
+
+	errs *[]error
+}
+
+func (s capturingSpan) RecordError(err error, opts ...trace.EventOption) {
+	*s.errs = append(*s.errs, err)
+	s.Span.RecordError(err, opts...)
+}
+
+// runPanicErrorKeepsTheValue checks that Value is the original value, cut or not, and that the message is bounded.
+func runPanicErrorKeepsTheValue(t *testing.T) {
+	t.Helper()
+
+	long := strings.Repeat("x", 10<<20)
+	tests := []struct {
+		value   any
+		name    string
+		wantLen int
+	}{
+		{name: "short string", value: valBoom, wantLen: len("panic: boom")},
+		{name: "long string", value: long, wantLen: len("panic: ") + 1024},
+		{name: "other type", value: 42, wantLen: len("panic: 42")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var errs []error
+			tp := sdktrace.NewTracerProvider()
+			inner := recovery.Handler(recovery.WithLogger(slog.New(slog.DiscardHandler)))(
+				http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(tt.value) }))
+			r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody)
+			ctx, span := tp.Tracer("t").Start(r.Context(), "s")
+			defer span.End()
+			ctx = trace.ContextWithSpan(ctx, capturingSpan{Span: span, errs: &errs})
+			inner.ServeHTTP(httptest.NewRecorder(), r.WithContext(ctx))
+			require.Len(t, errs, 1)
+			var pe *recovery.PanicError
+			require.ErrorAs(t, errs[0], &pe)
+			assert.Equal(t, tt.value, pe.Value, "the original value, whatever its length")
+			assert.Len(t, pe.Error(), tt.wantLen)
 		})
 	}
 }

@@ -262,7 +262,7 @@ func (a *accessLog) serve(hctx huma.Context, next func(huma.Context)) {
 			RemoteAddr: hctx.RemoteAddr(),
 			UserAgent:  hctx.Header("User-Agent"),
 			RequestID:  reqID,
-			Duration:   cfg.clock().Sub(start),
+			Duration:   max(0, cfg.clock().Sub(start)), // a clock that went backwards gives zero, not a negative time
 			Size:       c.counter.n.Load(),
 			Status:     statusOf(hctx.Status()),
 		}
@@ -306,7 +306,7 @@ func (a *accessLog) write(ctx context.Context, src reqlog.Source, o *output, r *
 		return
 	}
 	f := &cfg.fields
-	o.rec = slog.NewRecord(time.Now(), level, cfg.message, 0)
+	o.rec = slog.NewRecord(cfg.clock().UTC(), level, cfg.message, 0)
 	attrs := o.attrs[:]
 	if cfg.retain {
 		attrs = make([]slog.Attr, maxAttrs) // a handler that keeps the record needs slices nobody reuses

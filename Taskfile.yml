@@ -4,7 +4,7 @@ version: "3"
 vars:
   # Minimum total statement coverage (percent); override with `task coverage COVERAGE_MIN=90`.
   COVERAGE_MIN: '{{default "100" .COVERAGE_MIN}}'
-  GOLANGCI_LINT_VERSION: v2.15.0
+  GOLANGCI_LINT_VERSION: v2.16.0
   FUZZTIME: '{{default "10s" .FUZZTIME}}'
 
 tasks:

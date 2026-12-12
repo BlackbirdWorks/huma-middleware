@@ -161,7 +161,8 @@ func WithFields(f Fields) Option { return func(c *config) { c.fields = c.fields.
 // WithLevels sets the levels by status class.
 func WithLevels(l Levels) Option { return func(c *config) { c.levels = l } }
 
-// WithClock sets the time source used for the duration (default [time.Now]).
+// WithClock sets the time source used for the duration and for the time of the default record, which is logged in UTC
+// (default [time.Now]).
 func WithClock(now func() time.Time) Option {
 	return func(c *config) {
 		if now != nil {
