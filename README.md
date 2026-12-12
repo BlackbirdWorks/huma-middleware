@@ -304,9 +304,12 @@ and, if nothing was written yet (a final status, a body write or a flush counts 
 `recovery.WithOnPanic(fn)` calls `fn(ctx, recovered, responseStarted)` once for every recovered panic, after the panic was
 logged and the response written, so an application can count it or raise an alert (`recovered` is the value as it was
 passed to `panic`; `responseStarted` is true when the 500 could not be written; a panic in `fn` is recovered and logged;
-`http.ErrAbortHandler` does not call it). `recovery.WithMaxValueRunes(n)` bounds the panic value written to the log
+`http.ErrAbortHandler` does not call it; it also runs when a `WithHandler` function panics). `ctx` keeps the request values but is
+not cancelled when the client goes away and has no deadline. `fn` runs synchronously after the response was written, so a slow
+`fn` holds the connection: count or push a metric there and hand long work to a goroutine. `recovery.WithMaxValueRunes(n)` bounds the panic value written to the log
 record, to the span status and to the recorded exception: it is cut on a rune boundary after `n` runes (default 1024;
-`n <= 0` means the default).
+`n <= 0` means the default). A string is cut before it is copied and a `[]byte` is formatted from its first `n` bytes only; a value
+of another type is formatted in full first, then cut. `tracing` bounds the panic text it records with the same default.
 
 <!-- example: recovery ExampleWithOnPanic -->
 ```go

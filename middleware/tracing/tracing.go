@@ -39,6 +39,9 @@
 //     custom propagator that reads other headers than the ones it declares in
 //     Fields will not find them.
 //   - A panic in a handler is not recorded as an error status by otelhttp.
+//   - A panic is recorded with status code 500 on the span only when the response had not started. In [New] a response
+//     counts as started when a final status was set on the huma context; a body written without a status is not seen
+//     (huma sets the status first).
 //
 // # Cost
 //
@@ -61,6 +64,9 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/blackbirdworks/huma-middleware/internal/panictext"
+	"github.com/blackbirdworks/huma-middleware/internal/startwriter"
 )
 
 // operationName is the otelhttp "operation" argument. It is unused because the
@@ -196,8 +202,14 @@ func serveCall(w http.ResponseWriter, r *http.Request) {
 				panic(v)
 			}
 			c.panicked, c.panicValue = true, v
-			recordPanic(trace.SpanFromContext(r.Context()), v)
-			w.WriteHeader(http.StatusInternalServerError)
+			status, started := c.hctx.Status(), false
+			if status > 0 && !startwriter.Interim(status) {
+				started = true // the client gets this status, not a 500
+			} else {
+				status = http.StatusInternalServerError
+			}
+			recordPanic(trace.SpanFromContext(r.Context()), v, started)
+			w.WriteHeader(status)
 		}
 	}()
 	c.next(huma.WithContext(c.hctx, r.Context()))
@@ -208,9 +220,12 @@ func serveCall(w http.ResponseWriter, r *http.Request) {
 
 // PanicError is the error recorded on a span for a panic.
 type PanicError struct {
-	// Value is what was passed to panic.
+	// Value is what was passed to panic, or its text when that was longer than the bound of [maxPanicRunes] runes.
 	Value any
 }
+
+// maxPanicRunes bounds the text of a panic value on the span, like the default of recovery.WithMaxValueRunes.
+const maxPanicRunes = 1024
 
 // Error implements error.
 func (e *PanicError) Error() string { return fmt.Sprintf("panic: %v", e.Value) }
@@ -224,13 +239,20 @@ func isAbort(v any) bool {
 	return ok && errors.Is(err, http.ErrAbortHandler)
 }
 
-// recordPanic records a panic on the span: an exception event with the stack,
-// the error status and status code 500.
-func recordPanic(span trace.Span, v any) {
+// recordPanic records a panic on the span: an exception event with the stack and the error status, with the value
+// as text of at most [maxPanicRunes] runes. Status code 500 is set only when the response had not started
+// (started is false): after a started response the status is not a 500 of ours, which is the rule of the recovery
+// middleware too.
+func recordPanic(span trace.Span, v any, started bool) {
 	err := &PanicError{Value: v}
+	if text, wasCut := panictext.Of(v, maxPanicRunes); wasCut {
+		err.Value = text
+	}
 	span.RecordError(err, trace.WithStackTrace(true))
 	span.SetStatus(codes.Error, err.Error())
-	span.SetAttributes(attribute.Int("http.response.status_code", http.StatusInternalServerError))
+	if !started {
+		span.SetAttributes(attribute.Int("http.response.status_code", http.StatusInternalServerError))
+	}
 }
 
 // Handler wraps a plain [http.Handler] with the same instrumentation and
@@ -296,7 +318,8 @@ func setRoute(span trace.Span, r *http.Request, formatter func(method, route str
 
 // recordingHandler records a panic of next on the active span and raises it again.
 func recordingHandler(next http.Handler, formatter func(method, route string) string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		w, started := startwriter.Wrap(rw)
 		// The mux sets r.Pattern on this request while routing, after the span started: put the
 		// route on the span too (otelhttp only uses it for the span name and the metrics).
 		defer setRoute(trace.SpanFromContext(r.Context()), r, formatter)
@@ -308,7 +331,7 @@ func recordingHandler(next http.Handler, formatter func(method, route string) st
 		defer func() {
 			if v := recover(); v != nil {
 				if !isAbort(v) {
-					recordPanic(trace.SpanFromContext(r.Context()), v)
+					recordPanic(trace.SpanFromContext(r.Context()), v, started())
 				}
 				panic(v)
 			}

@@ -39,13 +39,11 @@
 package recovery
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"runtime"
 	"sync"
@@ -58,6 +56,7 @@ import (
 
 	"github.com/blackbirdworks/huma-middleware/internal/bodywriter"
 	"github.com/blackbirdworks/huma-middleware/internal/panictext"
+	"github.com/blackbirdworks/huma-middleware/internal/startwriter"
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 )
 
@@ -327,7 +326,7 @@ func (t *tracker) FlushError() error {
 
 // SetStatus notes the status; an informational one (103 Early Hints) does not start the final response.
 func (g *guard) SetStatus(code int) {
-	if !interim(code) {
+	if !startwriter.Interim(code) {
 		g.wrote.Store(true)
 	}
 	g.ctxBase.SetStatus(code)
@@ -371,11 +370,7 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 
 				return
 			}
-			tw := &trackWriter{ResponseWriter: w}
-			var out http.ResponseWriter = tw
-			if _, ok := w.(http.Hijacker); ok {
-				out = hijackTracker{tw}
-			}
+			out, wasStarted := startwriter.Wrap(w)
 			defer func() {
 				v := recover()
 				if v == nil {
@@ -384,71 +379,18 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 				if isAbort(v) {
 					panic(v)
 				}
-				started := tw.wrote
+				started := wasStarted()
 				cfg.report(r.Context(), v, started)
 				defer cfg.notify(r.Context(), v, started)
 				switch {
 				case started:
 				case cfg.reqHandler != nil:
-					cfg.reqHandler(tw, r, v)
+					cfg.reqHandler(out, r, v)
 				default:
-					http.Error(tw, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+					http.Error(out, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 				}
 			}()
 			next.ServeHTTP(out, r)
 		})
 	}
 }
-
-// interim reports whether the status is informational (103 Early Hints): not the final one.
-// 101 Switching Protocols ends the exchange and is final.
-func interim(code int) bool {
-	return code >= http.StatusContinue && code < http.StatusOK && code != http.StatusSwitchingProtocols
-}
-
-// trackWriter remembers whether the response was started.
-type trackWriter struct {
-	http.ResponseWriter
-
-	wrote bool
-}
-
-func (w *trackWriter) WriteHeader(code int) {
-	// An informational status (103 Early Hints) does not start the final response.
-	w.wrote = w.wrote || !interim(code)
-	w.ResponseWriter.WriteHeader(code)
-}
-
-// hijackTracker is the writer given to handlers when the underlying writer is an
-// [http.Hijacker], so that a direct w.(http.Hijacker) assertion succeeds exactly
-// when it would have on the underlying writer.
-type hijackTracker struct {
-	*trackWriter
-}
-
-// Hijack lets handlers take over the connection (upgrades).
-func (w hijackTracker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	w.wrote = true
-
-	return http.NewResponseController(w.ResponseWriter).Hijack() //nolint:wrapcheck // the writer's own error
-}
-
-func (w *trackWriter) Write(p []byte) (int, error) {
-	w.wrote = true
-
-	return w.ResponseWriter.Write(p) //nolint:wrapcheck // transparent pass-through of the response writer error
-}
-
-// Flush keeps streaming responses working.
-func (w *trackWriter) Flush() { _ = w.FlushError() }
-
-// FlushError flushes the response, noting that it started, and returns what the
-// underlying writer reports, for [http.ResponseController].
-func (w *trackWriter) FlushError() error {
-	w.wrote = true
-
-	return http.NewResponseController(w.ResponseWriter).Flush() //nolint:wrapcheck // the writer's own error
-}
-
-// Unwrap exposes the underlying writer to [http.ResponseController].
-func (w *trackWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
