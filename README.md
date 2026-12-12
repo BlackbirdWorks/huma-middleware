@@ -296,10 +296,40 @@ func ExampleNew() {
 ```
 
 It logs at error level through the request logger (`logging.FromContext`, so the record carries the request attributes)
-with the panic value and the stack, marks the active span as error if one is still recording (OpenTelemetry API only),
+with the panic value and the stack, marks the active span as error if one is still recording (OpenTelemetry API only; status code 500 is set on it only when the response had not started),
 and, if nothing was written yet (a final status, a body write or a flush counts as written; an early hint does not), answers 500 in huma's error model (`huma.WriteErr`), or with your `WithHandler`; with a nil `api` and no handler it answers a plain text 500.
 `http.ErrAbortHandler` is raised again, not swallowed. Options: `WithLogger`, `WithStack(bool)`, `WithStackSize(n)`,
-`WithHandler`, `WithSkip`; `recovery.Handler(opts...)` is the `net/http` form (`WithRequestHandler`, `WithRequestSkip`).
+`WithHandler`, `WithSkip`, `WithOnPanic`, `WithMaxValueRunes`; `recovery.Handler(opts...)` is the `net/http` form (`WithRequestHandler`, `WithRequestSkip`).
+
+`recovery.WithOnPanic(fn)` calls `fn(ctx, recovered, responseStarted)` once for every recovered panic, after the panic was
+logged and the response written, so an application can count it or raise an alert (`recovered` is the value as it was
+passed to `panic`; `responseStarted` is true when the 500 could not be written; a panic in `fn` is recovered and logged;
+`http.ErrAbortHandler` does not call it). `recovery.WithMaxValueRunes(n)` bounds the panic value written to the log
+record, to the span status and to the recorded exception: it is cut on a rune boundary after `n` runes (default 1024;
+`n <= 0` means the default).
+
+<!-- example: recovery ExampleWithOnPanic -->
+```go
+func ExampleWithOnPanic() {
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("example", "1.0.0"))
+	api.UseMiddleware(recovery.New(api,
+		recovery.WithLogger(slog.New(slog.DiscardHandler)),
+		recovery.WithMaxValueRunes(16),
+		recovery.WithOnPanic(func(_ context.Context, recovered any, responseStarted bool) {
+			fmt.Println("panic:", recovered, "started:", responseStarted)
+		}),
+	))
+	huma.Get(api, "/boom", func(context.Context, *struct{}) (*struct{}, error) { panic("something broke") })
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/boom", http.NoBody))
+	fmt.Println(rec.Code)
+	// Output:
+	// panic: something broke started: false
+	// 500
+}
+```
 
 ## compression
 

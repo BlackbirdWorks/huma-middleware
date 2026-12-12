@@ -41,3 +41,24 @@ func ExampleHandler() {
 	fmt.Println(rec.Code)
 	// Output: 500
 }
+
+// ExampleWithOnPanic counts the recovered panics and tells the ones that came after the response started.
+func ExampleWithOnPanic() {
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("example", "1.0.0"))
+	api.UseMiddleware(recovery.New(api,
+		recovery.WithLogger(slog.New(slog.DiscardHandler)),
+		recovery.WithMaxValueRunes(16),
+		recovery.WithOnPanic(func(_ context.Context, recovered any, responseStarted bool) {
+			fmt.Println("panic:", recovered, "started:", responseStarted)
+		}),
+	))
+	huma.Get(api, "/boom", func(context.Context, *struct{}) (*struct{}, error) { panic("something broke") })
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/boom", http.NoBody))
+	fmt.Println(rec.Code)
+	// Output:
+	// panic: something broke started: false
+	// 500
+}

@@ -9,10 +9,16 @@
 //     falls back to [slog.Default]) or the logger given with [WithLogger];
 //   - the active span, if there is one that is still recording, gets the
 //     exception (with the stack), the error status and status code 500 (the
-//     OpenTelemetry API only; no SDK is imported);
+//     OpenTelemetry API only; no SDK is imported); the status code is set only when
+//     the response had not started, because then it is the one this middleware
+//     writes;
 //   - if nothing was written yet, a 500 response is written: through huma's
 //     error model by default (huma.WriteErr), or by the function given with
-//     [WithHandler] / [WithRequestHandler].
+//     [WithHandler] / [WithRequestHandler];
+//   - the function given with [WithOnPanic], if any, is called last.
+//
+// The panic value is written to the log record and to the span as text of at
+// most [WithMaxValueRunes] runes (1024 by default).
 //
 // [http.ErrAbortHandler] is not recovered: it is the standard way for a handler
 // to abort a response, and it is raised again as the net/http contract says.
@@ -57,7 +63,10 @@ import (
 // Middleware is the huma middleware signature.
 type Middleware = func(ctx huma.Context, next func(huma.Context))
 
-const defaultStackSize = 4096
+const (
+	defaultStackSize = 4096
+	defaultMaxRunes  = 1024
+)
 
 // Option configures [New] and [Handler].
 type Option func(*config)
@@ -68,12 +77,14 @@ type config struct {
 	reqHandler func(http.ResponseWriter, *http.Request, any)
 	skip       func(huma.Context) bool
 	reqSkip    func(*http.Request) bool
+	onPanic    func(context.Context, any, bool)
 	stackSize  int
+	maxRunes   int
 	noStack    bool
 }
 
 func newConfig(opts []Option) *config {
-	c := &config{stackSize: defaultStackSize}
+	c := &config{stackSize: defaultStackSize, maxRunes: defaultMaxRunes}
 	for _, o := range opts {
 		o(c)
 	}
@@ -91,6 +102,28 @@ func WithStack(enabled bool) Option { return func(c *config) { c.noStack = !enab
 // WithStackSize sets the size in bytes of the buffer the stack is captured in
 // (default 4096). Longer stacks are cut.
 func WithStackSize(n int) Option { return func(c *config) { c.stackSize = max(n, 1) } }
+
+// WithMaxValueRunes bounds the panic value written to the log record, to the span status and to the exception
+// recorded on the span: the text of the value is cut after n runes, on a rune boundary (a multi-byte character is never
+// split). The default is 1024; n <= 0 means the default. The value given to [WithOnPanic] and [WithHandler] is
+// never cut.
+func WithMaxValueRunes(n int) Option {
+	return func(c *config) {
+		c.maxRunes = defaultMaxRunes
+		if n > 0 {
+			c.maxRunes = n
+		}
+	}
+}
+
+// WithOnPanic calls fn once for every recovered panic, on the request goroutine, after the middleware has logged it,
+// marked the span and written the response, so that an application can count it or raise an alert. recovered is the
+// value passed to panic, not cut; responseStarted tells whether the response had already started when the panic
+// happened (the 500 is then not written). It is not called for [http.ErrAbortHandler]. A panic in fn is recovered
+// and logged, and does not leave the middleware. A nil fn is ignored.
+func WithOnPanic(fn func(ctx context.Context, recovered any, responseStarted bool)) Option {
+	return func(c *config) { c.onPanic = fn }
+}
 
 // WithHandler sets the function that writes the response for a recovered panic
 // in [New], instead of the default 500 in huma's error model. It is only called
@@ -113,7 +146,7 @@ func WithRequestSkip(fn func(*http.Request) bool) Option { return func(c *config
 
 // PanicError is the error recorded on a span for a recovered panic.
 type PanicError struct {
-	// Value is what was passed to panic.
+	// Value is what was passed to panic, or its text when that was cut by [WithMaxValueRunes].
 	Value any
 }
 
@@ -127,25 +160,67 @@ func isAbort(v any) bool {
 	return ok && errors.Is(err, http.ErrAbortHandler)
 }
 
-// report logs the panic and marks the active span.
-func (c *config) report(ctx context.Context, v any) {
-	logger := c.logger
-	if logger == nil {
-		logger = logging.FromContext(ctx)
+// cut returns text cut after n runes, on a rune boundary, and whether it was cut.
+func cut(text string, n int) (string, bool) {
+	if len(text) <= n {
+		return text, false // n bytes hold at most n runes
 	}
+	count := 0
+	for i := range text {
+		if count == n {
+			return text[:i], true
+		}
+		count++
+	}
+
+	return text, false
+}
+
+// log returns the logger of the recovered panics.
+func (c *config) log(ctx context.Context) *slog.Logger {
+	if c.logger != nil {
+		return c.logger
+	}
+
+	return logging.FromContext(ctx)
+}
+
+// report logs the panic and marks the active span; started tells whether the response had started.
+func (c *config) report(ctx context.Context, v any, started bool) {
+	text, wasCut := cut(fmt.Sprint(v), c.maxRunes)
 	attrs := make([]slog.Attr, 0, 2) //nolint:mnd // the panic value and the stack
-	attrs = append(attrs, slog.String("panic", fmt.Sprint(v)))
+	attrs = append(attrs, slog.String("panic", text))
 	if !c.noStack {
 		attrs = append(attrs, slog.String("stack", c.stack()))
 	}
-	logger.LogAttrs(ctx, slog.LevelError, "panic recovered", attrs...)
+	c.log(ctx).LogAttrs(ctx, slog.LevelError, "panic recovered", attrs...)
 
 	if span := trace.SpanFromContext(ctx); span.IsRecording() {
 		err := &PanicError{Value: v}
+		if wasCut {
+			err.Value = text
+		}
 		span.RecordError(err, trace.WithStackTrace(!c.noStack))
 		span.SetStatus(codes.Error, err.Error())
-		span.SetAttributes(attribute.Int("http.response.status_code", http.StatusInternalServerError))
+		if !started {
+			// The 500 is the status written by this middleware; after a started response the status is not ours.
+			span.SetAttributes(attribute.Int("http.response.status_code", http.StatusInternalServerError))
+		}
 	}
+}
+
+// notify calls the hook of [WithOnPanic]; a panic in it is logged and goes no further.
+func (c *config) notify(ctx context.Context, v any, started bool) {
+	if c.onPanic == nil {
+		return
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			text, _ := cut(fmt.Sprint(p), c.maxRunes)
+			c.log(ctx).LogAttrs(ctx, slog.LevelError, "panic hook panicked", slog.String("panic", text))
+		}
+	}()
+	c.onPanic(ctx, v, started)
 }
 
 func (c *config) stack() string {
@@ -184,8 +259,10 @@ func New(api huma.API, opts ...Option) Middleware {
 			if isAbort(v) {
 				panic(v)
 			}
-			cfg.report(ctx.Context(), v)
-			if g.wrote.Load() {
+			started := g.wrote.Load()
+			cfg.report(ctx.Context(), v, started)
+			defer cfg.notify(ctx.Context(), v, started)
+			if started {
 				return // the response is already on its way, there is nothing left to write
 			}
 			switch {
@@ -310,9 +387,11 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 				if isAbort(v) {
 					panic(v)
 				}
-				cfg.report(r.Context(), v)
+				started := tw.wrote
+				cfg.report(r.Context(), v, started)
+				defer cfg.notify(r.Context(), v, started)
 				switch {
-				case tw.wrote:
+				case started:
 				case cfg.reqHandler != nil:
 					cfg.reqHandler(tw, r, v)
 				default:

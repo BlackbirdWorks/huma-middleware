@@ -437,7 +437,7 @@ func runEarlyHintsDoNotStartTheResponse(t *testing.T) {
 	recovery.New(nil, recovery.WithLogger(logger))(hctx, func(c huma.Context) {
 		c.SetStatus(http.StatusEarlyHints)
 		codes = append(codes, rec.last)
-		panic("boom")
+		panic(valBoom)
 	})
 	assert.Equal(t, []int{http.StatusEarlyHints}, codes)
 	assert.Equal(t, http.StatusInternalServerError, rec.last, "the 500 follows the early hints")
@@ -642,7 +642,7 @@ func runHandlerForm(t *testing.T) {
 		wantPanic  bool
 	}{
 		{
-			name: "default plain 500", next: func(http.ResponseWriter, *http.Request) { panic("boom") },
+			name: "default plain 500", next: func(http.ResponseWriter, *http.Request) { panic(valBoom) },
 			wantStatus: 500, wantBody: "Internal Server Error\n",
 		},
 		{
@@ -673,17 +673,17 @@ func runHandlerForm(t *testing.T) {
 			wantBody:   teapotBody,
 			opts: []recovery.Option{
 				recovery.WithRequestHandler(func(w http.ResponseWriter, _ *http.Request, recovered any) {
-					assert.Equal(t, "boom", recovered)
+					assert.Equal(t, valBoom, recovered)
 					w.WriteHeader(http.StatusTeapot)
 					_, _ = w.Write([]byte(teapotBody))
 				}),
 			},
-			next: func(http.ResponseWriter, *http.Request) { panic("boom") },
+			next: func(http.ResponseWriter, *http.Request) { panic(valBoom) },
 		},
 		{
 			name: "skipped", wantPanic: true,
 			opts: []recovery.Option{recovery.WithRequestSkip(func(*http.Request) bool { return true })},
-			next: func(http.ResponseWriter, *http.Request) { panic("boom") },
+			next: func(http.ResponseWriter, *http.Request) { panic(valBoom) },
 		},
 		{
 			name: "abort is raised again", wantPanic: true,
@@ -739,14 +739,14 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 			name: "an early hint does not count as a started response", wantStatus: http.StatusInternalServerError,
 			next: func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusEarlyHints)
-				panic("boom")
+				panic(valBoom)
 			},
 		},
 		{
 			name: "101 does", wantStatus: http.StatusSwitchingProtocols,
 			next: func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusSwitchingProtocols)
-				panic("boom")
+				panic(valBoom)
 			},
 		},
 		{
@@ -757,7 +757,7 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 				assert.False(t, ok, "the capability is not advertised when the writer lacks it")
 				_, _, err := http.NewResponseController(w).Hijack()
 				assert.ErrorIs(t, err, http.ErrNotSupported)
-				panic("boom")
+				panic(valBoom)
 			},
 		},
 		{
@@ -768,14 +768,14 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 					_, _, err := h.Hijack()
 					assert.NoError(t, err)
 				}
-				panic("boom")
+				panic(valBoom)
 			},
 		},
 		{
 			name: "a flush starts the response", wantStatus: 0,
 			next: func(w http.ResponseWriter, _ *http.Request) {
 				assert.NoError(t, http.NewResponseController(w).Flush())
-				panic("boom")
+				panic(valBoom)
 			},
 		},
 		{
@@ -784,7 +784,7 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 				if f, ok := w.(http.Flusher); assert.True(t, ok) {
 					f.Flush()
 				}
-				panic("boom")
+				panic(valBoom)
 			},
 		},
 	}
@@ -830,7 +830,7 @@ func runPanicErrorMessage(t *testing.T) {
 		value any
 		want  string
 	}{
-		{value: "boom", want: "panic: boom"},
+		{value: valBoom, want: "panic: boom"},
 		{value: errDomain, want: "panic: domain failure"},
 		{value: 42, want: "panic: 42"},
 	}
