@@ -21,19 +21,20 @@ import (
 )
 
 const (
-	pathEvil       = "/evil.example"
-	pathDotInside  = "/a/./b"
-	pathAB         = "/a/b"
-	pathEncLead    = "/%2Fa"
-	pathDouble     = "/a//b"
-	pathABC        = "/a/b/c"
-	pathDotDot     = "/a/../b"
-	pathATrail     = "/a/"
-	pathABTrail    = "/a/b/"
-	pathAdmin      = "/admin"
-	pathEncMid     = "/a%2Fb/c"
-	pathEncDots    = "/a%2F..%2Fb"
-	pathEndsDotDot = "/a/b/.."
+	pathEvil         = "/evil.example"
+	pathEncBackslash = "/%5Cevil.com"
+	pathDotInside    = "/a/./b"
+	pathAB           = "/a/b"
+	pathEncLead      = "/%2Fa"
+	pathDouble       = "/a//b"
+	pathABC          = "/a/b/c"
+	pathDotDot       = "/a/../b"
+	pathATrail       = "/a/"
+	pathABTrail      = "/a/b/"
+	pathAdmin        = "/admin"
+	pathEncMid       = "/a%2Fb/c"
+	pathEncDots      = "/a%2F..%2Fb"
+	pathEndsDotDot   = "/a/b/.."
 )
 
 // seen is what the wrapped handler observed.
@@ -851,13 +852,13 @@ func TestClean(t *testing.T) {
 		{name: "encoded slash segment", in: "/a/%2f/../b", want: pathAB, slash: keep},
 		{name: "encoded slash with dots", in: pathEncDots, want: pathEncDots, slash: keep},
 		{name: "other escapes kept", in: "/a%20b/./c", want: "/a%20b/c", slash: keep},
-		{name: "slash backslash", in: `/\evil.com`, want: "/%5Cevil.com", slash: keep, viaMiddleware: true},
+		{name: "slash backslash", in: `/\evil.com`, want: pathEncBackslash, slash: keep, viaMiddleware: true},
 		{name: "slash two backslashes", in: `/\\evil.com`, want: "/%5C%5Cevil.com", slash: keep, viaMiddleware: true},
 		{name: "backslash inside", in: `/a/b\c/d\`, want: "/a/b%5Cc/d%5C", slash: keep, viaMiddleware: true},
 		{name: "backslash with dots", in: `/a/..\x/../\y`, want: "/a/%5Cy", slash: keep},
 		{name: "double slash host", in: "//evil.com", want: "/evil.com", slash: keep, viaMiddleware: true},
 		{name: "triple slash", in: "///evil.com", want: "/evil.com", slash: strip, viaMiddleware: true},
-		{name: "encoded backslash upper", in: "/%5Cevil.com", want: "/%5Cevil.com", slash: keep},
+		{name: "encoded backslash upper", in: pathEncBackslash, want: pathEncBackslash, slash: keep},
 		{name: "encoded backslash lower", in: "/%5cevil.com", want: "/%5cevil.com", slash: keep},
 		{name: "empty path", in: "", want: "/", slash: keep},
 		{name: "no leading slash", in: "a/b", want: pathAB, slash: keep},

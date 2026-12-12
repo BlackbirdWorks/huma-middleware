@@ -12,6 +12,10 @@ import (
 	"github.com/blackbirdworks/huma-middleware/internal/panictext"
 )
 
+var errJapanese = errors.New("日本語")
+
+const textABC = "abc"
+
 type named string
 
 func (n named) String() string { return string(n) + "!" }
@@ -27,15 +31,15 @@ func TestOf(t *testing.T) {
 		n     int
 		cut   bool
 	}{
-		{name: "string", value: "abcdef", n: 3, want: "abc", cut: true},
+		{name: "string", value: "abcdef", n: 3, want: textABC, cut: true},
 		{name: "string short", value: "ab", n: 3, want: "ab"},
 		{name: "string runes", value: "日本語日", n: 2, want: "日本", cut: true},
 		{name: "bytes", value: []byte{1, 2, 3, 4, 5, 6}, n: 5, want: "[1 2 ", cut: true},
 		{name: "bytes short", value: []byte{1}, n: 5, want: "[1]"},
 		{name: "bytes at the bound", value: []byte{1, 2, 3}, n: 3, want: "[1 ", cut: true},
 		{name: "no bytes", value: []byte(nil), n: 5, want: "[]"},
-		{name: "error", value: errors.New("日本語"), n: 2, want: "日本", cut: true},
-		{name: "stringer", value: named("abc"), n: 10, want: "abc!"},
+		{name: "error", value: errJapanese, n: 2, want: "日本", cut: true},
+		{name: "stringer", value: named(textABC), n: 10, want: "abc!"},
 		{name: "int", value: 12345, n: 3, want: "123", cut: true},
 		{name: "nil", value: nil, n: 10, want: "<nil>"},
 		{name: "big string", value: strings.Repeat("x", 10<<20), n: 4, want: "xxxx", cut: true},
@@ -67,9 +71,9 @@ func TestCut(t *testing.T) {
 		n    int
 		cut  bool
 	}{
-		{name: "short", text: "abc", n: 5, want: "abc"},
-		{name: "exact", text: "abc", n: 3, want: "abc"},
-		{name: "long", text: "abcd", n: 3, want: "abc", cut: true},
+		{name: "short", text: textABC, n: 5, want: textABC},
+		{name: "exact", text: textABC, n: 3, want: textABC},
+		{name: "long", text: "abcd", n: 3, want: textABC, cut: true},
 		{name: "many bytes few runes", text: "日本", n: 2, want: "日本"},
 		{name: "rune boundary", text: "日本語", n: 2, want: "日本", cut: true},
 		{name: "invalid", text: strings.Repeat("\xff", 20), n: 3, want: "\xff\xff\xff", cut: true},

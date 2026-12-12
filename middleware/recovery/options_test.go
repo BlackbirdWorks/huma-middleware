@@ -240,15 +240,15 @@ const (
 
 // hookCall is one call of the hook, with what was visible when it was made.
 type hookCall struct {
-	recovered   any
-	statusAttr  any
-	started     bool
-	spanValid   bool
+	recovered  any
+	statusAttr any
+	// ctxErr is the error of the context the hook got; reqValue the request value it still carried.
+	ctxErr      error
+	reqValue    any
 	logRecords  int
 	recorderSet int
-	// ctxErr is the error of the context the hook got; reqValue the request value it still carried.
-	ctxErr   error
-	reqValue any
+	started     bool
+	spanValid   bool
 }
 
 // reqKey is the key of the request value that the hook must still see.
@@ -289,6 +289,18 @@ func statusAttrOf(ctx context.Context) any {
 	return nil
 }
 
+// fire is the body of the panicking handler: it starts the response when the scenario is late (start), cancels the
+// request context when the client is gone, then panics.
+func (sc scenario) fire(cancel context.CancelFunc, start func()) {
+	if sc.late {
+		start()
+	}
+	if sc.gone {
+		cancel()
+	}
+	panic(sc.value)
+}
+
 // run serves the scenario in the form given: a huma adapter or the net/http form.
 func (sc scenario) run(t *testing.T, form string) outcome {
 	t.Helper()
@@ -319,14 +331,10 @@ func (sc scenario) run(t *testing.T, form string) outcome {
 	var h http.Handler
 	if form == formHandler {
 		h = tracing.Handler(recovery.Handler(opts...)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			if sc.late {
+			sc.fire(cancel, func() {
 				w.WriteHeader(http.StatusAccepted)
 				_, _ = w.Write([]byte(bodyPartial))
-			}
-			if sc.gone {
-				cancel()
-			}
-			panic(sc.value)
+			})
 		})), tracingOpts...)
 	} else {
 		var api huma.API
@@ -335,14 +343,10 @@ func (sc scenario) run(t *testing.T, form string) outcome {
 		huma.Register(api, huma.Operation{OperationID: "p", Method: http.MethodGet, Path: "/p"},
 			func(context.Context, *empty) (*huma.StreamResponse, error) {
 				return &huma.StreamResponse{Body: func(ctx huma.Context) {
-					if sc.late {
+					sc.fire(cancel, func() {
 						ctx.SetStatus(http.StatusAccepted)
 						_, _ = ctx.BodyWriter().Write([]byte(bodyPartial))
-					}
-					if sc.gone {
-						cancel()
-					}
-					panic(sc.value)
+					})
 				}}, nil
 			})
 	}
@@ -444,34 +448,9 @@ func TestWithOnPanic(t *testing.T) {
 				}
 			}
 		}},
-		{name: "client gone", run: func(t *testing.T, form string) {
-			t.Helper()
-			out := scenario{value: valBoom, gone: true}.run(t, form)
-			require.Nil(t, out.panics)
-			require.Len(t, out.calls, 1)
-			c := out.calls[0]
-			assert.NoError(t, c.ctxErr, "the hook context is not cancelled with the request")
-			assert.Equal(t, "req", c.reqValue, "the hook context keeps the request values")
-			assert.True(t, c.spanValid)
-		}},
-		{name: "client gone after the response started", run: func(t *testing.T, form string) {
-			t.Helper()
-			out := scenario{value: valBoom, gone: true, late: true}.run(t, form)
-			require.Len(t, out.calls, 1)
-			assert.NoError(t, out.calls[0].ctxErr)
-			assert.Equal(t, "req", out.calls[0].reqValue)
-		}},
-		{name: "handler function panics", run: func(t *testing.T, form string) {
-			t.Helper()
-			out := scenario{value: valBoom, opts: []recovery.Option{
-				recovery.WithHandler(func(huma.Context, any) { panic("handler broke") }),
-				recovery.WithRequestHandler(func(http.ResponseWriter, *http.Request, any) { panic("handler broke") }),
-			}}.run(t, form)
-			assert.Equal(t, "handler broke", out.panics, "the panic of the handler function goes on")
-			require.Len(t, out.calls, 1, "the hook still runs, once, after the log record and the span")
-			assert.Equal(t, valBoom, out.calls[0].recovered)
-			assert.Equal(t, 1, out.calls[0].logRecords)
-		}},
+		{name: "client gone", run: runHookContextOfAGoneClient},
+		{name: "client gone after the response started", run: runHookContextAfterAStartedResponse},
+		{name: "handler function panics", run: runHookAfterAPanickingHandler},
 		{name: "two panics two calls", run: func(t *testing.T, form string) {
 			t.Helper()
 			first := scenario{value: "one"}.run(t, form)
@@ -511,6 +490,41 @@ func TestWithOnPanic(t *testing.T) {
 			everyForm(t, tt.run)
 		})
 	}
+}
+
+// runHookContextOfAGoneClient checks that the hook context outlives a cancelled request and keeps its values.
+func runHookContextOfAGoneClient(t *testing.T, form string) {
+	t.Helper()
+	out := scenario{value: valBoom, gone: true}.run(t, form)
+	require.Nil(t, out.panics)
+	require.Len(t, out.calls, 1)
+	c := out.calls[0]
+	require.NoError(t, c.ctxErr, "the hook context is not cancelled with the request")
+	assert.Equal(t, "req", c.reqValue, "the hook context keeps the request values")
+	assert.True(t, c.spanValid)
+}
+
+// runHookContextAfterAStartedResponse is runHookContextOfAGoneClient for a response that had started.
+func runHookContextAfterAStartedResponse(t *testing.T, form string) {
+	t.Helper()
+	out := scenario{value: valBoom, gone: true, late: true}.run(t, form)
+	require.Len(t, out.calls, 1)
+	require.NoError(t, out.calls[0].ctxErr)
+	assert.Equal(t, "req", out.calls[0].reqValue)
+}
+
+// runHookAfterAPanickingHandler checks that the hook runs once when a WithHandler function panics, and that the
+// panic goes on.
+func runHookAfterAPanickingHandler(t *testing.T, form string) {
+	t.Helper()
+	out := scenario{value: valBoom, opts: []recovery.Option{
+		recovery.WithHandler(func(huma.Context, any) { panic("handler broke") }),
+		recovery.WithRequestHandler(func(http.ResponseWriter, *http.Request, any) { panic("handler broke") }),
+	}}.run(t, form)
+	assert.Equal(t, "handler broke", out.panics, "the panic of the handler function goes on")
+	require.Len(t, out.calls, 1, "the hook still runs, once, after the log record and the span")
+	assert.Equal(t, valBoom, out.calls[0].recovered)
+	assert.Equal(t, 1, out.calls[0].logRecords)
 }
 
 // TestWithMaxValueRunes covers the bound of the panic value in the log record and on the span.
@@ -589,7 +603,7 @@ func TestWithMaxValueRunes(t *testing.T) {
 		},
 		{name: "struct", value: struct{ A, B int }{1, 2}, want: "{1 2}"},
 		{
-			name: "multi byte error cut", value: errors.New("日本語日本語"), want: "日本語",
+			name: "multi byte error cut", value: errJapanese, want: "日本語",
 			opts: []recovery.Option{recovery.WithMaxValueRunes(3)},
 		},
 	}
@@ -616,6 +630,8 @@ func TestWithMaxValueRunes(t *testing.T) {
 		})
 	}
 }
+
+var errJapanese = errors.New("日本語日本語")
 
 // stringer is a value with a String method.
 type stringer string

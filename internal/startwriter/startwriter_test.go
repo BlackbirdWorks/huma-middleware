@@ -56,7 +56,7 @@ func TestWrap(t *testing.T) {
 		{name: "early hints", use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusEarlyHints) }},
 		{name: "status", use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusAccepted) }, wantStarted: true},
 		{name: "body", use: func(w http.ResponseWriter) { _, _ = w.Write([]byte("x")) }, wantStarted: true},
-		{name: "flush", use: func(w http.ResponseWriter) { w.(http.Flusher).Flush() }, wantStarted: true},
+		{name: "flush", use: func(w http.ResponseWriter) { f, _ := w.(http.Flusher); f.Flush() }, wantStarted: true},
 		{
 			name:        "controller flush",
 			use:         func(w http.ResponseWriter) { require.NoError(t, http.NewResponseController(w).Flush()) },

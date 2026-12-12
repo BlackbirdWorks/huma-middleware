@@ -468,7 +468,7 @@ func TestPanicError_Error(t *testing.T) {
 		name  string
 		want  string
 	}{
-		{name: "string", value: "boom", want: "panic: boom"},
+		{name: "string", value: "boom", want: wantPanicBoom},
 		{name: "error", value: assert.AnError, want: "panic: " + assert.AnError.Error()},
 	}
 	for _, tt := range tests {

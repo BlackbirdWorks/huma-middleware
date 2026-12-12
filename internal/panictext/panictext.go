@@ -14,7 +14,9 @@ func Of(v any, n int) (string, bool) {
 		return Cut(x, n)
 	case []byte:
 		if len(x) > n {
-			return Cut(fmt.Sprint(x[:n]), n)
+			var prefix any = x[:n] // formatted as a byte slice, not as text
+
+			return Cut(fmt.Sprint(prefix), n)
 		}
 	}
 

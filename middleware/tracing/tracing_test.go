@@ -363,19 +363,75 @@ func runViewsAreCleanAfterAPanic(t *testing.T) {
 	}
 }
 
+// panicRow is a panic served through one form of the middleware.
+type panicRow struct {
+	value        any
+	name         string
+	wantMessage  string
+	wantRecorded bool
+	// late means the handler started the response (202 and a body) before it panicked.
+	late bool
+}
+
+// serve runs the row through the form and returns the value the panic was raised again with.
+func (tt panicRow) serve(form string, opts []tracing.Option) any {
+	var raised any
+	func() {
+		defer func() { raised = recover() }()
+		tt.run(form, opts)
+	}()
+
+	return raised
+}
+
+// run serves the row through the form.
+func (tt panicRow) run(form string, opts []tracing.Option) {
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/boom", http.NoBody)
+	if form == formHandler {
+		tracing.Handler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if tt.late {
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte("partial"))
+			}
+			panic(tt.value)
+		}), opts...).ServeHTTP(httptest.NewRecorder(), req)
+
+		return
+	}
+	op := &huma.Operation{OperationID: panicMsg, Path: "/boom"}
+	hctx := humatest.NewContext(op, req, httptest.NewRecorder())
+	tracing.New(opts...)(hctx, func(c huma.Context) {
+		if tt.late {
+			c.SetStatus(http.StatusAccepted)
+		}
+		panic(tt.value)
+	})
+}
+
+// check asserts what the span of the row holds: the exception, and status code 500 only before the response started.
+func (tt panicRow) check(t *testing.T, s tracetest.SpanStub) {
+	t.Helper()
+	assert.Equal(t, codes.Error, s.Status.Code)
+	recorded := panicEvents(s)
+	require.Len(t, recorded, 1)
+	assert.Equal(t, tt.wantMessage, recorded[0]["exception.message"])
+	assert.Contains(t, recorded[0]["exception.stacktrace"], "tracing_test.go")
+	code, ok := attr(s.Attributes, "http.response.status_code")
+	if tt.late {
+		assert.False(t, ok && code.AsInt64() == http.StatusInternalServerError, "no 500 after a started response")
+
+		return
+	}
+	require.True(t, ok)
+	assert.EqualValues(t, http.StatusInternalServerError, code.AsInt64())
+}
+
 func runPanicIsRecordedAndRaisedAgain(t *testing.T) {
 	t.Helper()
 
-	tests := []struct {
-		value        any
-		name         string
-		wantMessage  string
-		wantRecorded bool
-		// late means the handler started the response (202 and a body) before it panicked.
-		late bool
-	}{
-		{name: "string", value: panicMsg, wantMessage: "panic: boom", wantRecorded: true},
-		{name: "after a started response", value: panicMsg, wantMessage: "panic: boom", wantRecorded: true, late: true},
+	tests := []panicRow{
+		{name: "string", value: panicMsg, wantMessage: wantPanicBoom, wantRecorded: true},
+		{name: "after a started response", value: panicMsg, wantMessage: wantPanicBoom, wantRecorded: true, late: true},
 		{
 			name: "big string", value: strings.Repeat("x", 5000), wantMessage: "panic: " + strings.Repeat("x", 1024),
 			wantRecorded: true,
@@ -395,62 +451,20 @@ func runPanicIsRecordedAndRaisedAgain(t *testing.T) {
 				reader := sdkmetric.NewManualReader()
 				tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
 				mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-				opts := []tracing.Option{
+				raised := tt.serve(form, []tracing.Option{
 					tracing.WithTracerProvider(tp), tracing.WithMeterProvider(mp),
 					tracing.WithPropagators(propagation.TraceContext{}),
-				}
-				req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/boom", http.NoBody)
-				run := func() {
-					if form == formHandler {
-						h := tracing.Handler(
-							http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-								if tt.late {
-									w.WriteHeader(http.StatusAccepted)
-									_, _ = w.Write([]byte("partial"))
-								}
-								panic(tt.value)
-							}),
-							opts...)
-						h.ServeHTTP(httptest.NewRecorder(), req)
-
-						return
-					}
-					op := &huma.Operation{OperationID: panicMsg, Path: "/boom"}
-					hctx := humatest.NewContext(op, req, httptest.NewRecorder())
-					tracing.New(opts...)(hctx, func(c huma.Context) {
-						if tt.late {
-							c.SetStatus(http.StatusAccepted)
-						}
-						panic(tt.value)
-					})
-				}
-				var raised any
-				func() {
-					defer func() { raised = recover() }()
-					run()
-				}()
+				})
 				assert.Equal(t, tt.value, raised, "the original value is raised again")
 
 				spans := exp.GetSpans()
 				require.Len(t, spans, 1, "the span is ended")
-				s := spans[0]
-				recorded := panicEvents(s)
 				if !tt.wantRecorded {
-					assert.Empty(t, recorded)
+					assert.Empty(t, panicEvents(spans[0]))
 
 					return
 				}
-				assert.Equal(t, codes.Error, s.Status.Code)
-				require.Len(t, recorded, 1)
-				assert.Equal(t, tt.wantMessage, recorded[0]["exception.message"])
-				assert.Contains(t, recorded[0]["exception.stacktrace"], "tracing_test.go")
-				code, ok := attr(s.Attributes, "http.response.status_code")
-				if tt.late {
-					assert.False(t, ok && code.AsInt64() == http.StatusInternalServerError, "no 500 after a started response")
-				} else {
-					require.True(t, ok)
-					assert.EqualValues(t, http.StatusInternalServerError, code.AsInt64())
-				}
+				tt.check(t, spans[0])
 				if form == formHuma && !tt.late {
 					assert.Equal(
 						t,
@@ -734,9 +748,10 @@ func detectionCases() []detectionCase {
 }
 
 const (
-	formHuma    = "huma"
-	formHandler = "handler"
-	panicMsg    = "boom"
+	formHuma      = "huma"
+	formHandler   = "handler"
+	panicMsg      = "boom"
+	wantPanicBoom = "panic: boom"
 )
 
 var errDomain = errors.New("domain failure")
@@ -764,8 +779,8 @@ func runRecoveryOutsideTracing(t *testing.T) {
 
 	tests := []struct {
 		name       string
-		late       bool
 		wantStatus int
+		late       bool
 		want500    bool
 	}{
 		{name: "before the response", wantStatus: http.StatusInternalServerError, want500: true},
@@ -801,7 +816,12 @@ func runRecoveryOutsideTracing(t *testing.T) {
 			assert.Equal(t, codes.Error, spans[0].Status.Code)
 			recorded := panicEvents(spans[0])
 			require.Len(t, recorded, 1)
-			assert.Equal(t, "panic: "+strings.Repeat("y", 1024), recorded[0]["exception.message"], "the text is bounded")
+			assert.Equal(
+				t,
+				"panic: "+strings.Repeat("y", 1024),
+				recorded[0]["exception.message"],
+				"the text is bounded",
+			)
 			code, ok := attr(spans[0].Attributes, "http.response.status_code")
 			require.True(t, ok)
 			assert.EqualValues(t, tt.wantStatus, code.AsInt64(), "the status of the client, never a 500 it did not get")
