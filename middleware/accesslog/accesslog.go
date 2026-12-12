@@ -262,7 +262,7 @@ func (a *accessLog) serve(hctx huma.Context, next func(huma.Context)) {
 			RemoteAddr: hctx.RemoteAddr(),
 			UserAgent:  hctx.Header("User-Agent"),
 			RequestID:  reqID,
-			Duration:   cfg.clock().Sub(start),
+			Duration:   max(0, cfg.clock().Sub(start)), // a clock that went backwards gives zero, not a negative time
 			Size:       c.counter.n.Load(),
 			Status:     statusOf(hctx.Status()),
 		}

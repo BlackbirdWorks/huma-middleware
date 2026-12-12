@@ -647,6 +647,23 @@ func TestWithClock(t *testing.T) {
 				},
 			})
 		}},
+		{name: "clock going backwards", run: func(t *testing.T) {
+			t.Helper()
+			runOption(t, optionCase{
+				opts: []accesslog.Option{accesslog.WithClock(stepClock(-time.Second))},
+				check: func(t *testing.T, lines []map[string]any) {
+					t.Helper()
+					assert.EqualValues(t, 0, requestLine(t, lines)["duration"], "never a negative duration")
+				},
+			})
+			buf := &syncBuffer{}
+			h := accesslog.Handler(
+				accesslog.WithLogger(slog.New(slog.NewJSONHandler(buf, nil))),
+				accesslog.WithClock(stepClock(-time.Second)),
+			)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			serve(h, "/users/1")
+			assert.EqualValues(t, 0, requestLine(t, buf.lines(t))["duration"])
+		}},
 		{name: "record time in utc", run: runRecordTimeUTC},
 	}
 	for _, tt := range tests {
