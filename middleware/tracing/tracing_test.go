@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +30,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
+	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
 )
 
@@ -176,6 +178,7 @@ func TestNew(t *testing.T) {
 		{name: "default propagator", run: runDefaultPropagatorAndNoOperation},
 		{name: "pooled views", run: runPooledViewsAreNeverShared},
 		{name: "panic", run: runPanicIsRecordedAndRaisedAgain},
+		{name: "clean views after a panic", run: runViewsAreCleanAfterAPanic},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -307,6 +310,54 @@ func runPooledViewsAreNeverShared(t *testing.T) {
 		route, ok := attr(s.Attributes, "http.route")
 		assert.True(t, ok)
 		assert.Equal(t, "GET "+route.AsString(), s.Name)
+	}
+}
+
+// runViewsAreCleanAfterAPanic panics behind tracing and recovery with a request that carries a user agent and a parent
+// trace, then serves more requests: none of them shows anything of the panicked one.
+func runViewsAreCleanAfterAPanic(t *testing.T) {
+	t.Helper()
+
+	const leakyAgent, parent = "leaky-agent", "4bf92f3577b34da6a3ce929d0e0e4736"
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("t", "1"))
+	api.UseMiddleware(
+		tracing.New(tracing.WithTracerProvider(tp), tracing.WithPropagators(propagation.TraceContext{})),
+		recovery.New(api, recovery.WithLogger(slog.New(slog.DiscardHandler))),
+	)
+	huma.Get(api, "/boom", func(context.Context, *struct{}) (*struct{}, error) { panic(panicMsg) })
+	huma.Get(api, "/ok", func(context.Context, *struct{}) (*struct{}, error) { return &struct{}{}, nil })
+
+	serve := func(path string, hdr ...string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, http.NoBody)
+		for i := 0; i+1 < len(hdr); i += 2 {
+			req.Header.Set(hdr[i], hdr[i+1])
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+
+		return rec
+	}
+	rec := serve("/boom", "User-Agent", leakyAgent, "Traceparent", "00-"+parent+"-00f067aa0ba902b7-01")
+	assert.Equal(t, http.StatusInternalServerError, rec.Code, "recovery answers, the panic crossed tracing")
+	for range 20 {
+		assert.Equal(t, http.StatusNoContent, serve("/ok").Code)
+	}
+
+	spans := exp.GetSpans()
+	require.Len(t, spans, 21)
+	assert.Equal(t, parent, spans[0].SpanContext.TraceID().String())
+	assert.Equal(t, codes.Error, spans[0].Status.Code)
+	for _, sp := range spans[1:] {
+		assert.NotEqual(t, parent, sp.SpanContext.TraceID().String(), "no parent from the panicked request")
+		assert.False(t, sp.Parent.IsValid())
+		assert.Equal(t, codes.Unset, sp.Status.Code)
+		for _, kv := range sp.Attributes {
+			assert.NotContains(t, kv.Value.String(), leakyAgent, "attribute %s", kv.Key)
+		}
+		assert.Empty(t, sp.Events, "no exception of the panicked request")
 	}
 }
 
