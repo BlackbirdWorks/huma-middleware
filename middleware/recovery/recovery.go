@@ -158,12 +158,23 @@ func WithRequestSkip(fn func(*http.Request) bool) Option { return func(c *config
 
 // PanicError is the error recorded on a span for a recovered panic.
 type PanicError struct {
-	// Value is what was passed to panic, or its text when that was cut by [WithMaxValueRunes].
+	// Value is what was passed to panic, always the original value whatever its length.
 	Value any
+
+	// text is the text of Value cut by [WithMaxValueRunes], used by Error when cut is true.
+	text string
+	cut  bool
 }
 
-// Error implements error.
-func (e *PanicError) Error() string { return fmt.Sprintf("panic: %v", e.Value) }
+// Error implements error. The text of a value longer than the bound of [WithMaxValueRunes] is cut; Value is not
+// changed.
+func (e *PanicError) Error() string {
+	if e.cut {
+		return "panic: " + e.text
+	}
+
+	return fmt.Sprintf("panic: %v", e.Value)
+}
 
 // isAbort reports whether v is [http.ErrAbortHandler].
 func isAbort(v any) bool {
@@ -194,7 +205,7 @@ func (c *config) report(ctx context.Context, v any, started bool) {
 	if span := trace.SpanFromContext(ctx); span.IsRecording() {
 		err := &PanicError{Value: v}
 		if wasCut {
-			err.Value = text
+			err.text, err.cut = text, true
 		}
 		span.RecordError(err, trace.WithStackTrace(!c.noStack))
 		span.SetStatus(codes.Error, err.Error())

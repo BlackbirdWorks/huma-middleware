@@ -30,6 +30,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
@@ -814,6 +815,7 @@ func TestPanicError_Error(t *testing.T) {
 		name string
 	}{
 		{name: "message", run: runPanicErrorMessage},
+		{name: "raw value", run: runPanicErrorKeepsTheValue},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -838,6 +840,53 @@ func runPanicErrorMessage(t *testing.T) {
 		t.Run(tt.want, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tt.want, (&recovery.PanicError{Value: tt.value}).Error())
+		})
+	}
+}
+
+// capturingSpan keeps the errors recorded on a span.
+type capturingSpan struct {
+	trace.Span
+
+	errs *[]error
+}
+
+func (s capturingSpan) RecordError(err error, opts ...trace.EventOption) {
+	*s.errs = append(*s.errs, err)
+	s.Span.RecordError(err, opts...)
+}
+
+// runPanicErrorKeepsTheValue checks that Value is the original value, cut or not, and that the message is bounded.
+func runPanicErrorKeepsTheValue(t *testing.T) {
+	t.Helper()
+
+	long := strings.Repeat("x", 10<<20)
+	tests := []struct {
+		value   any
+		name    string
+		wantLen int
+	}{
+		{name: "short string", value: valBoom, wantLen: len("panic: boom")},
+		{name: "long string", value: long, wantLen: len("panic: ") + 1024},
+		{name: "other type", value: 42, wantLen: len("panic: 42")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var errs []error
+			tp := sdktrace.NewTracerProvider()
+			inner := recovery.Handler(recovery.WithLogger(slog.New(slog.DiscardHandler)))(
+				http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(tt.value) }))
+			r := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody)
+			ctx, span := tp.Tracer("t").Start(r.Context(), "s")
+			defer span.End()
+			ctx = trace.ContextWithSpan(ctx, capturingSpan{Span: span, errs: &errs})
+			inner.ServeHTTP(httptest.NewRecorder(), r.WithContext(ctx))
+			require.Len(t, errs, 1)
+			var pe *recovery.PanicError
+			require.ErrorAs(t, errs[0], &pe)
+			assert.Equal(t, tt.value, pe.Value, "the original value, whatever its length")
+			assert.Len(t, pe.Error(), tt.wantLen)
 		})
 	}
 }
