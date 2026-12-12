@@ -66,11 +66,15 @@ Options: `WithTracerProvider`, `WithMeterProvider`, `WithPropagators`, `WithSpan
 `WithSkipPaths(routes...)`, `WithPublicEndpoint()`, `WithServerName`, `WithSpanOptions`, `WithEnabled`, `WithLogger`.
 `tracing.Handler(next, opts...)` is the same for plain `net/http` routes.
 
-**Panics.** When the rest of the chain panics, the panic is recorded on the span (exception event with the stack,
-error status, status code 500; otelhttp also records the 500 in its metrics), the span is ended, the pooled view is
-returned, and the panic continues with its original value for a recovery middleware to answer. `http.ErrAbortHandler`
-is passed through unrecorded. `tracing.Handler` records the panic the same way but cannot report a status to otelhttp
-without writing a 500 itself, so that request is missing from the metrics.
+**Panics.** When the rest of the chain panics, the panic is recorded on the span (exception event with the stack and
+error status), the span is ended, the pooled view is returned, and the panic continues with its original value for a
+recovery middleware to answer. Status code 500 is set on the span, and reported to otelhttp for its metrics, only when
+the response had not started; after a started response the real status stays. In the huma form (`tracing.New`),
+"started" means a final status was set on the huma context: a handler that writes a body without setting a status, and
+then panics, is not seen as started (the span gets the 500 although the client got a 200). In `tracing.Handler`, a
+final status, a body write, a flush, a `ReadFrom` copy or a hijack count. `http.ErrAbortHandler` is passed through
+unrecorded. `tracing.Handler` records the panic the same way but cannot report a status to otelhttp without writing a
+500 itself, so that request is missing from the metrics.
 
 **Disabled.** When both providers are no-op the middleware is a pass-through: it adds no allocation and no pooled
 view, and logs one line at construction (level Info, through `WithLogger`, `slog.Default()` when nil).
@@ -599,8 +603,9 @@ func main() {
   combination records:
   - recovery inside tracing (above): recovery marks the span (exception `*recovery.PanicError`), writes the 500, and
     tracing and its metrics see the 500 as a normal response;
-  - recovery outside tracing: tracing records the panic on the span first (exception `*tracing.PanicError`, status 500,
-    the 500 also in the metrics) and raises it again; recovery logs it and answers; the span is not marked twice;
+  - recovery outside tracing: tracing records the panic on the span first (exception `*tracing.PanicError`, status 500
+    when the response had not started, the 500 then also in the metrics of the huma form) and raises it again;
+    recovery logs it and answers; the span is not marked twice;
   - recovery outside accesslog: the panic crosses it, and no access log record is written for that request.
 - **compression innermost**: it wraps the handler's response, and everything outside it sees the final status and the
   bytes actually sent (`accesslog` counts the compressed size).

@@ -41,7 +41,7 @@
 //   - A panic in a handler is not recorded as an error status by otelhttp.
 //   - A panic is recorded with status code 500 on the span only when the response had not started. In [New] a response
 //     counts as started when a final status was set on the huma context; a body written without a status is not seen
-//     (huma sets the status first).
+//     (the span gets the 500 although the client got a 200).
 //
 // # Cost
 //
@@ -110,9 +110,12 @@ func (c *call) WriteHeader(code int) { c.status = code }
 // When tracing and metrics are both disabled (see [WithEnabled]) it returns a
 // pass-through that adds no allocation. When the rest of the chain panics, the
 // panic is recorded on the span (exception event with a stack trace, error
-// status, status code 500, so otelhttp also records the 500 in its metrics),
-// the span is ended, and the panic then continues with its original value for
-// a recovery middleware to handle.
+// status), the span is ended, and the panic then continues with its original
+// value for a recovery middleware to handle. Status code 500 is set on the
+// span, and reported to otelhttp for its metrics, only when the response had
+// not started; otherwise the real status stays. Here "started" means that a
+// final status was set on the huma context: a body written without setting a
+// status is not seen (use [Handler] around the router when that matters).
 func New(opts ...Option) Middleware {
 	cfg := newConfig(opts)
 	if cfg.disabled() {
