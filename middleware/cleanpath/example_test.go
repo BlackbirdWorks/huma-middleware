@@ -39,3 +39,14 @@ func ExampleWithMode() {
 	fmt.Println(rec.Code, rec.Header().Get("Location"))
 	// Output: 301 /a/b?q=1
 }
+
+// ExampleClean cleans an escaped path the way the middleware does, encoded dots included.
+func ExampleClean() {
+	fmt.Println(cleanpath.Clean("/public/%2e%2e/admin", cleanpath.KeepSlash))
+	fmt.Println(cleanpath.Clean("/a//b/./c/", cleanpath.StripSlash))
+	fmt.Println(cleanpath.Clean("/a%2fb/..", cleanpath.KeepSlash))
+	// Output:
+	// /admin
+	// /a/b/c
+	// /
+}

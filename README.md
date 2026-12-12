@@ -513,6 +513,24 @@ StripSlash | AddSlash)` must match how the router registers its routes (with `St
 a `/docs/` subtree pattern, `/docs/` becomes `/docs`, which the mux redirects back: a loop). `WithSkip(fn)`; `CONNECT` and
 `OPTIONS *` are untouched. An already clean path costs no allocation.
 
+`cleanpath.Clean(escapedPath, trailingSlash)` is the function the middleware applies to every request, for code that has
+to agree with it (a filter or an access rule that sees the path before the middleware does): it works on the escaped
+path, treats `%2e` and `%2E` as dots, keeps `%2f` as data, gives an empty path `/`, and returns its argument without
+allocating when it is already clean.
+
+<!-- example: cleanpath ExampleClean -->
+```go
+func ExampleClean() {
+	fmt.Println(cleanpath.Clean("/public/%2e%2e/admin", cleanpath.KeepSlash))
+	fmt.Println(cleanpath.Clean("/a//b/./c/", cleanpath.StripSlash))
+	fmt.Println(cleanpath.Clean("/a%2fb/..", cleanpath.KeepSlash))
+	// Output:
+	// /admin
+	// /a/b/c
+	// /
+}
+```
+
 ## All together
 
 ```go
