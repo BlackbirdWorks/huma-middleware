@@ -1,5 +1,8 @@
 // Package startwriter notes whether the response of an [http.ResponseWriter] has started, for the middleware that must
 // not write a second response (recovery) or must not claim a status the client never got (tracing).
+//
+// The writer is not safe for concurrent use: like an [http.ResponseWriter], it must not be used by a handler goroutine
+// that outlives the handler, and the started flag is a plain bool.
 package startwriter
 
 import (
