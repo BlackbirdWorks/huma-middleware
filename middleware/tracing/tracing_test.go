@@ -496,6 +496,7 @@ func TestHandler(t *testing.T) {
 		{name: "route on the span", run: runHandlerPutsTheRouteOnTheSpan},
 		{name: "multipart and pattern", run: runHandlerGivesBackWhatItsCopyLearned},
 		{name: "read from", run: runHandlerKeepsReadFrom},
+		{name: "panic value", run: runHandlerKeepsThePanicValue},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -599,6 +600,83 @@ func runHandlerPutsTheRouteOnTheSpan(t *testing.T) {
 			route, ok := attr(spans[0].Attributes, "http.route")
 			assert.Equal(t, tt.wantRoute != "", ok)
 			assert.Equal(t, tt.wantRoute, route.AsString())
+		})
+	}
+}
+
+// capturedSpan keeps the errors recorded on a span.
+type capturedSpan struct {
+	trace.Span
+
+	errs *[]error
+}
+
+func (s capturedSpan) RecordError(err error, opts ...trace.EventOption) {
+	*s.errs = append(*s.errs, err)
+	s.Span.RecordError(err, opts...)
+}
+
+// capturingTracer starts spans that keep their recorded errors.
+type capturingTracer struct {
+	trace.Tracer
+
+	errs *[]error
+}
+
+func (c capturingTracer) Start(
+	ctx context.Context, name string, opts ...trace.SpanStartOption,
+) (context.Context, trace.Span) {
+	ctx, span := c.Tracer.Start(ctx, name, opts...)
+	wrapped := capturedSpan{Span: span, errs: c.errs}
+
+	return trace.ContextWithSpan(ctx, wrapped), wrapped
+}
+
+// capturingProvider hands out capturingTracers.
+type capturingProvider struct {
+	trace.TracerProvider
+
+	errs *[]error
+}
+
+func (c capturingProvider) Tracer(name string, opts ...trace.TracerOption) trace.Tracer {
+	return capturingTracer{Tracer: c.TracerProvider.Tracer(name, opts...), errs: c.errs}
+}
+
+// runHandlerKeepsThePanicValue checks that PanicError.Value is the original value, a string or not, long or short,
+// while its message is bounded.
+func runHandlerKeepsThePanicValue(t *testing.T) {
+	t.Helper()
+
+	long := strings.Repeat("x", 10<<20)
+	tests := []struct {
+		value   any
+		name    string
+		wantLen int
+	}{
+		{name: "short string", value: "boom", wantLen: len("panic: boom")},
+		{name: "long string", value: long, wantLen: len("panic: ") + 1024},
+		{name: "long error", value: errors.New(long), wantLen: len("panic: ") + 1024},
+		{name: "other type", value: 42, wantLen: len("panic: 42")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var errs []error
+			tp := capturingProvider{TracerProvider: sdktrace.NewTracerProvider(), errs: &errs}
+			h := tracing.Handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(tt.value) }),
+				tracing.WithTracerProvider(tp))
+			assert.PanicsWithValue(t, tt.value, func() {
+				h.ServeHTTP(
+					httptest.NewRecorder(),
+					httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody),
+				)
+			})
+			require.Len(t, errs, 1)
+			var pe *tracing.PanicError
+			require.ErrorAs(t, errs[0], &pe)
+			assert.Equal(t, tt.value, pe.Value, "the original value, whatever its length")
+			assert.Len(t, pe.Error(), tt.wantLen)
 		})
 	}
 }

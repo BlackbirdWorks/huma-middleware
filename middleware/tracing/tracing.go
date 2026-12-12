@@ -223,15 +223,26 @@ func serveCall(w http.ResponseWriter, r *http.Request) {
 
 // PanicError is the error recorded on a span for a panic.
 type PanicError struct {
-	// Value is what was passed to panic, or its text when that was longer than the bound of [maxPanicRunes] runes.
+	// Value is what was passed to panic, always the original value whatever its length.
 	Value any
+
+	// text is the bounded text of Value, used by Error when Value is longer than [maxPanicRunes] runes.
+	text string
+	// cut is true when text replaces the text of Value.
+	cut bool
 }
 
 // maxPanicRunes bounds the text of a panic value on the span, like the default of recovery.WithMaxValueRunes.
 const maxPanicRunes = 1024
 
-// Error implements error.
-func (e *PanicError) Error() string { return fmt.Sprintf("panic: %v", e.Value) }
+// Error implements error. The text of a value longer than [maxPanicRunes] runes is cut to that bound; Value is not changed.
+func (e *PanicError) Error() string {
+	if e.cut {
+		return "panic: " + e.text
+	}
+
+	return fmt.Sprintf("panic: %v", e.Value)
+}
 
 // isAbort reports whether the panic value is [http.ErrAbortHandler], a deliberate
 // abort of the response rather than a failure: it is not recorded and goes
@@ -249,7 +260,7 @@ func isAbort(v any) bool {
 func recordPanic(span trace.Span, v any, started bool) {
 	err := &PanicError{Value: v}
 	if text, wasCut := panictext.Of(v, maxPanicRunes); wasCut {
-		err.Value = text
+		err.text, err.cut = text, true
 	}
 	span.RecordError(err, trace.WithStackTrace(true))
 	span.SetStatus(codes.Error, err.Error())
