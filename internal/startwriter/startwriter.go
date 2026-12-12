@@ -20,7 +20,7 @@ func Interim(code int) bool {
 
 // Wrap returns a writer that behaves as w and a function that reports whether the response has started: a final
 // status, a body write, a flush, a [io.ReaderFrom] copy or a hijack. The writer is an [http.Hijacker] exactly when w
-// is, and an [io.ReaderFrom] exactly when w is (so that io.Copy and [http.ServeContent] keep the sendfile path), so
+// is, and an [io.ReaderFrom] exactly when w is (so that [io.Copy] and [http.ServeContent] keep the sendfile path), so
 // that a direct assertion on it gives the same answer as on w; flushing and the other optional capabilities are
 // reachable through [http.ResponseController] (Unwrap).
 func Wrap(w http.ResponseWriter) (http.ResponseWriter, func() bool) {

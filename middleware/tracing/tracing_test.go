@@ -604,6 +604,11 @@ func runHandlerPutsTheRouteOnTheSpan(t *testing.T) {
 	}
 }
 
+// longError is an error with a long message.
+type longError string
+
+func (e longError) Error() string { return string(e) }
+
 // capturedSpan keeps the errors recorded on a span.
 type capturedSpan struct {
 	trace.Span
@@ -626,10 +631,10 @@ type capturingTracer struct {
 func (c capturingTracer) Start(
 	ctx context.Context, name string, opts ...trace.SpanStartOption,
 ) (context.Context, trace.Span) {
-	ctx, span := c.Tracer.Start(ctx, name, opts...)
+	ctx, span := c.Tracer.Start(ctx, name, opts...) //nolint:spancheck // the caller ends the span
 	wrapped := capturedSpan{Span: span, errs: c.errs}
 
-	return trace.ContextWithSpan(ctx, wrapped), wrapped
+	return trace.ContextWithSpan(ctx, wrapped), wrapped //nolint:spancheck // see above
 }
 
 // capturingProvider hands out capturingTracers.
@@ -654,9 +659,9 @@ func runHandlerKeepsThePanicValue(t *testing.T) {
 		name    string
 		wantLen int
 	}{
-		{name: "short string", value: "boom", wantLen: len("panic: boom")},
+		{name: "short string", value: panicMsg, wantLen: len("panic: boom")},
 		{name: "long string", value: long, wantLen: len("panic: ") + 1024},
-		{name: "long error", value: errors.New(long), wantLen: len("panic: ") + 1024},
+		{name: "long error", value: longError(long), wantLen: len("panic: ") + 1024},
 		{name: "other type", value: 42, wantLen: len("panic: 42")},
 	}
 	for _, tt := range tests {
@@ -681,28 +686,25 @@ func runHandlerKeepsThePanicValue(t *testing.T) {
 	}
 }
 
-// runHandlerKeepsReadFrom checks, on a real server, that the wrappers keep io.ReaderFrom (the sendfile path of
-// io.Copy and http.ServeContent) in every order, that the bytes arrive, that a panic after ReadFrom sees a started
-// response, and that a range request still answers 206.
-func runHandlerKeepsReadFrom(t *testing.T) {
-	t.Helper()
+// The ways readFromHandler serves the file.
+const (
+	modeCopy  = "copy"
+	modePanic = "panic after copy"
+	modeRange = "range"
+)
 
-	const size = 1 << 20
-	content := make([]byte, size)
-	for i := range content {
-		content[i] = byte(i * 7)
-	}
-	file := filepath.Join(t.TempDir(), "data.bin")
-	require.NoError(t, os.WriteFile(file, content, 0o600))
+// readFromStack builds one nesting of tracing.Handler and recovery.Handler around next.
+type readFromStack func(next http.Handler, tp *sdktrace.TracerProvider, started chan<- bool) http.Handler
 
-	type stack func(next http.Handler, tp *sdktrace.TracerProvider, started chan<- bool) http.Handler
+// readFromStacks returns the nestings by name; withRecovery tells which have a recovery layer.
+func readFromStacks() (map[string]readFromStack, map[string]bool) {
 	rec := func(started chan<- bool) func(http.Handler) http.Handler {
 		return recovery.Handler(
 			recovery.WithLogger(slog.New(slog.DiscardHandler)),
 			recovery.WithOnPanic(func(_ context.Context, _ any, responseStarted bool) { started <- responseStarted }),
 		)
 	}
-	stacks := map[string]stack{
+	stacks := map[string]readFromStack{
 		"tracing": func(next http.Handler, tp *sdktrace.TracerProvider, _ chan<- bool) http.Handler {
 			return tracing.Handler(next, tracing.WithTracerProvider(tp))
 		},
@@ -716,67 +718,117 @@ func runHandlerKeepsReadFrom(t *testing.T) {
 			return tracing.Handler(rec(started)(next), tracing.WithTracerProvider(tp))
 		},
 	}
+
+	return stacks, map[string]bool{"recovery": true, "recovery outside tracing": true, "tracing outside recovery": true}
+}
+
+// readFromHandler serves file in the given way and reports what it saw on problems (it runs on the server goroutine).
+func readFromHandler(mode, file string, problems chan<- string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f, err := os.Open(file)
+		if err != nil {
+			problems <- err.Error()
+
+			return
+		}
+		defer func() { _ = f.Close() }()
+		rf, isReaderFrom := w.(io.ReaderFrom)
+		if !isReaderFrom {
+			problems <- "not an io.ReaderFrom"
+		}
+		switch {
+		case mode == modeRange:
+			http.ServeContent(w, r, "data.bin", time.Time{}, f)
+		case isReaderFrom && mode == modePanic:
+			if _, err = rf.ReadFrom(f); err != nil {
+				problems <- err.Error()
+			}
+			panic("after the copy")
+		default:
+			if _, err = io.Copy(w, f); err != nil {
+				problems <- err.Error()
+			}
+		}
+	})
+}
+
+// getAll serves one request on a real server and returns the status and the body once the handler has returned.
+func getAll(t *testing.T, h http.Handler, rangeHeader string) (int, []byte) {
+	t.Helper()
+
+	done := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { done <- struct{}{} }()
+		h.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/data", http.NoBody)
+	require.NoError(t, err)
+	if rangeHeader != "" {
+		req.Header.Set("Range", rangeHeader)
+	}
+	resp, err := srv.Client().Do(req)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	<-done
+
+	return resp.StatusCode, body
+}
+
+// assertNo500 checks that no span got status code 500.
+func assertNo500(t *testing.T, exp *tracetest.InMemoryExporter) {
+	t.Helper()
+
+	for _, sp := range exp.GetSpans() {
+		for _, kv := range sp.Attributes {
+			if kv.Key == "http.response.status_code" {
+				assert.NotEqual(
+					t,
+					int64(http.StatusInternalServerError),
+					kv.Value.AsInt64(),
+					"no 500 on a started response",
+				)
+			}
+		}
+	}
+}
+
+// runHandlerKeepsReadFrom checks, on a real server, that the wrappers keep [io.ReaderFrom] (the sendfile path of
+// [io.Copy] and [http.ServeContent]) in every order, that the bytes arrive, that a panic after ReadFrom sees a
+// started response, and that a range request still answers 206.
+func runHandlerKeepsReadFrom(t *testing.T) {
+	t.Helper()
+
+	content := make([]byte, 1<<20)
+	for i := range content {
+		content[i] = byte(i * 7)
+	}
+	file := filepath.Join(t.TempDir(), "data.bin")
+	require.NoError(t, os.WriteFile(file, content, 0o600))
+
 	tests := []struct {
-		name    string
-		handler func(t *testing.T, w http.ResponseWriter, r *http.Request)
-		header  string
-		// panics is true when the handler panics after the copy; the stack must then have a recovery layer.
-		panics     bool
-		wantStatus int
+		name       string
+		mode       string
+		header     string
 		wantBody   []byte
+		wantStatus int
 	}{
+		{name: "copy", mode: modeCopy, wantStatus: http.StatusOK, wantBody: content},
+		{name: "panic after copy", mode: modePanic, wantStatus: http.StatusOK, wantBody: content},
 		{
-			name: "copy", wantStatus: http.StatusOK, wantBody: content,
-			handler: func(t *testing.T, w http.ResponseWriter, _ *http.Request) {
-				t.Helper()
-				_, ok := w.(io.ReaderFrom)
-				assert.True(t, ok, "ReaderFrom kept")
-				f, err := os.Open(file)
-				if !assert.NoError(t, err) {
-					return
-				}
-				defer f.Close()
-				n, err := io.Copy(w, f)
-				assert.NoError(t, err)
-				assert.Equal(t, int64(size), n)
-			},
-		},
-		{
-			name: "panic after copy", panics: true, wantStatus: http.StatusOK, wantBody: content,
-			handler: func(t *testing.T, w http.ResponseWriter, _ *http.Request) {
-				t.Helper()
-				f, err := os.Open(file)
-				if !assert.NoError(t, err) {
-					return
-				}
-				defer f.Close()
-				rf, ok := w.(io.ReaderFrom)
-				assert.True(t, ok)
-				if ok {
-					_, err = rf.ReadFrom(f)
-				} else {
-					_, err = io.Copy(w, f)
-				}
-				assert.NoError(t, err)
-				panic("after the copy")
-			},
-		},
-		{
-			name: "range", header: "bytes=100-199", wantStatus: http.StatusPartialContent, wantBody: content[100:200],
-			handler: func(t *testing.T, w http.ResponseWriter, r *http.Request) {
-				t.Helper()
-				f, err := os.Open(file)
-				if !assert.NoError(t, err) {
-					return
-				}
-				defer f.Close()
-				http.ServeContent(w, r, "data.bin", time.Time{}, f)
-			},
+			name:       "range",
+			mode:       "range",
+			header:     "bytes=100-199",
+			wantStatus: http.StatusPartialContent,
+			wantBody:   content[100:200],
 		},
 	}
+	stacks, withRecovery := readFromStacks()
 	for name, build := range stacks {
 		for _, tt := range tests {
-			if tt.panics && name == "tracing" {
+			if tt.mode == modePanic && !withRecovery[name] {
 				continue
 			}
 			t.Run(name+"/"+tt.name, func(t *testing.T) {
@@ -784,39 +836,18 @@ func runHandlerKeepsReadFrom(t *testing.T) {
 				exp := tracetest.NewInMemoryExporter()
 				tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
 				started := make(chan bool, 1)
-				done := make(chan struct{}, 1)
-				inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { tt.handler(t, w, r) })
-				h := build(inner, tp, started)
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					defer func() { done <- struct{}{} }()
-					h.ServeHTTP(w, r)
-				}))
-				defer srv.Close()
+				problems := make(chan string, 8)
+				status, body := getAll(t, build(readFromHandler(tt.mode, file, problems), tp, started), tt.header)
 
-				req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/data", http.NoBody)
-				require.NoError(t, err)
-				if tt.header != "" {
-					req.Header.Set("Range", tt.header)
+				close(problems)
+				for p := range problems {
+					assert.Fail(t, "handler", p)
 				}
-				resp, err := srv.Client().Do(req)
-				require.NoError(t, err)
-				body, err := io.ReadAll(resp.Body)
-				require.NoError(t, err)
-				require.NoError(t, resp.Body.Close())
-				<-done
-
-				assert.Equal(t, tt.wantStatus, resp.StatusCode)
+				assert.Equal(t, tt.wantStatus, status)
 				assert.Equal(t, tt.wantBody, body)
-				if tt.panics {
+				if tt.mode == modePanic {
 					assert.True(t, <-started, "the hook sees a started response")
-					for _, sp := range exp.GetSpans() {
-						for _, kv := range sp.Attributes {
-							if kv.Key == "http.response.status_code" {
-								assert.NotEqual(t, int64(http.StatusInternalServerError), kv.Value.AsInt64(),
-									"no 500 on a started response")
-							}
-						}
-					}
+					assertNo500(t, exp)
 				}
 			})
 		}

@@ -235,7 +235,8 @@ type PanicError struct {
 // maxPanicRunes bounds the text of a panic value on the span, like the default of recovery.WithMaxValueRunes.
 const maxPanicRunes = 1024
 
-// Error implements error. The text of a value longer than [maxPanicRunes] runes is cut to that bound; Value is not changed.
+// Error implements error. The text of a value longer than [maxPanicRunes] runes is cut to that bound; Value is
+// not changed.
 func (e *PanicError) Error() string {
 	if e.cut {
 		return "panic: " + e.text
