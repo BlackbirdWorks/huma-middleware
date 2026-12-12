@@ -150,10 +150,27 @@ jobs:
         with:
           advanced-security: false
 
+  scripts:
+    name: ci scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Task
+        uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
+        with:
+          version: 3.55.0
+      - run: task test-scripts
+
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [build, test, lint, tidy, vulncheck, workflows]
+    needs: [build, test, lint, tidy, vulncheck, workflows, scripts]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions: {}

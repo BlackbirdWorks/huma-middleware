@@ -707,6 +707,10 @@ Tasks use [Task](https://taskfile.dev): `task` lists them. `task lint`, `task te
 `task bench`, `task fuzz`, `task tidy-check`, `task vulncheck`. The rules for contributors are in
 [AGENTS.md](AGENTS.md).
 
+## Releasing
+
+A release is cut by running the `Release` workflow, see [docs/releasing.md](docs/releasing.md).
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

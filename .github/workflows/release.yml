@@ -1,0 +1,172 @@
+name: Release
+
+# A release of this library is a git tag plus a GitHub Release with generated notes: there are no binaries and no
+# images. It is cut by running this workflow by hand (workflow_dispatch) on main:
+#   gh workflow run release.yml -f bump=minor -f dry_run=false
+# The run does, in order:
+#   1. plan: reads the latest stable vMAJOR.MINOR.PATCH tag, computes the next version (pre-release tags are ignored)
+#      and prints it in the job summary; it also checks against the repository that the tag does not exist yet;
+#   2. verify: runs the task targets of ci.yml (build, tests with the 100% coverage floor, allocations, lint, tidy,
+#      govulncheck) on the exact commit that will be tagged; nothing is tagged when a gate fails;
+#   3. release (skipped on a dry run): creates the ANNOTATED tag on that commit and the GitHub Release with generated
+#      notes, marked latest. A tag pushed with GITHUB_TOKEN starts no other workflow run, so both happen in this run.
+# Only the GITHUB_TOKEN is used: no other secret, nothing is pushed to a branch, no existing tag is ever moved.
+#
+# bump, while the library is v0 (the Go convention for v0 is that anything may break; this repository keeps it tidy):
+#   patch: fixes only, no new API (v0.2.0 -> v0.2.1);
+#   minor: a breaking change, a new minimum Go version, or new features (v0.2.0 -> v0.3.0);
+#   major: v1.0.0, the promise of a stable API. Choose it on purpose, once. v2 is refused: it needs a /v2 module path.
+# With no tag at all the first release is v0.1.0 whatever the bump.
+#
+# dry_run=true (the default) plans and verifies and creates nothing. A real run is refused on any ref but main.
+#
+# When a run fails half way: the tag is made before the release. If the release step failed, use "Re-run all jobs" on
+# the original run (gh run rerun <run id>, no --failed), whether or not main moved on: the run keeps its commit, so the
+# plan sees that the latest stable tag points at it, keeps the tag and only creates the release. "Re-run failed jobs"
+# does not work: it keeps the old plan output (resume=false) and the release job stops because the tag exists.
+# See docs/releasing.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version part to increment from the latest stable tag (no tag yet: the first release is v0.1.0). v0 rules: patch = fixes, minor = breaking change / new Go minimum / features, major = v1.0.0"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+        default: minor
+      dry_run:
+        description: "Plan and verify only: create no tag and no release"
+        type: boolean
+        default: true
+
+permissions: {}
+
+# One publishing run at a time; a run in progress is never cancelled. Dry runs get a group of their own per run so they
+# can neither wait behind nor displace a pending release.
+concurrency:
+  group: release-${{ inputs.dry_run && github.run_id || 'publish' }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      resume: ${{ steps.plan.outputs.resume }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # every tag is needed to find the latest one
+          persist-credentials: false
+      - name: Compute the version
+        id: plan
+        env:
+          BUMP: ${{ inputs.bump }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+        run: .github/scripts/release-plan.sh
+      # Before anything is verified or written: the local view of the tags may be incomplete, the repository decides.
+      - name: Check the tag against the repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          REPO: ${{ github.repository }}
+          RESUME: ${{ steps.plan.outputs.resume }}
+        run: |
+          set -euo pipefail
+          if [[ "$RESUME" == true ]]; then
+            if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+              echo "::error::$TAG is already released and main has no new commit: nothing to release"
+              exit 1
+            fi
+          elif gh api "repos/$REPO/git/ref/tags/$TAG" > /dev/null 2>&1; then
+            echo "::error::tag $TAG already exists in the repository: the plan did not see it (are all tags fetched?)"
+            exit 1
+          fi
+  # The same task targets as ci.yml, on the commit of this run, before anything is tagged.
+  verify:
+    name: verify
+    needs: [plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Set up Task
+        uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
+        with:
+          version: 3.55.0
+      - run: task build
+      - name: Tests with the race detector, coverage floor 100%
+        run: task coverage COVERAGE_MIN=100
+      - run: task allocs
+      - run: task lint
+      - run: task tidy-check
+      - run: task vulncheck
+      - run: task test-scripts
+
+  release:
+    name: tag and release
+    needs: [plan, verify]
+    # Not only the plan script refuses a real run off main: a job that cannot be skipped by its caller does too.
+    if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # create the tag and the release
+    steps:
+      - name: Create the annotated tag
+        if: needs.plan.outputs.resume != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "::error::bad tag '$TAG'"; exit 1; }
+          # Re-check right before creating: the plan job ran earlier. Creating a ref that exists fails anyway.
+          if gh api "repos/$REPO/git/ref/tags/$TAG" > /dev/null 2>&1; then
+            echo "::error::tag $TAG already exists"
+            exit 1
+          fi
+          tag_object=$(gh api "repos/$REPO/git/tags" \
+            -f tag="$TAG" -f message="$TAG" -f object="$SHA" -f type=commit \
+            -f 'tagger[name]=github-actions[bot]' \
+            -f 'tagger[email]=41898282+github-actions[bot]@users.noreply.github.com' \
+            --jq .sha)
+          gh api "repos/$REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$tag_object" > /dev/null
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --repo "$REPO" --verify-tag --generate-notes --title "$TAG" --latest
+          {
+            echo "### Released \`$TAG\`"
+            echo
+            echo "    go get github.com/blackbirdworks/huma-middleware@$TAG"
+          } >> "$GITHUB_STEP_SUMMARY"
