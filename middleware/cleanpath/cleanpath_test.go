@@ -821,6 +821,8 @@ func TestClean(t *testing.T) {
 		in    string
 		want  string
 		slash cleanpath.TrailingSlash
+		// viaMiddleware: the middleware, given the URL of this path, cleans it to the same result.
+		viaMiddleware bool
 	}{
 		{name: "already clean", in: pathABC, want: pathABC, slash: keep},
 		{name: "slash only", in: "/", want: "/", slash: strip},
@@ -849,6 +851,14 @@ func TestClean(t *testing.T) {
 		{name: "encoded slash segment", in: "/a/%2f/../b", want: pathAB, slash: keep},
 		{name: "encoded slash with dots", in: pathEncDots, want: pathEncDots, slash: keep},
 		{name: "other escapes kept", in: "/a%20b/./c", want: "/a%20b/c", slash: keep},
+		{name: "slash backslash", in: `/\evil.com`, want: "/%5Cevil.com", slash: keep, viaMiddleware: true},
+		{name: "slash two backslashes", in: `/\\evil.com`, want: "/%5C%5Cevil.com", slash: keep, viaMiddleware: true},
+		{name: "backslash inside", in: `/a/b\c/d\`, want: "/a/b%5Cc/d%5C", slash: keep, viaMiddleware: true},
+		{name: "backslash with dots", in: `/a/..\x/../\y`, want: "/a/%5Cy", slash: keep},
+		{name: "double slash host", in: "//evil.com", want: "/evil.com", slash: keep, viaMiddleware: true},
+		{name: "triple slash", in: "///evil.com", want: "/evil.com", slash: strip, viaMiddleware: true},
+		{name: "encoded backslash upper", in: "/%5Cevil.com", want: "/%5Cevil.com", slash: keep},
+		{name: "encoded backslash lower", in: "/%5cevil.com", want: "/%5cevil.com", slash: keep},
 		{name: "empty path", in: "", want: "/", slash: keep},
 		{name: "no leading slash", in: "a/b", want: pathAB, slash: keep},
 		{name: "non-ASCII raw", in: "/caf\u00e9/../x", want: "/x", slash: keep},
@@ -864,7 +874,25 @@ func TestClean(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tt.want, cleanpath.Clean(tt.in, tt.slash))
+			got := cleanpath.Clean(tt.in, tt.slash)
+			assert.Equal(t, tt.want, got)
+			assert.False(t, strings.HasPrefix(got, "//"), "never scheme-relative")
+			assert.False(t, strings.HasPrefix(got, `/\`), "never scheme-relative")
+			if unescaped, err := url.PathUnescape(tt.in); err == nil && strings.HasPrefix(tt.in, "/") {
+				// The function and the middleware agree on what the middleware accepts: the escaped path of a URL.
+				u := &url.URL{Path: unescaped, RawPath: tt.in}
+				served := ""
+				h := cleanpath.Handler(cleanpath.WithTrailingSlash(tt.slash))(
+					http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { served = r.URL.EscapedPath() }),
+				)
+				req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", http.NoBody)
+				req.URL = u
+				h.ServeHTTP(httptest.NewRecorder(), req)
+				assert.Equal(t, cleanpath.Clean(u.EscapedPath(), tt.slash), served)
+				if tt.viaMiddleware {
+					assert.Equal(t, served, got, "the same as the middleware")
+				}
+			}
 		})
 	}
 }

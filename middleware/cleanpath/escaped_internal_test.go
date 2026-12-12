@@ -124,6 +124,7 @@ func TestIsClean(t *testing.T) {
 		{name: "relative", path: "a"},
 		{name: "double slash", path: "//evil.example"},
 		{name: "slash backslash", path: "/\\evil.example"},
+		{name: "backslash inside", path: "/a/b\\c"},
 		{name: "encoded backslash", path: "/%5Cevil.example", want: true},
 	}
 	for _, tt := range tests {
