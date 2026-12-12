@@ -140,7 +140,6 @@ type compressor struct {
 	allow     []string
 	suffixes  []patternSettings
 	wildcards []patternSettings
-	maxMin    int // the largest minimum size of any settings: the capacity of a response buffer
 }
 
 // overlay returns base with the non-zero fields of cfg applied.
@@ -174,7 +173,6 @@ func New(opts ...Option) (Middleware, error) {
 		def:   overlay(defaultSettings(), cfg.def),
 		exact: map[string]*settings{},
 	}
-	all := []*settings{c.def}
 	for _, e := range cfg.entries {
 		s := overlay(c.def, e.cfg)
 		s.explicit = !e.builtin
@@ -182,7 +180,6 @@ func New(opts ...Option) (Middleware, error) {
 			// The built-in JSON entry only changes the preference: a disabled default stays disabled.
 			s.disabled = c.def.disabled
 		}
-		all = append(all, s)
 		switch {
 		case strings.HasPrefix(e.pattern, "+"):
 			c.suffixes = append(c.suffixes, patternSettings{s, e.pattern})
@@ -197,11 +194,6 @@ func New(opts ...Option) (Middleware, error) {
 	longestFirst := func(a, b patternSettings) int { return len(b.pattern) - len(a.pattern) }
 	slices.SortFunc(c.suffixes, longestFirst)
 	slices.SortFunc(c.wildcards, longestFirst)
-	maxMin := 0
-	for _, s := range all {
-		maxMin = max(maxMin, s.minSize)
-	}
-	c.maxMin = maxMin
 
 	return c.handle, nil
 }
@@ -562,7 +554,7 @@ func (r *response) buffered() int {
 
 func (r *response) buffer(p []byte) {
 	if r.bufp == nil {
-		b := make([]byte, 0, r.c.maxMin)
+		b := make([]byte, 0, r.resolve().minSize)
 		r.bufp = &b
 	}
 	*r.bufp = append(*r.bufp, p...)
