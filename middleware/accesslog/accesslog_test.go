@@ -189,7 +189,7 @@ func TestNew(t *testing.T) {
 	}{
 		{name: "access log", run: runAccessLogDefault},
 		{name: "request logger source", run: runSource},
-		{name: "pooled state", run: runPooledState},
+		{name: "state of concurrent requests", run: runConcurrentState},
 
 		{name: "streaming", run: runStreamingFlushAndSize},
 		{name: "flush errors", run: runFlushErrorsAreReported},
@@ -476,7 +476,7 @@ func TestHandler(t *testing.T) {
 	}{
 		{name: "records", run: runHandler},
 		{name: "request logger source", run: runHandlerSource},
-		{name: "pooled state", run: runHandlerPooledState},
+		{name: "state of concurrent requests", run: runHandlerConcurrentState},
 		{name: "no route", run: runHandlerNoRoute},
 		{name: "custom record", run: runHandlerCustomRecord},
 		{name: "flush errors", run: runHandlerFlushErrors},
@@ -780,9 +780,9 @@ func (c *collector) add(path string, size int64) {
 	c.mu.Unlock()
 }
 
-// runPooledState sends many concurrent requests through one middleware and checks that every record is its own
-// request's: the pooled state is never shared between two requests in flight.
-func runPooledState(t *testing.T) {
+// runConcurrentState sends many concurrent requests through one middleware and checks that every record is its own
+// request's: the state of a request is never shared between two requests in flight.
+func runConcurrentState(t *testing.T) {
 	t.Helper()
 
 	got := &collector{paths: map[string]int64{}}
@@ -809,8 +809,8 @@ func runPooledState(t *testing.T) {
 	}
 }
 
-// runHandlerPooledState is runPooledState for the net/http form.
-func runHandlerPooledState(t *testing.T) {
+// runHandlerConcurrentState is runConcurrentState for the net/http form.
+func runHandlerConcurrentState(t *testing.T) {
 	t.Helper()
 
 	got := &collector{paths: map[string]int64{}}

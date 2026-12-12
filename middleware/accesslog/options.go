@@ -111,7 +111,6 @@ type config struct {
 	headers   []string
 	redacted  []string
 	levels    Levels
-	retain    bool
 }
 
 func newConfig(opts []Option) *config {
@@ -182,7 +181,7 @@ func WithRequestSkip(fn func(*http.Request) bool) Option { return func(c *config
 
 // WithRecordFunc replaces the default record: fn is called once per request, after the response, with the logger
 // the record goes to and the [Record] of the request. Unlike the default record it allocates (a logger is made for
-// the call). The Record is pooled state: it is only valid during the call, copy what you keep.
+// the call). The Record is only valid during the call, copy what you keep.
 func WithRecordFunc(fn func(ctx context.Context, l *slog.Logger, r *Record)) Option {
 	return func(c *config) { c.emit = fn }
 }
@@ -213,8 +212,7 @@ func WithRequestIDHeader(name string) Option { return func(c *config) { c.reques
 // when it runs.
 func WithRequestIDGenerator(fn func() string) Option { return func(c *config) { c.idGen = fn } }
 
-// WithRetainedRecords is for a log handler that keeps the record after its Handle method returns, as an asynchronous
-// handler does: the attribute slices the record points to are allocated for each record instead of being pooled with
-// the request state, so a later request cannot change them. It costs the allocations the default avoids. The
-// handlers of the standard library do not keep records.
-func WithRetainedRecords() Option { return func(c *config) { c.retain = true } }
+// WithRetainedRecords is kept for compatibility and has no effect: the attribute slices a record points to are
+// allocated for each record and never reused, so a log handler that keeps the record after its Handle method returns
+// (an asynchronous handler does) is always safe.
+func WithRetainedRecords() Option { return func(*config) {} }

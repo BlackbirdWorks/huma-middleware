@@ -1,4 +1,4 @@
-// Package accesslog writes one access log record per request, without allocating. It only uses the huma.Context
+// Package accesslog writes one access log record per request. It only uses the huma.Context
 // interface and [log/slog].
 //
 // After the response one record is written at the level of the status class ([Levels], Error for 5xx) with the
@@ -12,15 +12,15 @@
 //
 // # Cost
 //
-// The default record adds no allocation per request to the handler it wraps, in the huma and in the net/http form,
-// when the level is on and when it is off (a disabled level is checked first and costs nothing more). What the log
-// handler allocates to format the record is the handler's: [slog.JSONHandler] and [slog.TextHandler] do. Opting in to
-// [WithHeaders], [WithAttrs], [WithRecordFunc] or [WithRequestIDGenerator] adds the allocations of that feature.
+// Nothing is pooled: the wrapper handed to the handler and the state of the request are allocated for each request,
+// because the handler or the framework can still hold them when it ends. A disabled level is checked first, and then
+// no record is built. What the log handler allocates to format the record is the handler's: [slog.JSONHandler] and
+// [slog.TextHandler] do. Opting in to [WithHeaders], [WithAttrs], [WithRecordFunc] or [WithRequestIDGenerator] adds
+// the allocations of that feature.
 //
-// The record is made of attributes that are groups with an empty key (every handler inlines them) over slices that
-// are pooled with the request state, which is what makes it allocation free. A log handler that keeps the record
-// after Handle returns (an asynchronous one) must be told with [WithRetainedRecords], which allocates the slices per
-// record instead.
+// The record is made of attributes that are groups with an empty key (every handler inlines them) over one array
+// that is allocated for each record that is written and never reused, so a log handler that keeps the record after
+// Handle returns (an asynchronous one) can do so.
 //
 // # With the logging middleware
 //
@@ -40,7 +40,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -55,8 +54,8 @@ type Middleware = func(ctx huma.Context, next func(huma.Context))
 
 const redacted = "[REDACTED]"
 
-// Record is what the access log knows about a finished request. It is the pooled state of the request: a function
-// that receives it ([WithRecordFunc], [WithAttrs]) must not keep it, copy the fields instead. The methods
+// Record is what the access log knows about a finished request. A function that receives it
+// ([WithRecordFunc], [WithAttrs]) must not keep it, copy the fields instead. The methods
 // [Record.Header] and [Record.RequestURI] read the request and are valid only during that call too.
 type Record struct {
 	hctx        huma.Context
@@ -94,20 +93,12 @@ func (r *Record) RequestURI() string {
 	return u.RequestURI()
 }
 
-// accessLog is the middleware: its configuration and the pools of the per-request state.
+// accessLog is the middleware: its configuration.
 type accessLog struct {
-	cfg   *config
-	calls sync.Pool
-	plain sync.Pool
+	cfg *config
 }
 
-func newAccessLog(opts []Option) *accessLog {
-	a := &accessLog{cfg: newConfig(opts)}
-	a.calls.New = func() any { return &call{a: a} }
-	a.plain.New = func() any { return newPlain() }
-
-	return a
-}
+func newAccessLog(opts []Option) *accessLog { return &accessLog{cfg: newConfig(opts)} }
 
 // New returns the access log middleware for huma.
 func New(opts ...Option) Middleware { return newAccessLog(opts).serve }
@@ -116,21 +107,19 @@ func New(opts ...Option) Middleware { return newAccessLog(opts).serve }
 type base huma.Context
 
 // call is the state of one request of the huma form: the wrapper handed to the rest of the chain, the counter of the
-// response bytes, the record and the log record that is written. It is pooled, so none of it is allocated per request.
+// response bytes and the record. It is allocated for each request and never reused.
 type call struct {
-	out      output
 	wrap     wrapper
 	a        *accessLog
 	counter  counter
 	idHeader string
 	respID   string
 	record   Record
-	streamed bool
 }
 
-// output is the log record that is written, and the attributes it is made of: they are pooled with the request
-// state. A [slog.Record] holds five attributes without allocating, so the record is made of a few attributes that
-// are groups with an empty key, which every handler inlines, over slices of the pooled array.
+// output is the log record that is written, and the attributes it is made of. A [slog.Record] holds five attributes
+// without allocating, so the record is made of a few attributes that are groups with an empty key, which every
+// handler inlines, over slices of one array. It is allocated for each record and never reused.
 type output struct {
 	attrs [maxAttrs]slog.Attr
 	rec   slog.Record
@@ -191,8 +180,7 @@ type bodyStreamer interface {
 }
 
 // StreamBody keeps streaming through a callback working on the adapters that need it, counting what is streamed. The
-// record is written when the handler returns, so on those adapters it does not wait for the stream to end, and the
-// state is not pooled again.
+// record is written when the handler returns, so on those adapters it does not wait for the stream to end.
 func (w *wrapper) StreamBody(fn func(io.Writer)) {
 	bs, ok := w.base.(bodyStreamer)
 	if !ok {
@@ -200,7 +188,6 @@ func (w *wrapper) StreamBody(fn func(io.Writer)) {
 
 		return
 	}
-	w.c.streamed = true
 	bs.StreamBody(func(sink io.Writer) {
 		w.c.counter.W = sink
 		fn(&w.c.counter)
@@ -214,11 +201,10 @@ func (c *call) watch(name, value string) {
 }
 
 func (a *accessLog) acquire(hctx huma.Context) *call {
-	c, _ := a.calls.Get().(*call)
+	c := &call{a: a}
 	c.wrap = wrapper{base: hctx, c: c}
 	c.counter.W = hctx.BodyWriter()
-	c.counter.n.Store(0)
-	c.idHeader, c.respID, c.streamed = a.cfg.idKey, "", false
+	c.idHeader, c.respID = a.cfg.idKey, ""
 	if a.cfg.requestID == "" {
 		c.idHeader = ""
 	}
@@ -269,12 +255,7 @@ func (a *accessLog) serve(hctx huma.Context, next func(huma.Context)) {
 		if op := hctx.Operation(); op != nil {
 			r.Route, r.OperationID = op.Path, op.OperationID
 		}
-		a.write(ctx, src, &c.out, r)
-	}
-	if !c.streamed {
-		c.wrap = wrapper{}
-		c.record = Record{}
-		a.calls.Put(c)
+		a.write(ctx, src, r)
 	}
 }
 
@@ -288,7 +269,7 @@ func statusOf(s int) int {
 
 // write writes the record of a finished request: to the handler of the logging middleware when it is there, else to
 // the root logger.
-func (a *accessLog) write(ctx context.Context, src reqlog.Source, o *output, r *Record) {
+func (a *accessLog) write(ctx context.Context, src reqlog.Source, r *Record) {
 	cfg := a.cfg
 	var h slog.Handler
 	if src != nil {
@@ -306,11 +287,9 @@ func (a *accessLog) write(ctx context.Context, src reqlog.Source, o *output, r *
 		return
 	}
 	f := &cfg.fields
+	o := &output{}
 	o.rec = slog.NewRecord(cfg.clock().UTC(), level, cfg.message, 0)
 	attrs := o.attrs[:]
-	if cfg.retain {
-		attrs = make([]slog.Attr, maxAttrs) // a handler that keeps the record needs slices nobody reuses
-	}
 	core := attrs[:0:coreEnd]
 	core = append(core,
 		slog.String(f.Method, r.Method),
