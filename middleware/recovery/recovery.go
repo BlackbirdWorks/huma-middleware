@@ -57,6 +57,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/blackbirdworks/huma-middleware/internal/bodywriter"
+	"github.com/blackbirdworks/huma-middleware/internal/panictext"
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 )
 
@@ -107,6 +108,10 @@ func WithStackSize(n int) Option { return func(c *config) { c.stackSize = max(n,
 // recorded on the span: the text of the value is cut after n runes, on a rune boundary (a multi-byte character is never
 // split). The default is 1024; n <= 0 means the default. The value given to [WithOnPanic] and [WithHandler] is
 // never cut.
+//
+// The bound also limits the work for the common big values: a string is cut before anything is copied, and a []byte
+// is formatted from its first n bytes only. A value of another type is formatted in full first, and then cut (an error
+// or a [fmt.Stringer] builds its text itself, so it cannot be bounded earlier).
 func WithMaxValueRunes(n int) Option {
 	return func(c *config) {
 		c.maxRunes = defaultMaxRunes
@@ -121,6 +126,14 @@ func WithMaxValueRunes(n int) Option {
 // value passed to panic, not cut; responseStarted tells whether the response had already started when the panic
 // happened (the 500 is then not written). It is not called for [http.ErrAbortHandler]. A panic in fn is recovered
 // and logged, and does not leave the middleware. A nil fn is ignored.
+//
+// It is also called when the function given with [WithHandler] or [WithRequestHandler] panics: the order is the log
+// record, the span, the handler function, then fn (also after a handler function that failed to write).
+//
+// ctx carries the values of the request context (the span, the logger), is not cancelled when the client goes away
+// and has no deadline: work bound to it keeps running after a dropped connection. fn runs synchronously, after the
+// response was written to the response writer: a slow fn holds the connection and the server's pooled objects. Count
+// the panic or push a metric in fn, and hand long work (an alert call, a retry) to a goroutine of its own.
 func WithOnPanic(fn func(ctx context.Context, recovered any, responseStarted bool)) Option {
 	return func(c *config) { c.onPanic = fn }
 }
@@ -160,22 +173,6 @@ func isAbort(v any) bool {
 	return ok && errors.Is(err, http.ErrAbortHandler)
 }
 
-// cut returns text cut after n runes, on a rune boundary, and whether it was cut.
-func cut(text string, n int) (string, bool) {
-	if len(text) <= n {
-		return text, false // n bytes hold at most n runes
-	}
-	count := 0
-	for i := range text {
-		if count == n {
-			return text[:i], true
-		}
-		count++
-	}
-
-	return text, false
-}
-
 // log returns the logger of the recovered panics.
 func (c *config) log(ctx context.Context) *slog.Logger {
 	if c.logger != nil {
@@ -187,7 +184,7 @@ func (c *config) log(ctx context.Context) *slog.Logger {
 
 // report logs the panic and marks the active span; started tells whether the response had started.
 func (c *config) report(ctx context.Context, v any, started bool) {
-	text, wasCut := cut(fmt.Sprint(v), c.maxRunes)
+	text, wasCut := panictext.Of(v, c.maxRunes)
 	attrs := make([]slog.Attr, 0, 2) //nolint:mnd // the panic value and the stack
 	attrs = append(attrs, slog.String("panic", text))
 	if !c.noStack {
@@ -216,11 +213,11 @@ func (c *config) notify(ctx context.Context, v any, started bool) {
 	}
 	defer func() {
 		if p := recover(); p != nil {
-			text, _ := cut(fmt.Sprint(p), c.maxRunes)
+			text, _ := panictext.Of(p, c.maxRunes)
 			c.log(ctx).LogAttrs(ctx, slog.LevelError, "panic hook panicked", slog.String("panic", text))
 		}
 	}()
-	c.onPanic(ctx, v, started)
+	c.onPanic(context.WithoutCancel(ctx), v, started)
 }
 
 func (c *config) stack() string {

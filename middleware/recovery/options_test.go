@@ -1,7 +1,9 @@
 package recovery_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -244,7 +246,13 @@ type hookCall struct {
 	spanValid   bool
 	logRecords  int
 	recorderSet int
+	// ctxErr is the error of the context the hook got; reqValue the request value it still carried.
+	ctxErr   error
+	reqValue any
 }
+
+// reqKey is the key of the request value that the hook must still see.
+type reqKey struct{}
 
 // scenario is a request served behind tracing and recovery in one form of the middleware.
 type scenario struct {
@@ -252,6 +260,8 @@ type scenario struct {
 	hook  func(context.Context, any, bool)
 	opts  []recovery.Option
 	late  bool
+	// gone cancels the request context (the client went away) before the handler panics.
+	gone bool
 }
 
 // outcome is what a scenario produced.
@@ -287,6 +297,8 @@ func (sc scenario) run(t *testing.T, form string) outcome {
 	logger, buf := newLogger()
 	var out outcome
 	var rec *httptest.ResponseRecorder
+	reqCtx, cancel := context.WithCancel(context.WithValue(context.Background(), reqKey{}, "req"))
+	t.Cleanup(cancel)
 	opts := append(
 		[]recovery.Option{
 			recovery.WithLogger(logger),
@@ -295,6 +307,7 @@ func (sc scenario) run(t *testing.T, form string) outcome {
 					recovered: v, started: started, statusAttr: statusAttrOf(ctx),
 					spanValid:  trace.SpanFromContext(ctx).SpanContext().IsValid(),
 					logRecords: len(buf.records(t)), recorderSet: rec.Code,
+					ctxErr: ctx.Err(), reqValue: ctx.Value(reqKey{}),
 				})
 				if sc.hook != nil {
 					sc.hook(ctx, v, started)
@@ -310,6 +323,9 @@ func (sc scenario) run(t *testing.T, form string) outcome {
 				w.WriteHeader(http.StatusAccepted)
 				_, _ = w.Write([]byte(bodyPartial))
 			}
+			if sc.gone {
+				cancel()
+			}
 			panic(sc.value)
 		})), tracingOpts...)
 	} else {
@@ -323,6 +339,9 @@ func (sc scenario) run(t *testing.T, form string) outcome {
 						ctx.SetStatus(http.StatusAccepted)
 						_, _ = ctx.BodyWriter().Write([]byte(bodyPartial))
 					}
+					if sc.gone {
+						cancel()
+					}
 					panic(sc.value)
 				}}, nil
 			})
@@ -330,7 +349,7 @@ func (sc scenario) run(t *testing.T, form string) outcome {
 	rec = httptest.NewRecorder()
 	func() {
 		defer func() { out.panics = recover() }()
-		h.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/p", http.NoBody))
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(reqCtx, http.MethodGet, "/p", http.NoBody))
 	}()
 	out.rec = rec
 	out.records = buf.records(t)
@@ -425,6 +444,34 @@ func TestWithOnPanic(t *testing.T) {
 				}
 			}
 		}},
+		{name: "client gone", run: func(t *testing.T, form string) {
+			t.Helper()
+			out := scenario{value: valBoom, gone: true}.run(t, form)
+			require.Nil(t, out.panics)
+			require.Len(t, out.calls, 1)
+			c := out.calls[0]
+			assert.NoError(t, c.ctxErr, "the hook context is not cancelled with the request")
+			assert.Equal(t, "req", c.reqValue, "the hook context keeps the request values")
+			assert.True(t, c.spanValid)
+		}},
+		{name: "client gone after the response started", run: func(t *testing.T, form string) {
+			t.Helper()
+			out := scenario{value: valBoom, gone: true, late: true}.run(t, form)
+			require.Len(t, out.calls, 1)
+			assert.NoError(t, out.calls[0].ctxErr)
+			assert.Equal(t, "req", out.calls[0].reqValue)
+		}},
+		{name: "handler function panics", run: func(t *testing.T, form string) {
+			t.Helper()
+			out := scenario{value: valBoom, opts: []recovery.Option{
+				recovery.WithHandler(func(huma.Context, any) { panic("handler broke") }),
+				recovery.WithRequestHandler(func(http.ResponseWriter, *http.Request, any) { panic("handler broke") }),
+			}}.run(t, form)
+			assert.Equal(t, "handler broke", out.panics, "the panic of the handler function goes on")
+			require.Len(t, out.calls, 1, "the hook still runs, once, after the log record and the span")
+			assert.Equal(t, valBoom, out.calls[0].recovered)
+			assert.Equal(t, 1, out.calls[0].logRecords)
+		}},
 		{name: "two panics two calls", run: func(t *testing.T, form string) {
 			t.Helper()
 			first := scenario{value: "one"}.run(t, form)
@@ -516,6 +563,35 @@ func TestWithMaxValueRunes(t *testing.T) {
 			opts: []recovery.Option{recovery.WithMaxValueRunes(5), recovery.WithMaxValueRunes(3)},
 		},
 		{name: "error value", value: errDomain, want: "domain failure"},
+		{name: "big string", value: strings.Repeat("x", 10<<20), want: strings.Repeat("x", 1024)},
+		{
+			name: "big bytes", value: bytes.Repeat([]byte{7}, 10<<20),
+			want: ("[" + strings.Repeat("7 ", 600))[:1024],
+		},
+		{name: "small bytes", value: []byte{104, 105}, want: "[104 105]"},
+		{name: "no bytes", value: []byte(nil), want: "[]"},
+		{
+			name: "bytes at the bound", value: []byte{1, 2, 3}, want: "[1 ",
+			opts: []recovery.Option{recovery.WithMaxValueRunes(3)},
+		},
+		{
+			name: "bytes over the bound", value: []byte{1, 2, 3, 4, 5, 6}, want: "[1 2 ",
+			opts: []recovery.Option{recovery.WithMaxValueRunes(5)},
+		},
+		{
+			name: "bytes cut as a whole", value: []byte{10, 20, 30, 40}, want: "[10 2",
+			opts: []recovery.Option{recovery.WithMaxValueRunes(5)},
+		},
+		{name: "stringer", value: stringer("named"), want: "named: stringer"},
+		{
+			name: "stringer cut", value: stringer("named"), want: "named",
+			opts: []recovery.Option{recovery.WithMaxValueRunes(5)},
+		},
+		{name: "struct", value: struct{ A, B int }{1, 2}, want: "{1 2}"},
+		{
+			name: "multi byte error cut", value: errors.New("日本語日本語"), want: "日本語",
+			opts: []recovery.Option{recovery.WithMaxValueRunes(3)},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -540,3 +616,8 @@ func TestWithMaxValueRunes(t *testing.T) {
 		})
 	}
 }
+
+// stringer is a value with a String method.
+type stringer string
+
+func (s stringer) String() string { return string(s) + ": stringer" }
