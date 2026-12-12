@@ -183,8 +183,8 @@ func WithLogger(l *slog.Logger) Option { return func(c *config) { c.logger = l }
 
 // WithEnabled forces tracing on or off, overriding the detection below.
 //
-// Without it, the middleware is a pass-through (no allocation, no pooled
-// view) when both the tracer provider and the meter provider were passed
+// Without it, the middleware is a pass-through (no allocation) when both the tracer provider and the meter
+// provider were passed
 // explicitly, with [WithTracerProvider] and [WithMeterProvider], and are the
 // no-op providers of go.opentelemetry.io/otel/trace/noop and
 // go.opentelemetry.io/otel/metric/noop (as values or pointers). One line is

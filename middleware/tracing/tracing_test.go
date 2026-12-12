@@ -170,7 +170,7 @@ func panicIf(b bool) {
 	}
 }
 
-// TestNew covers the middleware: spans, parents, filters, names, options, panics and the pooled views.
+// TestNew covers the middleware: spans, parents, filters, names, options, panics and the views.
 func TestNew(t *testing.T) {
 	t.Parallel()
 
@@ -181,7 +181,7 @@ func TestNew(t *testing.T) {
 		{name: "spans", run: runSpans},
 		{name: "parent and handler context", run: runParentAndHandlerContext},
 		{name: "default propagator", run: runDefaultPropagatorAndNoOperation},
-		{name: "pooled views", run: runPooledViewsAreNeverShared},
+		{name: "unshared views", run: runViewsAreNeverShared},
 		{name: "panic", run: runPanicIsRecordedAndRaisedAgain},
 		{name: "clean views after a panic", run: runViewsAreCleanAfterAPanic},
 		{name: "recovery outside", run: runRecoveryOutsideTracing},
@@ -281,9 +281,9 @@ func runDefaultPropagatorAndNoOperation(t *testing.T) {
 
 // runHumaFormFiltersByTemplate checks that the path and request filters of the huma form see the route
 // template only: the concrete URL path "/users/42" must not match a skip for "/users/42".
-// runPooledViewsAreNeverShared serves requests from many goroutines through one middleware, some of which panic:
-// a pooled view must never be used by two requests at once. Run it with -race.
-func runPooledViewsAreNeverShared(t *testing.T) {
+// runViewsAreNeverShared serves requests from many goroutines through one middleware, some of which panic:
+// a view must never be used by two requests at once. Run it with -race.
+func runViewsAreNeverShared(t *testing.T) {
 	t.Helper()
 
 	exp := tracetest.NewInMemoryExporter()
