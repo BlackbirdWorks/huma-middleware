@@ -24,6 +24,11 @@ tasks:
     cmds:
       - go test -race -shuffle=on -count=1 ./...
 
+  test-scripts:
+    desc: Run the self-tests of the shell scripts under .github/scripts
+    cmds:
+      - bash .github/scripts/release-plan_test.sh
+
   allocs:
     desc: Run the tests that pin allocation counts (they skip under the race detector)
     cmds:
