@@ -65,7 +65,7 @@ func TestLogs(t *testing.T) {
 					mws := map[string]func(huma.Context, func(huma.Context)){
 						nameLogging: logging.New(logging.WithLogger(logger), enrich),
 						nameAccess: accesslog.New(accesslog.WithLogger(logger),
-							accesslog.WithRequestIDGenerator(func() string { return "gen-1" })),
+							accesslog.WithRequestIDGenerator(func() string { return genID })),
 					}
 					tid, err := trace.TraceIDFromHex(traceHex)
 					require.NoError(t, err)
@@ -102,14 +102,14 @@ func TestLogs(t *testing.T) {
 						return
 					}
 					require.NotNil(t, access)
-					assert.Equal(t, "gen-1", access["request_id"])
+					assert.Equal(t, genID, access["request_id"])
 					assert.Equal(t, tt.wantSvc, access["svc"] == "x")
 					assert.Equal(t, tt.wantLate, access["user"] == "u-1")
 					assert.Equal(t, tt.wantTrace, access["trace_id"] == traceHex)
 					assert.Equal(t, "/u", access["path"])
 					if handler != nil {
 						assert.Equal(t, traceHex, handler["trace_id"])
-						assert.Equal(t, tt.wantHandlerID, handler["request_id"] == "gen-1")
+						assert.Equal(t, tt.wantHandlerID, handler["request_id"] == genID)
 					}
 				})
 			}
