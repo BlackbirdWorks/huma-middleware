@@ -287,19 +287,29 @@ type routeKey struct{}
 // routeHolder carries the routing pattern out of the request copy of otelhttp.
 type routeHolder struct {
 	pattern string
+	// slot is the storage of the writer that notes whether the response started, held here so that it costs no
+	// allocation of its own when the logging middleware is not outside this one.
+	slot startwriter.Slot
 }
 
 // setRoute sets http.route on the span from the pattern the router matched: the method and
-// the host are removed, "GET example.com/x/{id}" is "/x/{id}". Unmatched requests get none.
-//
-// otelhttp renames the span after the handler returns, but not when it panicked, so the
-// name is set here as well.
-func setRoute(span trace.Span, r *http.Request, formatter func(method, route string) string) {
+// the host are removed, "GET example.com/x/{id}" is "/x/{id}". Unmatched requests get none, and a span that is not
+// recording (not sampled) takes nothing, so nothing is built for it.
+func setRoute(span trace.Span, r *http.Request) {
+	route := routePart(r.Pattern)
+	if route == "" || !span.IsRecording() {
+		return
+	}
+	span.SetAttributes(attribute.String("http.route", route))
+}
+
+// nameSpan names the span after the route the router matched. otelhttp does it after the handler returns, but not
+// when the handler panicked, so the panic path does it here.
+func nameSpan(span trace.Span, r *http.Request, formatter func(method, route string) string) {
 	route := routePart(r.Pattern)
 	if route == "" {
 		return
 	}
-	span.SetAttributes(attribute.String("http.route", route))
 	if formatter == nil {
 		formatter = func(method, route string) string { return method + " " + route }
 	}
@@ -309,17 +319,17 @@ func setRoute(span trace.Span, r *http.Request, formatter func(method, route str
 // recordingHandler records a panic of next on the active span and raises it again.
 func recordingHandler(next http.Handler, formatter func(method, route string) string) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		w, slot := reqlog.WrapStart(r.Context(), rw)
+		// Only Handler builds this handler, and it always puts the holder in the context.
+		h, _ := r.Context().Value(routeKey{}).(*routeHolder)
+		w, slot := reqlog.WrapStartIn(r.Context(), rw, &h.slot)
 		// The mux sets r.Pattern on this request while routing, after the span started: put the
 		// route on the span too (otelhttp only uses it for the span name and the metrics).
-		defer setRoute(trace.SpanFromContext(r.Context()), r, formatter)
-		defer func() {
-			// Only Handler builds this handler, and it always puts the holder in the context.
-			h, _ := r.Context().Value(routeKey{}).(*routeHolder)
-			h.pattern = r.Pattern
-		}()
+		defer setRoute(trace.SpanFromContext(r.Context()), r)
+		defer func() { h.pattern = r.Pattern }()
 		defer func() {
 			if v := recover(); v != nil {
+				// otelhttp names the span after the handler returns, not after it panicked or aborted.
+				nameSpan(trace.SpanFromContext(r.Context()), r, formatter)
 				if !isAbort(v) {
 					recordPanic(trace.SpanFromContext(r.Context()), v, slot.Started())
 				}

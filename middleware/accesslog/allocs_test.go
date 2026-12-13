@@ -13,6 +13,7 @@ import (
 
 	"github.com/blackbirdworks/huma-middleware/internal/racedetect"
 	"github.com/blackbirdworks/huma-middleware/middleware/accesslog"
+	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 )
 
 // nullWriter is a response writer that keeps nothing.
@@ -29,6 +30,7 @@ func TestAllocs(t *testing.T) { //nolint:paralleltest // AllocsPerRun panics in 
 		name string
 	}{
 		{name: "added allocations", run: runAddedAllocations},
+		{name: "with the request logger outside", run: runLoggerOutsideAllocations},
 	}
 	for _, tt := range tests { //nolint:paralleltest // AllocsPerRun panics in parallel tests
 		t.Run(tt.name, tt.run)
@@ -102,6 +104,38 @@ func runAddedAllocations(t *testing.T) {
 				0,
 				"net/http form",
 			)
+		})
+	}
+}
+
+// runLoggerOutsideAllocations pins the net/http form behind the logging middleware, which holds the response writer of
+// the request: the record and the log record are one allocation made when the request ends, and none when the level of
+// the answer is off. It is sequential: [testing.AllocsPerRun] panics in parallel tests.
+func runLoggerOutsideAllocations(t *testing.T) {
+	t.Helper()
+	if racedetect.Enabled {
+		t.Skip("allocation counts mean nothing under the race detector; see task allocs")
+	}
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	info := slog.New(&levelOnly{nopHandler{}, slog.LevelInfo})
+	errorsOnly := slog.New(&levelOnly{nopHandler{}, slog.LevelError})
+	only := logging.Handler(handler, logging.WithLogger(info))
+	bare := testing.AllocsPerRun(50, func() { only.ServeHTTP(&nullWriter{h: http.Header{}}, req) })
+
+	tests := []struct {
+		logger *slog.Logger
+		name   string
+		added  float64
+	}{
+		{logger: info, name: "record written", added: 1},
+		{logger: errorsOnly, name: "level disabled"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := logging.Handler(accesslog.Handler()(handler), logging.WithLogger(tt.logger))
+			got := testing.AllocsPerRun(50, func() { h.ServeHTTP(&nullWriter{h: http.Header{}}, req) })
+			assert.InDelta(t, bare+tt.added, got, 0)
 		})
 	}
 }

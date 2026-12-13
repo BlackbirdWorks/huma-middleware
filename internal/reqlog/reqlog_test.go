@@ -76,6 +76,51 @@ func TestWrapStart(t *testing.T) {
 	}
 }
 
+func TestWrapStartIn(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		ctx       func(*slots) context.Context
+		name      string
+		wantSpare bool
+		second    bool
+	}{
+		{
+			name:      "no state the spare is used",
+			ctx:       func(*slots) context.Context { return context.Background() },
+			wantSpare: true,
+		},
+		{
+			name: "state hands its slot",
+			ctx:  func(s *slots) context.Context { return context.WithValue(context.Background(), reqlog.Key{}, s) },
+		},
+		{
+			name:      "slot handed already the spare is used",
+			ctx:       func(s *slots) context.Context { return context.WithValue(context.Background(), reqlog.Key{}, s) },
+			second:    true,
+			wantSpare: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := &slots{}
+			spare := &startwriter.Slot{}
+			ctx := tt.ctx(s)
+			if tt.second {
+				_, first := reqlog.WrapStart(ctx, httptest.NewRecorder())
+				require.Same(t, &s.start, first)
+			}
+			w, slot := reqlog.WrapStartIn(ctx, httptest.NewRecorder(), spare)
+			assert.Equal(t, tt.wantSpare, slot == spare)
+			assert.False(t, slot.Started())
+			w.WriteHeader(http.StatusTeapot)
+			assert.True(t, slot.Started())
+		})
+	}
+}
+
 func TestClientID(t *testing.T) {
 	t.Parallel()
 
