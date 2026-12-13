@@ -36,6 +36,12 @@ type document struct {
 	Status int
 }
 
+// the adapters the operations are served under.
+const (
+	adapterGo  = "go"
+	adapterChi = "chi"
+)
+
 // newAPI serves one operation, /doc, behind a huma API of the adapter, with the middleware.
 func newAPI(
 	adapter, method string, handler func(context.Context, *struct{}) (*document, error), mws ...etag.Middleware,
@@ -45,7 +51,7 @@ func newAPI(
 	cfg.CreateHooks = nil
 	op := huma.Operation{OperationID: "doc", Method: method, Path: docPath, Middlewares: mws}
 
-	if adapter == "chi" {
+	if adapter == adapterChi {
 		router := chi.NewMux()
 		huma.Register(humachi.New(router, cfg), op, handler)
 
@@ -228,22 +234,6 @@ func validatorCases() []validatorCase {
 			ifNoneMatch: []string{"*"}, wantStatus: 304, wantETag: tagV1,
 		},
 		{
-			name: "safe methods only: a put is no 304", method: http.MethodPut, tag: tagV1, safeOnly: true,
-			ifNoneMatch: []string{"*"}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
-		},
-		{
-			name: "safe methods only: a post is no 304", method: http.MethodPost, tag: tagV1, safeOnly: true,
-			ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
-		},
-		{
-			name: "safe methods only: a get is a 304", tag: tagV1, safeOnly: true,
-			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1,
-		},
-		{
-			name: "safe methods only: a head is a 304", method: http.MethodHead, tag: tagV1, safeOnly: true,
-			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1,
-		},
-		{
 			name: "a head that holds the tag", method: http.MethodHead, tag: tagV1, ifNoneMatch: []string{tagV1},
 			wantStatus: 304, wantETag: tagV1,
 		},
@@ -254,56 +244,97 @@ func validatorCases() []validatorCase {
 	}
 }
 
+// safeValidatorCases are the rows of [TestWithSafeMethodsOnly].
+func safeValidatorCases() []validatorCase {
+	return []validatorCase{
+		{
+			name: "a put is no 304", method: http.MethodPut, tag: tagV1, safeOnly: true,
+			ifNoneMatch: []string{"*"}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
+		},
+		{
+			name: "a post is no 304", method: http.MethodPost, tag: tagV1, safeOnly: true,
+			ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
+		},
+		{
+			name: "a get is a 304", tag: tagV1, safeOnly: true,
+			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1,
+		},
+		{
+			name: "a head is a 304", method: http.MethodHead, tag: tagV1, safeOnly: true,
+			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1,
+		},
+	}
+}
+
 // TestValidator checks the middleware of an operation whose handler names the tag of its answer, under two adapters:
 // the tag goes with a 200 and a 304 only, a 304 has no body, the handler builds nothing for a request that holds the
-// tag, and with WithSafeMethodsOnly only a GET or a HEAD request takes a 304.
+// tag, whatever the method.
 func TestValidator(t *testing.T) {
 	t.Parallel()
 
-	tests := validatorCases()
-
-	for _, adapter := range []string{"go", "chi"} {
-		for _, tt := range tests {
+	for _, adapter := range []string{adapterGo, adapterChi} {
+		for _, tt := range validatorCases() {
 			t.Run(adapter+" "+tt.name, func(t *testing.T) {
 				t.Parallel()
 
-				run := script{method: tt.method, tag: tt.tag, status: tt.status, failing: tt.failing, safeOnly: tt.safeOnly}
-				if tt.probe {
-					run.seen = new(int)
-				}
-
-				handler := scriptedAPI(adapter, &run)
-
-				method := tt.method
-				if method == "" {
-					method = http.MethodGet
-				}
-
-				req := httptest.NewRequestWithContext(t.Context(), method, docPath, http.NoBody)
-				for _, line := range tt.ifNoneMatch {
-					req.Header.Add("If-None-Match", line)
-				}
-
-				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, req)
-
-				want := answer{status: tt.wantStatus, body: tt.wantBody, etag: tt.wantETag, built: tt.wantBuilt}
-				got := answer{
-					status: rec.Code,
-					body:   rec.Body.String(),
-					etag:   rec.Header().Get("ETag"),
-					built:  run.built,
-				}
-
-				if tt.probe {
-					want.seen = tt.wantStatus // the context in front sees the status of the answer
-					got.seen = *run.seen
-				}
-
-				assert.Equal(t, want, got)
+				checkValidatorCase(t, adapter, tt)
 			})
 		}
 	}
+}
+
+// TestWithSafeMethodsOnly checks that with the option only a GET or a HEAD request takes a 304, under two adapters.
+func TestWithSafeMethodsOnly(t *testing.T) {
+	t.Parallel()
+
+	for _, adapter := range []string{adapterGo, adapterChi} {
+		for _, tt := range safeValidatorCases() {
+			t.Run(adapter+" "+tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				checkValidatorCase(t, adapter, tt)
+			})
+		}
+	}
+}
+
+// checkValidatorCase serves one row under one adapter and compares the whole answer.
+func checkValidatorCase(t *testing.T, adapter string, tt validatorCase) {
+	t.Helper()
+	run := script{method: tt.method, tag: tt.tag, status: tt.status, failing: tt.failing, safeOnly: tt.safeOnly}
+	if tt.probe {
+		run.seen = new(int)
+	}
+
+	handler := scriptedAPI(adapter, &run)
+
+	method := tt.method
+	if method == "" {
+		method = http.MethodGet
+	}
+
+	req := httptest.NewRequestWithContext(t.Context(), method, docPath, http.NoBody)
+	for _, line := range tt.ifNoneMatch {
+		req.Header.Add("If-None-Match", line)
+	}
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	want := answer{status: tt.wantStatus, body: tt.wantBody, etag: tt.wantETag, built: tt.wantBuilt}
+	got := answer{
+		status: rec.Code,
+		body:   rec.Body.String(),
+		etag:   rec.Header().Get("ETag"),
+		built:  run.built,
+	}
+
+	if tt.probe {
+		want.seen = tt.wantStatus // the context in front sees the status of the answer
+		got.seen = *run.seen
+	}
+
+	assert.Equal(t, want, got)
 }
 
 // answer is what a request got: the status, the body, the tag, how often the handler built its answer, and the
@@ -322,10 +353,10 @@ type answer struct {
 // context and takes the body writer before the handler runs is added when seen is set: it records the status that
 // its own context shows after the handler, and then writes to the writer it took.
 type script struct {
-	seen    *int
-	method  string
-	tag     string
-	status  int
+	seen     *int
+	method   string
+	tag      string
+	status   int
 	built    int
 	failing  bool
 	safeOnly bool
@@ -404,7 +435,7 @@ func TestServe(t *testing.T) {
 			auth := func(ctx huma.Context, next func(huma.Context)) {
 				etag.Serve(context.WithValue(ctx.Context(), ctxKey{}, "value"), ctx, next)
 			}
-			handler := newAPI("go", http.MethodGet, func(ctx context.Context, _ *struct{}) (*document, error) {
+			handler := newAPI(adapterGo, http.MethodGet, func(ctx context.Context, _ *struct{}) (*document, error) {
 				seen, _ = ctx.Value(ctxKey{}).(string)
 
 				if etag.Revalidate(ctx, tagV1) {
