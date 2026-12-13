@@ -1103,7 +1103,7 @@ type hijackResult struct {
 
 // takeOver hijacks the connection of w, writes the upgrade by hand and, when panics, panics. mark is told of the
 // connection (the huma form).
-func takeOver(w http.ResponseWriter, closeIt, panics bool, mark func(net.Conn)) {
+func takeOver(w http.ResponseWriter, closeIt bool, panics any, mark func(net.Conn)) {
 	conn, rw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		panic(err)
@@ -1116,16 +1116,16 @@ func takeOver(w http.ResponseWriter, closeIt, panics bool, mark func(net.Conn)) 
 	}
 	_, _ = rw.WriteString(upgradeReply)
 	_ = rw.Flush()
-	if panics {
-		panic(valBoom)
+	if panics != nil {
+		panic(panics)
 	}
 }
 
 // hijackRequest describes one request to a handler that takes the connection over.
 type hijackRequest struct {
+	panics   any  // what the handler panics with after it wrote the upgrade, nil for no panic
 	compress bool // the huma chain has the compression middleware, and the client accepts gzip
 	closeIt  bool // the handler closes the connection itself
-	panics   bool // the handler panics after it wrote the upgrade
 	bare     bool // the handler also tells a context that does not carry the middleware
 }
 
@@ -1212,13 +1212,15 @@ func runHandlerHijackOnARealServer(t *testing.T) {
 	t.Helper()
 
 	want := hijackResult{read: upgradeReply, panics: 1, ended: true}
+	aborted := hijackResult{read: upgradeReply, ended: true} // an abort is not logged as a panic
 	tests := []struct {
+		req  hijackRequest
 		name string
 		want hijackResult
-		req  hijackRequest
 	}{
-		{name: "the handler closes", req: hijackRequest{closeIt: true, panics: true}, want: want},
-		{name: "nobody closes", req: hijackRequest{panics: true}, want: want},
+		{name: "the handler closes", req: hijackRequest{closeIt: true, panics: valBoom}, want: want},
+		{name: "nobody closes", req: hijackRequest{panics: valBoom}, want: want},
+		{name: "an abort of the handler", req: hijackRequest{panics: http.ErrAbortHandler}, want: aborted},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1234,20 +1236,24 @@ func TestHijacked(t *testing.T) {
 
 	panicked := hijackResult{read: upgradeReply, panics: 1, ended: true}
 	tests := []struct {
+		req  hijackRequest
 		name string
 		want hijackResult
-		req  hijackRequest
 	}{
-		{name: "the handler closes", req: hijackRequest{closeIt: true, panics: true}, want: panicked},
-		{name: "nobody closes", req: hijackRequest{panics: true}, want: panicked},
+		{name: "the handler closes", req: hijackRequest{closeIt: true, panics: valBoom}, want: panicked},
+		{name: "nobody closes", req: hijackRequest{panics: valBoom}, want: panicked},
+		{
+			name: "an abort of the handler", req: hijackRequest{panics: http.ErrAbortHandler},
+			want: hijackResult{read: upgradeReply, ended: true}, // an abort is not logged as a panic
+		},
 		{
 			name: "compression and no panic", req: hijackRequest{closeIt: true, compress: true},
 			// A handler that set no status is a 200 in the huma form (see Record.Status): the access log cannot see
 			// the hijack there, and the 101 was written by hand.
 			want: hijackResult{read: upgradeReply, status: http.StatusOK, ended: true},
 		},
-		{name: "a bare context is skipped", req: hijackRequest{panics: true, bare: true}, want: panicked},
-		{name: "compression and a panic", req: hijackRequest{compress: true, panics: true}, want: panicked},
+		{name: "a bare context is skipped", req: hijackRequest{panics: valBoom, bare: true}, want: panicked},
+		{name: "compression and a panic", req: hijackRequest{compress: true, panics: valBoom}, want: panicked},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

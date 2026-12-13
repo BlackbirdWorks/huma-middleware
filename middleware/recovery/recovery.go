@@ -265,6 +265,7 @@ func New(api huma.API, opts ...Option) Middleware {
 				return
 			}
 			if isAbort(v) {
+				g.closeHijacked() // an abort ends the connection, also one that net/http no longer owns
 				panic(v)
 			}
 			started := g.wrote.Load()
@@ -346,6 +347,10 @@ func closeConn(c net.Conn) {
 // the client sees the connection end, and does not wait for a handler that is gone. A handler that closes the
 // connection itself is not hurt by the second close. The request without this middleware, or a ctx that does not
 // carry it, is left as it is. [Handler] needs no such call: it sees the hijack on its own writer.
+//
+// The connection is closed for a recovered panic and also for an [http.ErrAbortHandler] that the handler raises after
+// the hijack. Whoever else holds the connection (a hub that took it from the handler) sees its next read or write fail.
+// A TLS connection sends its close notification first, which crypto/tls bounds to 5 seconds.
 func Hijacked(ctx huma.Context, conn net.Conn) {
 	for ctx != nil {
 		if m, ok := ctx.(hijackedMarker); ok {
@@ -436,6 +441,7 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 					return
 				}
 				if isAbort(v) {
+					closeConn(slot.Hijacked()) // an abort ends the connection, also one that net/http no longer owns
 					panic(v)
 				}
 				started := slot.Started()
