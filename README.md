@@ -625,7 +625,7 @@ func main() {
 
 What each middleware adds to a request, measured against the same API without it (`bare/*`: huma on `net/http`, 5
 allocations and about 440 ns per request, which is huma's own). The numbers are from `BenchmarkPerf` in `middleware/`
-(`task bench`): test binaries built once for v0.1.0 and for this version, run alternately on two pinned cores, one CPU,
+(`task bench`): test binaries built once for v0.1.0 and for v0.3.0, run alternately on two pinned cores, one CPU,
 10 runs each, medians below (`benchstat` on the same runs says every difference marked here is significant). The bare
 rows differ by about 4% between the two binaries (the same huma code): read the ns column with that offset, the
 allocation columns are exact.
@@ -634,7 +634,7 @@ The table was measured on v0.3.0, which pooled the objects that are handed to ha
 handler, a callback or the framework can hold, so the rows of `accesslog`, `recovery`, `tracing` and `compression` (when
 it touches the response) allocate more than shown: the per-middleware numbers below are the current ones.
 
-| Case | v0.1.0 | this version | ns | allocs v0.1.0 | allocs now | B/op v0.1.0 | B/op now |
+| Case | v0.1.0 | v0.3.0 | ns | allocs v0.1.0 | allocs v0.3.0 | B/op v0.1.0 | B/op v0.3.0 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `bare/tiny` | 426 ns | 447 ns | +5% | 5 | 5 | 144 | 144 |
 | `bare/big` | 428 ns | 443 ns | +4% | 5 | 5 | 144 | 144 |
@@ -685,7 +685,7 @@ How to read it, per middleware (allocations on top of `bare`):
 - `compression` adds 0 when the request is skipped, 2 when the response is not compressible (the response wrapper and
   its header callback), 3 when the client accepts nothing (and `Vary` is added), 5 for a body below the minimum size
   (the buffer too) and 4 for a compressed response (the wrapper and its callback, `Vary` and `Content-Encoding`; the
-  encoder comes from the store of free encoders, so a compressed response costs about 27 µs and 10 kB, not the 1 to
+  encoder comes from the store of free encoders, so a compressed 10 kB response costs about 25 µs and 14 kB in all with gzip (`BenchmarkGzip`), not the 1 to
   2 MB of a new encoder).
 - `cleanpath` adds 0 on a clean path, including an encoded one, and 2 on a rewrite (the request copy and the new path).
 - `tracing` adds 0 when disabled or filtered. An enabled middleware adds 38 in all: 10 of its own, which its

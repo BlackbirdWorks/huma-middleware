@@ -7,7 +7,7 @@ The single place to read before changing this repository (contributors and codin
 
 Reusable, router-agnostic middleware for [huma v2](https://github.com/danielgtaylor/huma): `middleware/cleanpath` (a
 `net/http` middleware that cleans the path before routing), `middleware/tracing` (OpenTelemetry through `otelhttp`),
-`middleware/logging` (`log/slog` request logger), `middleware/accesslog` (the allocation-free access log), `middleware/recovery` (panics) and
+`middleware/logging` (`log/slog` request logger), `middleware/accesslog` (the access log), `middleware/recovery` (panics) and
 `middleware/compression` (zstd, brotli, gzip). One Go module, MIT licensed.
 
 ## Design
