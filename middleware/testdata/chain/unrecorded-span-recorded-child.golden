@@ -1,0 +1,64 @@
+=== unrecorded-span-recorded-child / matched /items/7?x=1
+client: 200 len=7 err=false tp="" ct="application/json"
+logs:
+{"level":"INFO","msg":"request","method":"GET","path":"/items/7","status":200,"duration":1000000,"response_size":7,"remote_addr":"ADDR","user_agent":"df/1","route":"/items/{id}","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","during":"d","after":"a"}
+span: "child" kind=internal trace=0af7651916cd43dd8448eb211c80319c parentValid=true status=Unset/"" events=[] attrs=[]
+metric http.server.request.duration count=1 [http.request.method=GET http.response.status_code=200 http.route=/items/{id} network.protocol.name=http network.protocol.version=1.1 url.scheme=http]
+=== unrecorded-span-recorded-child / head /items/7
+client: 200 len=0 err=false tp="" ct="application/json"
+logs:
+{"level":"INFO","msg":"request","method":"HEAD","path":"/items/7","status":200,"duration":1000000,"response_size":7,"remote_addr":"ADDR","user_agent":"df/1","route":"/items/{id}","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","during":"d","after":"a"}
+span: "child" kind=internal trace=0af7651916cd43dd8448eb211c80319c parentValid=true status=Unset/"" events=[] attrs=[]
+metric http.server.request.duration count=1 [http.request.method=HEAD http.response.status_code=200 http.route=/items/{id} network.protocol.name=http network.protocol.version=1.1 url.scheme=http]
+=== unrecorded-span-recorded-child / 404 /nope
+client: 404 len=19 err=false tp="" ct="text/plain; charset=utf-8"
+logs:
+{"level":"WARN","msg":"request","method":"GET","path":"/nope","status":404,"duration":1000000,"response_size":19,"remote_addr":"ADDR","user_agent":"df/1","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
+metric http.server.request.duration count=1 [http.request.method=GET http.response.status_code=404 network.protocol.name=http network.protocol.version=1.1 url.scheme=http]
+=== unrecorded-span-recorded-child / 405 /items/7
+client: 405 len=19 err=false tp="" ct="text/plain; charset=utf-8"
+logs:
+{"level":"WARN","msg":"request","method":"POST","path":"/items/7","status":405,"duration":1000000,"response_size":19,"remote_addr":"ADDR","user_agent":"df/1","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
+metric http.server.request.duration count=1 [http.request.method=POST http.response.status_code=405 network.protocol.name=http network.protocol.version=1.1 url.scheme=http]
+=== unrecorded-span-recorded-child / panic /boom
+client err: true
+logs:
+{"level":"INFO","msg":"request","method":"GET","path":"/boom","status":0,"duration":1000000,"response_size":0,"remote_addr":"ADDR","user_agent":"df/1","route":"/boom","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
+=== unrecorded-span-recorded-child / panic-late /boom-late
+client err: true
+logs:
+{"level":"INFO","msg":"request","method":"GET","path":"/boom-late","status":201,"duration":1000000,"response_size":3,"remote_addr":"ADDR","user_agent":"df/1","route":"/boom-late","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
+=== unrecorded-span-recorded-child / abort /abort
+client err: true
+logs:
+{"level":"INFO","msg":"request","method":"GET","path":"/abort","status":0,"duration":1000000,"response_size":0,"remote_addr":"ADDR","user_agent":"df/1","route":"/abort","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
+=== unrecorded-span-recorded-child / hints /hints
+client: 202 len=5 err=false tp="" ct="text/plain; charset=utf-8"
+logs:
+{"level":"INFO","msg":"request","method":"GET","path":"/hints","status":202,"duration":1000000,"response_size":5,"remote_addr":"ADDR","user_agent":"df/1","route":"/hints","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
+metric http.server.request.duration count=1 [http.request.method=GET http.response.status_code=202 http.route=/hints network.protocol.name=http network.protocol.version=1.1 url.scheme=http]
+=== unrecorded-span-recorded-child / readfrom /readfrom
+client: 200 len=5000 err=false tp="" ct="text/plain; charset=utf-8"
+logs:
+{"level":"INFO","msg":"request","method":"GET","path":"/readfrom","status":200,"duration":1000000,"response_size":5000,"remote_addr":"ADDR","user_agent":"df/1","route":"/readfrom","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
+metric http.server.request.duration count=1 [http.request.method=GET http.response.status_code=200 http.route=/readfrom network.protocol.name=http network.protocol.version=1.1 url.scheme=http]
+=== unrecorded-span-recorded-child / hijack /hijack
+client: 200 "hi"
+logs:
+{"level":"INFO","msg":"request","method":"GET","path":"/hijack","status":200,"duration":1000000,"response_size":0,"remote_addr":"ADDR","user_agent":"df/1","route":"/hijack","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
+metric http.server.request.duration count=1 [http.request.method=GET http.response.status_code=200 http.route=/hijack network.protocol.name=http network.protocol.version=1.1 url.scheme=http]
+=== unrecorded-span-recorded-child / gone /gone
+client: 200 len=0 err=true tp="" ct=""
+logs:
+{"level":"INFO","msg":"request","method":"GET","path":"/gone","status":200,"duration":1000000,"response_size":4,"remote_addr":"ADDR","user_agent":"df/1","route":"/gone","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
+metric http.server.request.duration count=1 [http.request.method=GET http.response.status_code=200 http.route=/gone network.protocol.name=http network.protocol.version=1.1 url.scheme=http]
+=== unrecorded-span-recorded-child / nowrite /nowrite
+client: 200 len=0 err=false tp="" ct=""
+logs:
+{"level":"INFO","msg":"request","method":"GET","path":"/nowrite","status":200,"duration":1000000,"response_size":0,"remote_addr":"ADDR","user_agent":"df/1","route":"/nowrite","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
+metric http.server.request.duration count=1 [http.request.method=GET http.response.status_code=200 http.route=/nowrite network.protocol.name=http network.protocol.version=1.1 url.scheme=http]
+=== unrecorded-span-recorded-child / flushed /flushed
+client: 200 len=3 err=false tp="" ct="text/plain; charset=utf-8"
+logs:
+{"level":"INFO","msg":"request","method":"GET","path":"/flushed","status":200,"duration":1000000,"response_size":3,"remote_addr":"ADDR","user_agent":"df/1","route":"/flushed","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
+metric http.server.request.duration count=1 [http.request.method=GET http.response.status_code=200 http.route=/flushed network.protocol.name=http network.protocol.version=1.1 url.scheme=http]

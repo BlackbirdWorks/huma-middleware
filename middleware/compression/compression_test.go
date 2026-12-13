@@ -156,6 +156,23 @@ func headerCases2() []headerCase {
 			wantBody:     big(),
 		},
 		{
+			name:         "minimum reached exactly at a write boundary",
+			reqHeaders:   []string{hdrAE, encGzip},
+			next:         reply(200, jsonHeaders(), strings.Repeat("a", belowMin-23), strings.Repeat("b", 24)),
+			wantEncoding: encGzip,
+			wantVary:     []string{varyAE},
+			wantStatus:   200,
+			wantBody:     strings.Repeat("a", belowMin-23) + strings.Repeat("b", 24),
+		},
+		{
+			name:       "one byte below the minimum at a write boundary",
+			reqHeaders: []string{hdrAE, encGzip},
+			next:       reply(200, jsonHeaders(), strings.Repeat("a", belowMin-23), strings.Repeat("b", 23)),
+			wantVary:   []string{varyAE},
+			wantStatus: 200,
+			wantBody:   strings.Repeat("a", belowMin-23) + strings.Repeat("b", 23),
+		},
+		{
 			name: "small content-length kept", reqHeaders: []string{hdrAE, allAE},
 			next: reply(200, []string{hdrCT, ctJSON, hdrCL, "7"}, tinyJSON), wantCL: "7",
 			wantVary: []string{varyAE}, wantStatus: 200, wantBody: tinyJSON,

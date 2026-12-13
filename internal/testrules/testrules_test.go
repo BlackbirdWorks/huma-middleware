@@ -54,6 +54,7 @@ func repoRules() testrules.Rules {
 		"middleware:TestCombined":   "cross-package: every middleware in one chain",
 		"middleware:TestNewContext": "cross-package: every middleware on a context made by logging.NewContext",
 		"middleware:TestAborts":     "cross-package: panic after hijack and a client that goes away, access log and recovery",
+		"middleware:TestChainEquiv": "cross-package: the relay chain, every record, span and metric as before",
 		"middleware:TestSlots":      "cross-package: the slots of the request state of logging, one user each",
 		"middleware:TestReadme":     "cross-package: the README snippets mirror the compiled examples",
 	}

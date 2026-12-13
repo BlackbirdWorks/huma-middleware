@@ -2,6 +2,7 @@ package middleware_test
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -66,7 +67,7 @@ func relayTracing(tp trace.TracerProvider) []tracing.Option {
 
 // relayPlain is the chain of the relay server as it assembles it from the net/http forms: tracing outermost, then the
 // request logger, the access log, the path cleaning and the router, the recovery innermost.
-func relayPlain(tp trace.TracerProvider, size int) http.Handler {
+func relayPlain(tp trace.TracerProvider, size int, access ...accesslog.Option) http.Handler {
 	body := perfBody(size)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/flags", func(w http.ResponseWriter, _ *http.Request) {
@@ -76,7 +77,7 @@ func relayPlain(tp trace.TracerProvider, size int) http.Handler {
 	var h http.Handler = mux
 	h = recovery.Handler(recovery.WithLogger(quietLogger()))(h)
 	h = cleanpath.Handler()(h)
-	h = accesslog.Handler(accesslog.WithLogger(quietLogger()))(h)
+	h = accesslog.Handler(append([]accesslog.Option{accesslog.WithLogger(quietLogger())}, access...)...)(h)
 	h = logging.Handler(h, logging.WithLogger(quietLogger()))
 
 	return tracing.Handler(h, relayTracing(tp)...)
@@ -121,6 +122,13 @@ func BenchmarkRelay(b *testing.B) {
 	}
 	noop := relayTracers()[0].tp
 	always := relayTracers()[2].tp
+	// The relay server writes its access log through a record function (and skips some paths): the same chain, in
+	// the way semaphore builds it.
+	recFn := accesslog.WithRecordFunc(func(ctx context.Context, l *slog.Logger, r *accesslog.Record) {
+		l.LogAttrs(ctx, slog.LevelInfo, "request", slog.Int("status", r.Status), slog.String("route", r.Route))
+	})
+	skip := accesslog.WithRequestSkip(func(r *http.Request) bool { return r.URL.Path == "/health" })
+	run("plain/never/small-record-func", relayPlain(relayTracers()[1].tp, relaySmall, recFn, skip), "")
 	run("plain/noop/bulk", relayPlain(noop, relayBulk), "")
 	run("huma/noop/bulk-gzip", relayHuma(b, noop, relayBulk), encGzip)
 	run("huma/noop/bulk-default", relayHuma(b, noop, relayBulk), acceptAll)
