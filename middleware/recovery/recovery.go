@@ -127,8 +127,9 @@ func WithMaxValueRunes(n int) Option {
 // WithOnPanic calls fn once for every recovered panic, on the request goroutine, after the middleware has logged it,
 // marked the span and written the response, so that an application can count it or raise an alert. recovered is the
 // value passed to panic, not cut; responseStarted tells whether the response had already started when the panic
-// happened (the 500 is then not written). It is not called for [http.ErrAbortHandler]. A panic in fn is recovered
-// and logged, and does not leave the middleware. A nil fn is ignored.
+// happened (the 500 is then not written, and the connection is aborted after fn returns). It is not called for
+// [http.ErrAbortHandler]. A panic in fn is recovered and logged, and does not leave the middleware. A nil fn is
+// ignored.
 //
 // It is also called when the function given with [WithHandler] or [WithRequestHandler] panics: the order is the log
 // record, the span, the handler function, then fn (also after a handler function that failed to write).

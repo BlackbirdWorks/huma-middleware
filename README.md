@@ -301,7 +301,9 @@ func ExampleNew() {
 It logs at error level through the request logger (`logging.FromContext`, so the record carries the request attributes)
 with the panic value and the stack, marks the active span as error if one is still recording (OpenTelemetry API only; status code 500 is set on it only when the response had not started),
 and, if nothing was written yet (a final status, a body write or a flush counts as written; an early hint does not), answers 500 in huma's error model (`huma.WriteErr`), or with your `WithHandler`; with a nil `api` and no handler it answers a plain text 500.
-`http.ErrAbortHandler` is raised again, not swallowed. Options: `WithLogger`, `WithStack(bool)`, `WithStackSize(n)`,
+If the response had already started, nothing can be written over it: after the log record and the hook, the middleware raises
+`http.ErrAbortHandler` (what net/http does for a handler panic), so the server closes the connection and the client sees a
+truncated response and not a clean end. `http.ErrAbortHandler` itself is raised again, not swallowed. Options: `WithLogger`, `WithStack(bool)`, `WithStackSize(n)`,
 `WithHandler`, `WithSkip`, `WithOnPanic`, `WithMaxValueRunes`; `recovery.Handler(opts...)` is the `net/http` form (`WithRequestHandler`, `WithRequestSkip`).
 
 `recovery.WithOnPanic(fn)` calls `fn(ctx, recovered, responseStarted)` once for every recovered panic, after the panic was
