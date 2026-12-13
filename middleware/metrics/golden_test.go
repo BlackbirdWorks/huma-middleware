@@ -47,10 +47,56 @@ func runGolden(t *testing.T) {
 	assert.Equal(t, semaphoreGolden, goldenScenario(mw, reg))
 }
 
+const goldenHost = "example.com"
+
 // goldenScenario serves the fixed list of requests through the middleware and dumps what the registry gathered: the
 // names, the help, the type, the label sets, the counts, the bounds of the buckets and the sums of the sizes
 // (the sums of the durations depend on the clock and are left out).
 func goldenScenario(mw func(http.Handler) http.Handler, reg *prometheus.Registry) string {
+	handler := mw(goldenMux())
+
+	requests := []struct {
+		method, host, target string
+		body                 int
+	}{
+		{http.MethodGet, goldenHost, "/items/1", 0},
+		{http.MethodGet, goldenHost, "/items/2", 0},
+		{http.MethodGet, "other.example", "/items/3", 0},
+		{http.MethodPost, goldenHost, "/v1/feature/abc/eval", 100},
+		{http.MethodPost, goldenHost, "/v1/feature/def/eval", 7},
+		{http.MethodGet, goldenHost, "/files/a/b/c", 0},
+		{http.MethodGet, goldenHost, "/dir/", 0},
+		{http.MethodGet, goldenHost, "/fresh", 0},
+		{http.MethodGet, goldenHost, "/teapot", 0},
+		{http.MethodGet, goldenHost, "/bad", 0},
+		{http.MethodGet, goldenHost, "/unauthorized", 0},
+		{http.MethodGet, goldenHost, "/forbidden", 0},
+		{http.MethodGet, goldenHost, "/big", 0},
+		{http.MethodGet, goldenHost, "/boom", 0},
+		{http.MethodGet, goldenHost, "/served/one", 0},
+		{http.MethodGet, goldenHost, "/served/two", 0},
+		{http.MethodGet, goldenHost, "/missing", 0},
+		{http.MethodGet, "host-x.example", "/missing/else", 0},
+		{"BREW", goldenHost, "/items/4", 0},
+		{http.MethodHead, goldenHost, "/items/5", 0},
+	}
+
+	for _, rq := range requests {
+		var reqBody io.Reader = http.NoBody
+		if rq.body > 0 {
+			reqBody = strings.NewReader(strings.Repeat("b", rq.body))
+		}
+
+		req := httptest.NewRequestWithContext(context.Background(), rq.method, rq.target, reqBody)
+		req.Host = rq.host
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+	}
+
+	return goldenDump(reg)
+}
+
+// goldenMux is the mux of the scenario: routes with parameters, every status that has a label, and a catch-all.
+func goldenMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	body := strings.Repeat("x", 3000)
 	status := func(code int, text string) http.HandlerFunc {
@@ -81,45 +127,11 @@ func goldenScenario(mw func(http.Handler) http.Handler, reg *prometheus.Registry
 		w.WriteHeader(http.StatusNotFound)
 	})
 
-	handler := mw(mux)
+	return mux
+}
 
-	requests := []struct {
-		method, host, target string
-		body                 int
-	}{
-		{"GET", "example.com", "/items/1", 0},
-		{"GET", "example.com", "/items/2", 0},
-		{"GET", "other.example", "/items/3", 0},
-		{"POST", "example.com", "/v1/feature/abc/eval", 100},
-		{"POST", "example.com", "/v1/feature/def/eval", 7},
-		{"GET", "example.com", "/files/a/b/c", 0},
-		{"GET", "example.com", "/dir/", 0},
-		{"GET", "example.com", "/fresh", 0},
-		{"GET", "example.com", "/teapot", 0},
-		{"GET", "example.com", "/bad", 0},
-		{"GET", "example.com", "/unauthorized", 0},
-		{"GET", "example.com", "/forbidden", 0},
-		{"GET", "example.com", "/big", 0},
-		{"GET", "example.com", "/boom", 0},
-		{"GET", "example.com", "/served/one", 0},
-		{"GET", "example.com", "/served/two", 0},
-		{"GET", "example.com", "/missing", 0},
-		{"GET", "host-x.example", "/missing/else", 0},
-		{"BREW", "example.com", "/items/4", 0},
-		{"HEAD", "example.com", "/items/5", 0},
-	}
-
-	for _, rq := range requests {
-		var reqBody io.Reader = http.NoBody
-		if rq.body > 0 {
-			reqBody = strings.NewReader(strings.Repeat("b", rq.body))
-		}
-
-		req := httptest.NewRequestWithContext(context.Background(), rq.method, rq.target, reqBody)
-		req.Host = rq.host
-		handler.ServeHTTP(httptest.NewRecorder(), req)
-	}
-
+// goldenDump writes what the registry gathered, sorted.
+func goldenDump(reg *prometheus.Registry) string {
 	families, err := reg.Gather()
 	if err != nil {
 		panic(err)

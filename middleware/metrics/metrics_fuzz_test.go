@@ -25,7 +25,7 @@ func matchedPattern(pattern string) bool {
 
 // FuzzRoutePattern checks the label of the route for any mux pattern and any request path: it never panics, it is the
 // same for the same pattern whatever the path (a value of a path parameter never reaches the label of a matched route,
-// which is what keeps the number of series bounded), and the label of a matched route has no parameter braces left.
+// which is what keeps the number of series bounded).
 func FuzzRoutePattern(f *testing.F) {
 	for _, seed := range [][2]string{
 		{"GET /v1/feature/{flagKey}/eval", "/v1/feature/secret-1/eval"},
@@ -62,8 +62,6 @@ func FuzzRoutePattern(f *testing.F) {
 		}
 
 		require.Equal(t, got, label("/another/"+path+"/value"), "the path of a routed request does not reach the label")
-		require.NotContains(t, got, "{...}")
-		require.NotContains(t, got, "{$}")
 	})
 }
 

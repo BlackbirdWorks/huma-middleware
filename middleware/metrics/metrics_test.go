@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,18 +48,21 @@ func abort(script func(w http.ResponseWriter)) http.Handler {
 	})
 }
 
+// seriesCase is a request, and the series it makes.
+type seriesCase struct {
+	handler http.Handler
+	want    map[string]int
+	method  string
+	host    string
+	path    string
+	name    string
+	panics  bool
+}
+
 func runSeries(t *testing.T) {
 	t.Helper()
 
-	tests := []struct {
-		handler http.Handler
-		want    map[string]int
-		method  string
-		host    string
-		path    string
-		name    string
-		panics  bool
-	}{
+	base := []seriesCase{
 		{
 			name: "routed", handler: routed("GET /items/{id}", http.StatusOK, tea), path: items42,
 			want: map[string]int{items200: 1},
@@ -114,6 +118,8 @@ func runSeries(t *testing.T) {
 		},
 	}
 
+	tests := slices.Concat(base, statusCases())
+
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -146,6 +152,30 @@ func oneSeries(code, route string) map[string]int {
 // refusedSeries is the series of a refused request: its host is "other".
 func refusedSeries(code string) map[string]int {
 	return map[string]int{"code=" + code + ",host=other,method=GET,url=/s": 1}
+}
+
+// statusCases are the requests whose status has a label of its own.
+func statusCases() []seriesCase {
+	return []seriesCase{
+		{name: "204", handler: routed("GET /s", http.StatusNoContent, ""), path: "/s", want: oneSeries("204", "/s")},
+		{name: "304", handler: routed("GET /s", http.StatusNotModified, ""), path: "/s", want: oneSeries("304", "/s")},
+		{name: "400", handler: routed("GET /s", http.StatusBadRequest, ""), path: "/s", want: refusedSeries("400")},
+		{name: "401", handler: routed("GET /s", http.StatusUnauthorized, ""), path: "/s", want: refusedSeries("401")},
+		{name: "403", handler: routed("GET /s", http.StatusForbidden, ""), path: "/s", want: refusedSeries("403")},
+		{name: "404", handler: routed("GET /s", http.StatusNotFound, ""), path: "/s", want: refusedSeries("404")},
+		{
+			name:    "413",
+			handler: routed("GET /s", http.StatusRequestEntityTooLarge, ""),
+			path:    "/s",
+			want:    refusedSeries("413"),
+		},
+		{
+			name:    "500",
+			handler: routed("GET /s", http.StatusInternalServerError, ""),
+			path:    "/s",
+			want:    refusedSeries("500"),
+		},
+	}
 }
 
 func cmpMethod(m string) string {
