@@ -13,7 +13,6 @@ import (
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
 	"github.com/blackbirdworks/huma-middleware/middleware/etag"
 )
@@ -271,17 +270,29 @@ func TestValidator(t *testing.T) {
 				rec := httptest.NewRecorder()
 				handler.ServeHTTP(rec, req)
 
-				assert.Equal(t, tt.wantStatus, rec.Code)
-				assert.JSONEq(t, orEmpty(tt.wantBody), orEmpty(rec.Body.String()))
-				assert.Equal(t, tt.wantETag, rec.Header().Get("ETag"))
-				assert.Equal(t, tt.wantBuilt, run.built)
+				want := answer{status: tt.wantStatus, body: tt.wantBody, etag: tt.wantETag, built: tt.wantBuilt}
+				got := answer{status: rec.Code, body: rec.Body.String(), etag: rec.Header().Get("ETag"), built: run.built}
 
 				if tt.probe {
-					assert.Equal(t, tt.wantStatus, *run.seen, "the context in front sees the status of the answer")
+					want.seen = tt.wantStatus // the context in front sees the status of the answer
+					got.seen = *run.seen
 				}
+
+				assert.Equal(t, want, got)
 			})
 		}
 	}
+}
+
+// answer is what a request got: the status, the body, the tag, how often the handler built its answer, and the
+// status that the context in front of the handler saw.
+type answer struct {
+	body   string
+	value  string
+	etag   string
+	status int
+	built  int
+	seen   int
 }
 
 // script is what the handler of the operation does: the method it is served on, the tag it names, the status it
@@ -340,15 +351,6 @@ func scriptedAPI(adapter string, sc *script) http.Handler {
 	}, mws...)
 }
 
-// orEmpty makes an empty body a JSON value, for a comparison that is by structure.
-func orEmpty(body string) string {
-	if body == "" {
-		return "null"
-	}
-
-	return body
-}
-
 // TestServe checks the middleware that is given the context of the request: the handler sees the value of that
 // context, and the validator in it.
 func TestServe(t *testing.T) {
@@ -392,9 +394,11 @@ func TestServe(t *testing.T) {
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
 
-			assert.Equal(t, tt.wantStatus, rec.Code)
-			assert.Equal(t, tt.wantSeen, seen)
-			assert.Equal(t, tagV1, rec.Header().Get("ETag"))
+			assert.Equal(
+				t,
+				answer{status: tt.wantStatus, value: tt.wantSeen, etag: tagV1},
+				answer{status: rec.Code, value: seen, etag: rec.Header().Get("ETag")},
+			)
 		})
 	}
 }
@@ -416,8 +420,7 @@ func TestRevalidate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.False(t, etag.Revalidate(t.Context(), tt.tag))
-			require.Equal(t, tt.want, etag.Revalidate(t.Context(), tt.tag))
+			assert.Equal(t, tt.want, etag.Revalidate(t.Context(), tt.tag))
 		})
 	}
 }

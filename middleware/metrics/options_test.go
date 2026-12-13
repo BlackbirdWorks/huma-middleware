@@ -92,16 +92,24 @@ func TestWithHistogramOpts(t *testing.T) {
 		}
 	}
 
+	type result struct {
+		buckets int
+		empty   bool
+	}
+
 	tests := []struct {
-		fn          func(prometheus.HistogramOpts) prometheus.HistogramOpts
-		wantErr     error
-		name        string
-		wantBuckets int
+		fn      func(prometheus.HistogramOpts) prometheus.HistogramOpts
+		wantErr error
+		name    string
+		want    result
 	}{
-		{name: "nil keeps the defaults", fn: nil, wantBuckets: len(prometheus.DefBuckets)},
-		{name: "own buckets", fn: buckets(1, 2), wantBuckets: 2},
-		{name: "buckets that do not increase", fn: buckets(2, 1), wantErr: metrics.ErrHistogramOpts},
-		{name: "equal buckets", fn: buckets(1, 1), wantErr: metrics.ErrHistogramOpts},
+		{name: "nil keeps the defaults", fn: nil, want: result{buckets: len(prometheus.DefBuckets)}},
+		{name: "own buckets", fn: buckets(1, 2), want: result{buckets: 2}},
+		{
+			name: "buckets that do not increase", fn: buckets(2, 1), wantErr: metrics.ErrHistogramOpts,
+			want: result{empty: true},
+		},
+		{name: "equal buckets", fn: buckets(1, 1), wantErr: metrics.ErrHistogramOpts, want: result{empty: true}},
 	}
 
 	for _, tt := range tests {
@@ -112,32 +120,36 @@ func TestWithHistogramOpts(t *testing.T) {
 			mw, err := metrics.Handler(reg, metrics.WithHistogramOpts(tt.fn))
 			require.ErrorIs(t, err, tt.wantErr)
 
-			if tt.wantErr != nil {
-				assert.Nil(t, mw)
-				assert.Equal(t, "\n", promtest.Exposition(t, reg), "nothing is registered")
+			got := result{empty: promtest.Exposition(t, reg) == "\n"}
+			if mw != nil {
+				serve(
+					mw(routed("GET /x", http.StatusOK, "ok")),
+					httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody),
+				)
 
-				return
+				got.buckets = durationBuckets(t, reg)
+				got.empty = false
 			}
 
-			serve(
-				mw(routed("GET /x", http.StatusOK, "ok")),
-				httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody),
-			)
-
-			got := -1
-
-			families, err := reg.Gather()
-			require.NoError(t, err)
-
-			for _, f := range families {
-				if f.GetName() == "request_duration_seconds" {
-					got = len(f.GetMetric()[0].GetHistogram().GetBucket())
-				}
-			}
-
-			assert.Equal(t, tt.wantBuckets, got)
+			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// durationBuckets is the number of buckets of the histogram of the durations.
+func durationBuckets(t *testing.T, reg *prometheus.Registry) int {
+	t.Helper()
+
+	families, err := reg.Gather()
+	require.NoError(t, err)
+
+	for _, f := range families {
+		if f.GetName() == "request_duration_seconds" {
+			return len(f.GetMetric()[0].GetHistogram().GetBucket())
+		}
+	}
+
+	return -1
 }
 
 func TestWithClock(t *testing.T) {

@@ -1,91 +1,71 @@
 package metrics_test
 
 import (
-	"context"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
-	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
 	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
-	"github.com/blackbirdworks/huma-middleware/testhelpers/fixtures"
-	"github.com/blackbirdworks/huma-middleware/testhelpers/promtest"
 )
 
-// runGolden checks the output of a known consumer configuration: the subsystem "service" with native histograms. For
-// the fixed requests of [goldenScenario] it must produce the names, help, types, label sets, counts, bucket bounds and
+// goldenRows is the output of a known consumer configuration: the subsystem "service" with native histograms. For
+// the fixed requests of [goldenRequests] it must produce the names, help, types, label sets, counts, bucket bounds and
 // size sums of the fixture file, which was made by a metrics middleware that this package replaces, run unchanged on
 // the same scenario. Only what does not depend on the clock is in it: the sums of the durations are left out.
-func runGolden(t *testing.T) {
-	t.Helper()
+func goldenRows() []row {
+	return []row{{
+		name:     "prefixed native histograms output",
+		ownClock: true,
+		opts: []metrics.Option{
+			metrics.WithSubsystem("service"),
+			metrics.WithHistogramOpts(func(opts prometheus.HistogramOpts) prometheus.HistogramOpts {
+				opts.NativeHistogramBucketFactor = 1.1
+				opts.NativeHistogramMaxBucketNumber = 160
 
-	reg := prometheus.NewRegistry()
-	mw, err := metrics.Handler(reg,
-		metrics.WithSubsystem("service"),
-		metrics.WithHistogramOpts(func(opts prometheus.HistogramOpts) prometheus.HistogramOpts {
-			opts.NativeHistogramBucketFactor = 1.1
-			opts.NativeHistogramMaxBucketNumber = 160
-
-			return opts
-		}))
-	require.NoError(t, err)
-
-	assert.Equal(t, fixtures.String(t, "metrics/prefixed_native_histograms.txt"), goldenScenario(t, mw, reg))
+				return opts
+			}),
+		},
+		requests: goldenRequests(),
+		fixture:  "metrics/prefixed_native_histograms.txt",
+		want:     outcome{built: true, exposition: "set from the fixture"},
+	}}
 }
 
 const goldenHost = "example.com"
 
-// goldenScenario serves the fixed list of requests through the middleware and dumps what the registry gathered: the
-// names, the help, the type, the label sets, the counts, the bounds of the buckets and the sums of the sizes
-// (the sums of the durations depend on the clock and are left out).
-func goldenScenario(t *testing.T, mw func(http.Handler) http.Handler, reg *prometheus.Registry) string {
-	t.Helper()
-
-	handler := mw(goldenMux())
-
-	requests := []struct {
-		method, host, target string
-		body                 int
-	}{
-		{http.MethodGet, goldenHost, item1, 0},
-		{http.MethodGet, goldenHost, "/items/2", 0},
-		{http.MethodGet, "other.example", "/items/3", 0},
-		{http.MethodPost, goldenHost, "/v1/records/abc/eval", 100},
-		{http.MethodPost, goldenHost, "/v1/records/def/eval", 7},
-		{http.MethodGet, goldenHost, "/files/a/b/c", 0},
-		{http.MethodGet, goldenHost, "/dir/", 0},
-		{http.MethodGet, goldenHost, "/fresh", 0},
-		{http.MethodGet, goldenHost, "/teapot", 0},
-		{http.MethodGet, goldenHost, "/bad", 0},
-		{http.MethodGet, goldenHost, "/unauthorized", 0},
-		{http.MethodGet, goldenHost, "/forbidden", 0},
-		{http.MethodGet, goldenHost, "/big", 0},
-		{http.MethodGet, goldenHost, "/boom", 0},
-		{http.MethodGet, goldenHost, "/served/one", 0},
-		{http.MethodGet, goldenHost, "/served/two", 0},
-		{http.MethodGet, goldenHost, "/missing", 0},
-		{http.MethodGet, "host-x.example", "/missing/else", 0},
-		{"BREW", goldenHost, "/items/4", 0},
-		{http.MethodHead, goldenHost, "/items/5", 0},
+// goldenRequests are the fixed list of requests of the scenario, served by [goldenMux].
+func goldenRequests() []request {
+	mux := goldenMux()
+	list := []request{
+		{method: http.MethodGet, host: goldenHost, path: item1},
+		{method: http.MethodGet, host: goldenHost, path: "/items/2"},
+		{method: http.MethodGet, host: "other.example", path: "/items/3"},
+		{method: http.MethodPost, host: goldenHost, path: "/v1/records/abc/eval", body: strings.Repeat("b", 100)},
+		{method: http.MethodPost, host: goldenHost, path: "/v1/records/def/eval", body: strings.Repeat("b", 7)},
+		{host: goldenHost, path: "/files/a/b/c"},
+		{host: goldenHost, path: "/dir/"},
+		{host: goldenHost, path: "/fresh"},
+		{host: goldenHost, path: "/teapot"},
+		{host: goldenHost, path: "/bad"},
+		{host: goldenHost, path: "/unauthorized"},
+		{host: goldenHost, path: "/forbidden"},
+		{host: goldenHost, path: "/big"},
+		{host: goldenHost, path: "/boom"},
+		{host: goldenHost, path: "/served/one"},
+		{host: goldenHost, path: "/served/two"},
+		{host: goldenHost, path: "/missing"},
+		{host: "host-x.example", path: "/missing/else"},
+		{method: "BREW", host: goldenHost, path: "/items/4"},
+		{method: http.MethodHead, host: goldenHost, path: "/items/5"},
 	}
 
-	for _, rq := range requests {
-		var reqBody io.Reader = http.NoBody
-		if rq.body > 0 {
-			reqBody = strings.NewReader(strings.Repeat("b", rq.body))
-		}
-
-		req := httptest.NewRequestWithContext(context.Background(), rq.method, rq.target, reqBody)
-		req.Host = rq.host
-		handler.ServeHTTP(httptest.NewRecorder(), req)
+	for i := range list {
+		list[i].handler = mux
 	}
 
-	return promtest.Exposition(t, reg)
+	return list
 }
 
 // goldenMux is the mux of the scenario: routes with parameters, every status that has a label, and a catch-all.

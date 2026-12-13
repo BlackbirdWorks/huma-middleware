@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -12,12 +11,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/fixtures"
 	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
 	"github.com/blackbirdworks/huma-middleware/testhelpers/promtest"
 )
@@ -25,6 +26,8 @@ import (
 const (
 	items200 = "code=200,host=example.com,method=GET,url=/items/:id"
 	tea      = "tea"
+	maxHost  = 64
+	hostMark = "{host}"
 )
 
 // routed makes a handler that the mux would have routed with the pattern.
@@ -50,124 +53,80 @@ func abort(script func(w http.ResponseWriter)) http.Handler {
 	})
 }
 
-// seriesCase is a request, and the series it makes.
-type seriesCase struct {
-	handler http.Handler
-	want    map[string]int
-	method  string
-	host    string
-	path    string
-	name    string
-	panics  bool
+// writing is a routed handler that writes its response with write.
+func writing(write func(w http.ResponseWriter)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Pattern = "GET /x"
+
+		write(w)
+	})
 }
 
-// baseSeriesCases are the requests that make one series each, or none.
-func baseSeriesCases() []seriesCase {
-	return []seriesCase{
-		{
-			name: "routed", handler: routed("GET /items/{id}", http.StatusOK, tea), path: items42,
-			want: map[string]int{items200: 1},
-		},
-		{
-			name: "no status written is a 200", handler: routed("GET /items/{id}", 0, ""), path: items42,
-			want: map[string]int{items200: 1},
-		},
-		{
-			name:    "a refused status without a label of its own",
-			handler: routed("GET /items/{id}", http.StatusTeapot, tea),
-			path:    items42,
-			want:    map[string]int{"code=418,host=other,method=GET,url=/items/:id": 1},
-		},
-		{
-			name: "no route, a served path", handler: routed("/", http.StatusOK, tea), path: "/nowhere",
-			want: map[string]int{"code=200,host=example.com,method=GET,url=/nowhere": 1},
-		},
-		{
-			name: "no route, a refused path is other", handler: routed("/", http.StatusNotFound, ""), path: "/nowhere",
-			want: map[string]int{"code=404,host=other,method=GET,url=other": 1},
-		},
-		{
-			name: "a method the client made up", handler: routed("/", http.StatusOK, ""), method: "BREW", path: "/x",
-			want: map[string]int{"code=200,host=example.com,method=other,url=/x": 1},
-		},
-		{
-			name: "an invalid host is repaired", handler: routed("GET /items/{id}", http.StatusOK, ""),
-			path: item1, host: "\xff.example",
-			want: map[string]int{"code=200,host=\uFFFD.example,method=GET,url=/items/:id": 1},
-		},
-		{
-			name: "a host too long is other", handler: routed("GET /items/{id}", http.StatusOK, ""),
-			path: item1, host: strings.Repeat("h", 257),
-			want: map[string]int{"code=200,host=other,method=GET,url=/items/:id": 1},
-		},
-		{
-			name: "a path too long is other", handler: routed("/", http.StatusOK, ""),
-			path: "/" + strings.Repeat("p", 256),
-			want: map[string]int{"code=200,host=example.com,method=GET,url=other": 1},
-		},
-		{
-			name: "a tab after the method", handler: routed("GET\t/items/{id}", http.StatusOK, tea), path: items42,
-			want: map[string]int{items200: 1},
-		},
-		{
-			name:    "several spaces after the method",
-			handler: routed("GET  /items/{id}", http.StatusOK, tea),
-			path:    items42,
-			want:    map[string]int{items200: 1},
-		},
-		{
-			name: "a path that is not utf-8 is repaired", handler: routed("/", http.StatusOK, ""), path: "/%ff",
-			want: map[string]int{"code=200,host=example.com,method=GET,url=/�": 1},
-		},
-		{
-			name:    "a panic before the response started is not counted",
-			handler: abort(func(http.ResponseWriter) {}), path: abortURL, panics: true, want: map[string]int{},
-		},
-		{
-			name:    "a panic after the status is counted with it",
-			handler: abort(func(w http.ResponseWriter) { w.WriteHeader(http.StatusAccepted) }), path: abortURL,
-			panics: true, want: map[string]int{"code=202,host=example.com,method=GET,url=/abort": 1},
-		},
-		{
-			name:    "a panic after a body is counted as a 200",
-			handler: abort(func(w http.ResponseWriter) { _, _ = io.WriteString(w, "part") }), path: abortURL,
-			panics: true, want: map[string]int{"code=200,host=example.com,method=GET,url=/abort": 1},
-		},
-		{
-			name: "an early hint is not the status", handler: abort(func(w http.ResponseWriter) {
-				w.WriteHeader(http.StatusEarlyHints)
-			}), path: abortURL, panics: true, want: map[string]int{},
-		},
-	}
+// request is one request that a row sends through the middleware, once or times times.
+type request struct {
+	handler  http.Handler
+	pattern  func(i int) string
+	vary     func(req *http.Request, i int)
+	method   string
+	host     string
+	path     string
+	body     string
+	declared int64
+	status   int
+	times    int
+	panics   bool
 }
 
-func runSeries(t *testing.T) {
-	t.Helper()
+// wireRequest is a request that a real server gets: handle is the handler behind the middleware, flushed gets what
+// the flush of the handler returned; drops is a client that goes away after the first flush, else a raw client reads
+// the whole answer.
+type wireRequest struct {
+	handle func(w http.ResponseWriter, r *http.Request, flushed chan<- error)
+	path   string
+	drops  bool
+}
 
-	tests := slices.Concat(baseSeriesCases(), statusCases())
+// hist is what the histograms observed: the count, the sum of the durations, of the response sizes and of the
+// request sizes.
+type hist struct {
+	count    uint64
+	duration float64
+	response float64
+	request  float64
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+// outcome is what a row produces. series is compared only when the row names it, else the number of distinct series
+// and the total of the counts are.
+type outcome struct {
+	series     map[string]int
+	hist       *hist
+	err        string
+	exposition string
+	families   []string
+	distinct   int
+	total      int
+	built      bool
+	retried    bool
+}
 
-			reg := prometheus.NewRegistry()
-			mw, err := metrics.Handler(reg, metrics.WithClock(stepClock()))
-			require.NoError(t, err)
+// row is a middleware that is built, the requests it gets and what it produced.
+type row struct {
+	registerer func() prometheus.Registerer
+	wire       *wireRequest
+	name       string
+	opts       []metrics.Option
+	requests   []request
+	want       outcome
+	fixture    string
+	workers    int
+	held       bool
+	twice      bool
+	ownClock   bool
+}
 
-			req := httptest.NewRequestWithContext(t.Context(), cmpMethod(tt.method), tt.path, http.NoBody)
-			if tt.host != "" {
-				req.Host = tt.host
-			}
-
-			if tt.panics {
-				require.PanicsWithValue(t, http.ErrAbortHandler, func() { serve(mw(tt.handler), req) })
-			} else {
-				serve(mw(tt.handler), req)
-			}
-
-			assert.Equal(t, tt.want, promtest.Counts(t, reg, reqTotal))
-		})
-	}
+// seriesRow is a request and the series it makes.
+func seriesRow(name string, rq request, series map[string]int) row {
+	return row{name: name, requests: []request{rq}, want: outcome{built: true, series: series}}
 }
 
 // oneSeries is the series of a served request of GET on the route.
@@ -180,488 +139,541 @@ func refusedSeries(code string) map[string]int {
 	return map[string]int{"code=" + code + ",host=other,method=GET,url=/s": 1}
 }
 
-// statusCases are the requests whose status has a label of its own.
-func statusCases() []seriesCase {
-	return []seriesCase{
-		{name: "204", handler: routed("GET /s", http.StatusNoContent, ""), path: "/s", want: oneSeries("204", "/s")},
-		{name: "304", handler: routed("GET /s", http.StatusNotModified, ""), path: "/s", want: oneSeries("304", "/s")},
-		{name: "400", handler: routed("GET /s", http.StatusBadRequest, ""), path: "/s", want: refusedSeries("400")},
-		{name: "401", handler: routed("GET /s", http.StatusUnauthorized, ""), path: "/s", want: refusedSeries("401")},
-		{name: "403", handler: routed("GET /s", http.StatusForbidden, ""), path: "/s", want: refusedSeries("403")},
-		{name: "404", handler: routed("GET /s", http.StatusNotFound, ""), path: "/s", want: refusedSeries("404")},
-		{
-			name:    "413",
-			handler: routed("GET /s", http.StatusRequestEntityTooLarge, ""),
-			path:    "/s",
-			want:    refusedSeries("413"),
-		},
-		{
-			name:    "500",
-			handler: routed("GET /s", http.StatusInternalServerError, ""),
-			path:    "/s",
-			want:    refusedSeries("500"),
+// seriesRows are the requests that make one series each, or none.
+func seriesRows() []row {
+	status := func(code int) request {
+		return request{handler: routed("GET /s", code, ""), path: "/s"}
+	}
+
+	return []row{
+		seriesRow("routed", request{handler: routed("GET /items/{id}", http.StatusOK, tea), path: items42},
+			map[string]int{items200: 1}),
+		seriesRow("no status written is a 200", request{handler: routed("GET /items/{id}", 0, ""), path: items42},
+			map[string]int{items200: 1}),
+		seriesRow("a refused status without a label of its own",
+			request{handler: routed("GET /items/{id}", http.StatusTeapot, tea), path: items42},
+			map[string]int{"code=418,host=other,method=GET,url=/items/:id": 1}),
+		seriesRow("no route, a served path", request{handler: routed("/", http.StatusOK, tea), path: "/nowhere"},
+			map[string]int{"code=200,host=example.com,method=GET,url=/nowhere": 1}),
+		seriesRow("no route, a refused path is other",
+			request{handler: routed("/", http.StatusNotFound, ""), path: "/nowhere"},
+			map[string]int{"code=404,host=other,method=GET,url=other": 1}),
+		seriesRow("a method the client made up",
+			request{handler: routed("/", http.StatusOK, ""), method: "BREW", path: "/x"},
+			map[string]int{"code=200,host=example.com,method=other,url=/x": 1}),
+		seriesRow("an invalid host is repaired",
+			request{handler: routed("GET /items/{id}", http.StatusOK, ""), path: item1, host: "\xff.example"},
+			map[string]int{"code=200,host=\uFFFD.example,method=GET,url=/items/:id": 1}),
+		seriesRow("a host too long is other",
+			request{handler: routed("GET /items/{id}", http.StatusOK, ""), path: item1, host: strings.Repeat("h", 257)},
+			map[string]int{"code=200,host=other,method=GET,url=/items/:id": 1}),
+		seriesRow("a path too long is other",
+			request{handler: routed("/", http.StatusOK, ""), path: "/" + strings.Repeat("p", 256)},
+			map[string]int{"code=200,host=example.com,method=GET,url=other": 1}),
+		seriesRow("a tab after the method",
+			request{handler: routed("GET\t/items/{id}", http.StatusOK, tea), path: items42},
+			map[string]int{items200: 1}),
+		seriesRow("several spaces after the method",
+			request{handler: routed("GET  /items/{id}", http.StatusOK, tea), path: items42},
+			map[string]int{items200: 1}),
+		seriesRow("a path that is not utf-8 is repaired",
+			request{handler: routed("/", http.StatusOK, ""), path: "/%ff"},
+			map[string]int{"code=200,host=example.com,method=GET,url=/\uFFFD": 1}),
+		seriesRow("a panic before the response started is not counted",
+			request{handler: abort(func(http.ResponseWriter) {}), path: abortURL, panics: true}, map[string]int{}),
+		seriesRow("a panic after the status is counted with it",
+			request{
+				handler: abort(func(w http.ResponseWriter) { w.WriteHeader(http.StatusAccepted) }), path: abortURL,
+				panics: true,
+			},
+			map[string]int{"code=202,host=example.com,method=GET,url=/abort": 1}),
+		seriesRow("a panic after a body is counted as a 200",
+			request{
+				handler: abort(func(w http.ResponseWriter) { _, _ = io.WriteString(w, "part") }), path: abortURL,
+				panics: true,
+			},
+			map[string]int{"code=200,host=example.com,method=GET,url=/abort": 1}),
+		seriesRow("an early hint is not the status",
+			request{
+				handler: abort(func(w http.ResponseWriter) { w.WriteHeader(http.StatusEarlyHints) }), path: abortURL,
+				panics: true,
+			},
+			map[string]int{}),
+		seriesRow("204", status(http.StatusNoContent), oneSeries("204", "/s")),
+		seriesRow("304", status(http.StatusNotModified), oneSeries("304", "/s")),
+		seriesRow("400", status(http.StatusBadRequest), refusedSeries("400")),
+		seriesRow("401", status(http.StatusUnauthorized), refusedSeries("401")),
+		seriesRow("403", status(http.StatusForbidden), refusedSeries("403")),
+		seriesRow("404", status(http.StatusNotFound), refusedSeries("404")),
+		seriesRow("413", status(http.StatusRequestEntityTooLarge), refusedSeries("413")),
+		seriesRow("500", status(http.StatusInternalServerError), refusedSeries("500")),
+	}
+}
+
+// sizeRow is a POST of a body of three bytes whose response is written by write; the sizes are the path, the method,
+// the protocol, the host and the declared length of the body.
+func sizeRow(name string, write func(w http.ResponseWriter), declared int64, response, requestSize float64) row {
+	return row{
+		name: name,
+		requests: []request{{
+			handler: writing(write), method: http.MethodPost, path: "/x", body: "abc", declared: declared,
+		}},
+		want: outcome{
+			built: true, distinct: 1, total: 1,
+			hist: &hist{count: 1, duration: 1, response: response, request: requestSize},
 		},
 	}
 }
 
-func cmpMethod(m string) string {
-	if m == "" {
-		return http.MethodGet
-	}
+// sizeRows check what the histograms observe: the duration from the clock, the sizes of the response and of the request.
+func sizeRows() []row {
+	const fixed = float64(len("/x") + len("POST") + len("HTTP/1.1") + len("example.com"))
 
-	return m
-}
-
-// runSizes checks what the histograms observe: the duration from the clock, the sizes of the response and of
-// the request.
-func runSizes(t *testing.T) {
-	t.Helper()
-
-	tests := []struct {
-		write        func(w http.ResponseWriter, body string)
-		name         string
-		body         string
-		wantRespSize float64
-		declared     int64
-	}{
-		{
-			name:         "a declared length that would wrap around",
-			body:         "hello",
-			write:        func(w http.ResponseWriter, b string) { _, _ = w.Write([]byte(b)) },
-			wantRespSize: 5,
-			declared:     math.MaxInt64,
-		},
-		{
-			name:         "write",
-			body:         "hello",
-			write:        func(w http.ResponseWriter, b string) { _, _ = w.Write([]byte(b)) },
-			wantRespSize: 5,
-		},
-		{
-			name:         "write string",
-			body:         "hello!",
-			write:        func(w http.ResponseWriter, b string) { _, _ = io.WriteString(w, b) },
-			wantRespSize: 6,
-		},
-		{
-			name:         "read from",
-			body:         "hello!!",
-			write:        func(w http.ResponseWriter, b string) { _, _ = io.Copy(w, struct{ io.Reader }{strings.NewReader(b)}) },
-			wantRespSize: 7,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			reg := prometheus.NewRegistry()
-			mw, err := metrics.Handler(reg, metrics.WithClock(stepClock()))
-			require.NoError(t, err)
-
-			h := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				r.Pattern = "GET /x"
-				tt.write(w, tt.body)
-			}))
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/x", strings.NewReader("abc"))
-			if tt.declared != 0 {
-				req.ContentLength = tt.declared
-			}
-
-			serve(h, req)
-
-			sum, count := promtest.Histogram(t, reg, "request_duration_seconds")
-			assert.Equal(t, uint64(1), count)
-			assert.InDelta(t, 1.0, sum, 0, "one step of the clock")
-
-			sum, _ = promtest.Histogram(t, reg, "response_size_bytes")
-			assert.InDelta(t, tt.wantRespSize, sum, 0)
-
-			// path, method, protocol, host, and the declared length of the body
-			sum, _ = promtest.Histogram(t, reg, "request_size_bytes")
-			declared := 3.0
-			if tt.declared != 0 {
-				declared = float64(tt.declared)
-			}
-
-			assert.InDelta(t, float64(len("/x")+len("POST")+len("HTTP/1.1")+len("example.com"))+declared, sum, 0)
-		})
+	return []row{
+		sizeRow("a declared length that would wrap around",
+			func(w http.ResponseWriter) { _, _ = w.Write([]byte("hello")) }, math.MaxInt64, 5, fixed+float64(math.MaxInt64)),
+		sizeRow("write", func(w http.ResponseWriter) { _, _ = w.Write([]byte("hello")) }, 0, 5, fixed+3),
+		sizeRow("write string", func(w http.ResponseWriter) { _, _ = io.WriteString(w, "hello!") }, 0, 6, fixed+3),
+		sizeRow("read from", func(w http.ResponseWriter) {
+			_, _ = io.Copy(w, struct{ io.Reader }{strings.NewReader("hello!!")})
+		}, 0, 7, fixed+3),
 	}
 }
 
-// runRegistration checks that the metrics are registered once, with the registerer given and never another.
-func runRegistration(t *testing.T) {
-	t.Helper()
-
-	tests := []struct {
-		wantErr     error
-		reg         func() prometheus.Registerer
-		name        string
-		preRegister bool
-		wantAny     bool
-		conflict    bool
-	}{
+// registrationRows check that the metrics are registered once, with the registerer given and never another.
+func registrationRows() []row {
+	return []row{
 		{
-			name: "one collector conflicts and none stays registered",
-			reg:  func() prometheus.Registerer { return prometheus.NewRegistry() }, conflict: true,
-		},
-		{name: "fresh registry", reg: func() prometheus.Registerer { return prometheus.NewRegistry() }},
-		{
-			name:        "registered twice",
-			reg:         func() prometheus.Registerer { return prometheus.NewRegistry() },
-			preRegister: true,
-			wantAny:     true,
-		},
-		{name: "no registerer", reg: func() prometheus.Registerer { return nil }, wantErr: metrics.ErrNoRegisterer},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			reg := tt.reg()
-			if tt.conflict {
-				own := prometheus.NewRegistry()
-				held := prometheus.NewHistogramVec(
-					prometheus.HistogramOpts{
-						Name:    "request_duration_seconds",
-						Help:    "The HTTP request latencies in seconds.",
-						Buckets: prometheus.DefBuckets,
-					},
-					[]string{"code", "method", "host", "url"},
-				)
-				require.NoError(t, own.Register(held))
-
-				_, err := metrics.Handler(own)
-				require.Error(t, err)
-
-				// only the collector of the caller is left, and a retry works once it is gone
-				held.WithLabelValues("200", "GET", "h", "/").Observe(1)
-				assert.Equal(t, 1, strings.Count(promtest.Exposition(t, own), "request_duration_seconds{"))
-				assert.Equal(t, 0, strings.Count(promtest.Exposition(t, own), "requests_total"))
-				assert.True(t, own.Unregister(held))
-
-				_, err = metrics.Handler(own)
-				require.NoError(t, err)
-
-				return
-			}
-
-			if tt.preRegister {
-				_, err := metrics.Handler(reg)
-				require.NoError(t, err)
-			}
-
-			mw, err := metrics.Handler(reg)
-
-			switch {
-			case tt.wantErr != nil:
-				require.ErrorIs(t, err, tt.wantErr)
-				assert.Nil(t, mw)
-			case tt.wantAny:
-				var already prometheus.AlreadyRegisteredError
-
-				require.ErrorAs(t, err, &already)
-				assert.Nil(t, mw)
-			default:
-				require.NoError(t, err)
-				assert.NotNil(t, mw)
-			}
-		})
-	}
-}
-
-// runCardinality checks that the series that the client can make are bounded: the hosts and the paths of
-// requests no route serves, the methods, the patterns and the combinations that are cached.
-func runCardinality(t *testing.T) {
-	t.Helper()
-
-	const (
-		maxHost = 64
-	)
-
-	tests := []struct {
-		vary       func(req *http.Request, i int)
-		pattern    func(i int) string
-		name       string
-		status     int
-		flood      int
-		wantSeries int
-		wantTotal  int
-	}{
-		{
-			name: "100000 hosts, methods and paths of served requests", status: http.StatusOK, flood: 100_000,
-			wantSeries: maxHost + 1, wantTotal: 100_000,
-			vary: func(req *http.Request, i int) {
-				req.Host = "h" + strconv.Itoa(i)
-				req.URL.Path = "/p" + strconv.Itoa(i)
+			name: "one collector conflicts and none stays registered", held: true,
+			want: outcome{
+				err:      "register prometheus collector: duplicate metrics collector registration attempted",
+				families: []string{"request_duration_seconds"}, retried: true,
 			},
 		},
+		{name: "fresh registry", want: outcome{built: true}},
 		{
-			name: "100000 methods", status: http.StatusOK, flood: 100_000, wantSeries: 1, wantTotal: 100_000,
-			vary: func(req *http.Request, i int) { req.Method = "M" + strconv.Itoa(i) },
+			name: "registered twice", twice: true,
+			want: outcome{err: "register prometheus collector: duplicate metrics collector registration attempted"},
 		},
 		{
-			name: "100000 hosts that are not utf-8", status: http.StatusOK, flood: 100_000, wantSeries: maxHost + 1,
-			wantTotal: 100_000,
-			vary:      func(req *http.Request, i int) { req.Host = "\xff" + strconv.Itoa(i) },
+			name:       "no registerer",
+			registerer: func() prometheus.Registerer { return nil },
+			want:       outcome{err: metrics.ErrNoRegisterer.Error()},
 		},
-		{
-			name:       "hosts and paths of served requests",
-			status:     http.StatusOK,
-			flood:      1500,
-			wantSeries: maxHost + 1,
-			wantTotal:  1500,
-			vary: func(req *http.Request, i int) {
-				req.Host = "h" + strconv.Itoa(i)
-				req.URL.Path = "/p" + strconv.Itoa(i)
-			},
-		},
-		{
-			name: "hosts and paths of refused requests", status: http.StatusNotFound, flood: 1500, wantSeries: 1,
-			wantTotal: 1500,
-			vary: func(req *http.Request, i int) {
-				req.Host = "h" + strconv.Itoa(i)
-				req.URL.Path = "/p" + strconv.Itoa(i)
-			},
-		},
-		{
-			name: "more patterns than are kept", status: http.StatusOK, flood: 1500, wantSeries: 1500, wantTotal: 1500,
+	}
+}
+
+// varyHostPath makes every request come from another host and ask for another path.
+func varyHostPath(req *http.Request, i int) {
+	req.Host = "h" + strconv.Itoa(i)
+	req.URL.Path = "/p" + strconv.Itoa(i)
+}
+
+// cardinalityRows check that the series that the client can make are bounded: the hosts and the paths of requests
+// no route serves, the methods, the patterns and the combinations that are cached.
+func cardinalityRows() []row {
+	flood := func(name string, rq request, distinct, total int) row {
+		return row{
+			name: name, requests: []request{rq},
+			want: outcome{built: true, distinct: distinct, total: total},
+		}
+	}
+
+	return []row{
+		flood("100000 hosts, methods and paths of served requests",
+			request{status: http.StatusOK, times: 100_000, vary: varyHostPath}, maxHost+1, 100_000),
+		flood("100000 methods", request{
+			status: http.StatusOK, times: 100_000, vary: func(req *http.Request, i int) { req.Method = "M" + strconv.Itoa(i) },
+		}, 1, 100_000),
+		flood("100000 hosts that are not utf-8", request{
+			status: http.StatusOK, times: 100_000, vary: func(req *http.Request, i int) { req.Host = "\xff" + strconv.Itoa(i) },
+		}, maxHost+1, 100_000),
+		flood("hosts and paths of served requests",
+			request{status: http.StatusOK, times: 1500, vary: varyHostPath}, maxHost+1, 1500),
+		flood("hosts and paths of refused requests",
+			request{status: http.StatusNotFound, times: 1500, vary: varyHostPath}, 1, 1500),
+		flood("more patterns than are kept", request{
+			status: http.StatusOK, times: 1500,
 			pattern: func(i int) string { return "GET /r" + strconv.Itoa(i) + "/{id}" },
-			vary:    func(*http.Request, int) {},
+		}, 1500, 1500),
+		{
+			// requests that come at once, over the paths that fill the guards and the caches
+			name: "concurrent requests are all counted", workers: 8,
+			requests: []request{{
+				status: http.StatusOK, times: 100,
+				vary: func(req *http.Request, i int) { req.Host = "h" + strconv.Itoa(i%100) },
+				pattern: func(i int) string {
+					if i%2 == 0 {
+						return "GET /items/{id}" // the second request of a route finds its label kept
+					}
+
+					return "/"
+				},
+			}},
+			want: outcome{built: true, total: 800},
 		},
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			reg := prometheus.NewRegistry()
-			mw, err := metrics.Handler(reg, metrics.WithClock(stepClock()))
-			require.NoError(t, err)
-
-			for i := range tt.flood {
-				pattern := "/"
-				if tt.pattern != nil {
-					pattern = tt.pattern(i)
-				}
-
-				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody)
-				tt.vary(req, i)
-				serve(mw(routed(pattern, tt.status, "")), req)
-			}
-
-			got := promtest.Counts(t, reg, reqTotal)
-			total := 0
-
-			for _, n := range got {
-				total += n
-			}
-
-			assert.LessOrEqual(t, len(got), tt.wantSeries)
-			assert.Equal(t, tt.wantTotal, total, "every request is counted once")
-		})
-	}
 }
 
-// runConcurrent counts requests that come at once, over the paths that fill the guards and the caches: under
-// the race detector, and with nothing lost.
-func runConcurrent(t *testing.T) {
-	t.Helper()
-
-	const (
-		workers = 8
-		each    = 100
-	)
-
-	reg := prometheus.NewRegistry()
-	mw, err := metrics.Handler(reg, metrics.WithClock(atomicClock()))
-	require.NoError(t, err)
-
-	var wg sync.WaitGroup
-
-	for w := range workers {
-		wg.Go(func() {
-			for i := range each {
-				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody)
-				req.Host = "h" + strconv.Itoa((w*each+i)%100)
-				pattern := "/"
-				if i%2 == 0 {
-					pattern = "GET /items/{id}" // the second request of a route finds its label kept
-				}
-
-				serve(mw(routed(pattern, http.StatusOK, "")), req)
-			}
-		})
+// wireRows are the answers that need the real writer: a stream that flushes, a hijacked connection, a cut response, and
+// a client that goes away. Each is counted once, with the status that was sent.
+func wireRows() []row {
+	served := func(path string) outcome {
+		return outcome{built: true, series: map[string]int{"code=200,host=" + hostMark + ",method=GET,url=" + path: 1}}
 	}
 
-	wg.Wait()
-
-	total := 0
-	for _, n := range promtest.Counts(t, reg, reqTotal) {
-		total += n
-	}
-
-	assert.Equal(t, workers*each, total)
-}
-
-// runServer serves from a real server the answers that need the real writer: a stream that flushes, a
-// hijacked connection, a body copied from a file-like reader, and a client that goes away. Each is counted once, with
-// the status that was sent.
-func runServer(t *testing.T) {
-	t.Helper()
-
-	tests := []struct {
-		handle func(w http.ResponseWriter, r *http.Request, done chan<- struct{})
-		client func(t *testing.T, conn net.Conn)
-		name   string
-		path   string
-		want   string
-	}{
+	return []row{
 		{
-			name: "flushed stream", path: "/stream", want: "code=200,host=%s,method=GET,url=/stream",
-			handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- struct{}) {
-				for range 3 {
-					_, _ = io.WriteString(w, "chunk")
+			name: "flushed stream",
+			wire: &wireRequest{
+				path: "/stream",
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) {
+					for range 3 {
+						_, _ = io.WriteString(w, "chunk")
+						_ = http.NewResponseController(w).Flush()
+					}
+				},
+			},
+			want: served("/stream"),
+		},
+		{
+			name: "hijacked connection",
+			wire: &wireRequest{
+				path: "/hijack",
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) {
+					conn, buffered, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						return
+					}
+
+					defer func() { _ = conn.Close() }()
+
+					_, _ = buffered.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nraw!")
+					_ = buffered.Flush()
+				},
+			},
+			want: served("/hijack"),
+		},
+		{
+			name: "panic after the headers",
+			wire: &wireRequest{
+				path: "/cut",
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) {
+					_, _ = io.WriteString(w, "first")
 					_ = http.NewResponseController(w).Flush()
-				}
+
+					panic(http.ErrAbortHandler)
+				},
 			},
+			want: served("/cut"),
 		},
 		{
-			name: "hijacked connection", path: "/hijack", want: "code=200,host=%s,method=GET,url=/hijack",
-			handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- struct{}) {
-				conn, buffered, err := http.NewResponseController(w).Hijack()
-				if err != nil {
-					return
-				}
-
-				defer func() { _ = conn.Close() }()
-
-				_, _ = buffered.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nraw!")
-				_ = buffered.Flush()
+			name: "panic before anything",
+			wire: &wireRequest{
+				path:   "/boom",
+				handle: func(http.ResponseWriter, *http.Request, chan<- error) { panic(http.ErrAbortHandler) },
 			},
+			want: outcome{built: true, series: map[string]int{}},
 		},
 		{
-			name: "panic after the headers", path: "/cut", want: "code=200,host=%s,method=GET,url=/cut",
-			handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- struct{}) {
-				_, _ = io.WriteString(w, "first")
-				_ = http.NewResponseController(w).Flush()
+			// the client closes the connection in the middle of the response: one count, with the status sent
+			name: "client gone",
+			wire: &wireRequest{
+				path: "/slow", drops: true,
+				handle: func(w http.ResponseWriter, r *http.Request, flushed chan<- error) {
+					_, _ = io.WriteString(w, "first;")
+					flushed <- http.NewResponseController(w).Flush()
 
-				panic(http.ErrAbortHandler)
+					<-r.Context().Done()
+					_, _ = io.WriteString(w, strings.Repeat("x", 1<<20))
+				},
 			},
-		},
-		{
-			name: "panic before anything", path: "/boom", want: "",
-			handle: func(http.ResponseWriter, *http.Request, chan<- struct{}) { panic(http.ErrAbortHandler) },
+			want: served("/slow"),
 		},
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			reg := prometheus.NewRegistry()
-			mw, err := metrics.Handler(reg, metrics.WithClock(stepClock()))
-			require.NoError(t, err)
-
-			// the hijacked connection and the aborted one end before the middleware counts: wait for the chain.
-			var inflight sync.WaitGroup
-
-			chain := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				r.Pattern = "GET " + tt.path
-				tt.handle(w, r, nil)
-			}))
-			srv := httpserver.Start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				inflight.Add(1)
-				defer inflight.Done()
-
-				chain.ServeHTTP(w, r)
-			}))
-
-			conn := httpserver.Raw(t,
-				srv,
-				"GET "+tt.path+" HTTP/1.1\r\nHost: "+srv.Listener.Addr().String()+"\r\nConnection: close\r\n\r\n",
-			)
-			_, _ = io.ReadAll(conn)
-
-			inflight.Wait()
-
-			want := map[string]int{}
-			if tt.want != "" {
-				want[strings.Replace(tt.want, "%s", srv.Listener.Addr().String(), 1)] = 1
-			}
-
-			assert.Equal(t, want, promtest.Counts(t, reg, reqTotal))
-		})
-	}
-}
-
-// runClientGone checks that a client that closes the connection in the middle of the response gives one
-// count, with the status that was sent.
-func runClientGone(t *testing.T) {
-	t.Helper()
-
-	reg := prometheus.NewRegistry()
-	mw, err := metrics.Handler(reg, metrics.WithClock(stepClock()))
-	require.NoError(t, err)
-
-	gone := make(chan struct{})
-	finished := make(chan error, 1)
-	chain := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Pattern = "GET /slow"
-
-		_, _ = io.WriteString(w, "first;")
-		finished <- http.NewResponseController(w).Flush()
-
-		close(gone)
-		<-r.Context().Done()
-		_, _ = io.WriteString(w, strings.Repeat("x", 1<<20))
-	}))
-	srv := httpserver.Start(t, chain)
-
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/slow", http.NoBody)
-	require.NoError(t, err)
-
-	res, err := srv.Client().Do(req)
-	require.NoError(t, err)
-	require.NoError(t, <-finished)
-	<-gone
-	require.NoError(t, res.Body.Close())
-	srv.CloseClientConnections()
-	srv.Close() // waits for the handler
-
-	host := strings.TrimPrefix(srv.URL, "http://")
-	assert.Equal(
-		t,
-		map[string]int{"code=200,host=" + host + ",method=GET,url=/slow": 1},
-		promtest.Counts(t, reg, reqTotal),
-	)
 }
 
 // TestHandler is the table of what the middleware counts: the series of a request, the sizes, the registration, the
-// bounds of the labels, concurrent requests, and the requests that need a real server (streams, hijack, aborts, a
-// client that goes away).
+// bounds of the labels, concurrent requests, the requests that need a real server (streams, hijack, aborts, a client
+// that goes away) and the output of a known consumer configuration.
 func TestHandler(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		run  func(t *testing.T)
-		name string
-	}{
-		{name: "series", run: runSeries},
-		{name: "sizes", run: runSizes},
-		{name: "registration", run: runRegistration},
-		{name: "cardinality", run: runCardinality},
-		{name: "concurrent", run: runConcurrent},
-		{name: "server", run: runServer},
-		{name: "client gone", run: runClientGone},
-		{name: "prefixed native histograms output", run: runGolden},
-	}
+	tests := slices.Concat(
+		seriesRows(), sizeRows(), registrationRows(), cardinalityRows(), wireRows(), goldenRows(),
+	)
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			tt.run(t)
+
+			want := tt.want
+			if tt.fixture != "" {
+				want.exposition = fixtures.String(t, tt.fixture)
+			}
+
+			assert.Equal(t, want, produce(t, tt))
 		})
 	}
+}
+
+// produce builds the middleware of the row, sends its requests and gathers what the registry holds.
+func produce(t *testing.T, tt row) outcome {
+	t.Helper()
+
+	reg := prometheus.NewRegistry()
+
+	var registerer prometheus.Registerer = reg
+	if tt.registerer != nil {
+		registerer = tt.registerer()
+	}
+
+	var held *prometheus.HistogramVec
+
+	if tt.held {
+		held = holdHistogram(t, reg)
+	}
+
+	if tt.twice {
+		_, err := metrics.Handler(reg)
+		require.NoError(t, err)
+	}
+
+	opts := tt.opts
+	if !tt.ownClock {
+		opts = append([]metrics.Option{metrics.WithClock(clockFor(tt))}, opts...)
+	}
+
+	mw, err := metrics.Handler(registerer, opts...)
+
+	got := outcome{built: mw != nil}
+	if err != nil {
+		got.err = err.Error()
+	}
+
+	if held != nil {
+		got.families = familyNames(t, reg)
+
+		require.True(t, reg.Unregister(held))
+
+		_, err = metrics.Handler(reg)
+		got.retried = err == nil
+	}
+
+	var host string
+
+	switch {
+	case mw != nil && tt.wire != nil:
+		host = serveWire(t, mw, tt.wire)
+	case mw != nil:
+		serveRequests(t, mw, tt)
+	}
+
+	got = gather(t, reg, tt.want, host, got)
+	if tt.workers > 0 {
+		// the series that come at once from several goroutines are cut where the guards fill: their number depends on
+		// the order of the requests, the total never does
+		got.distinct = 0
+	}
+
+	return got
+}
+
+func clockFor(tt row) func() time.Time {
+	if tt.workers > 0 {
+		return atomicClock()
+	}
+
+	return stepClock()
+}
+
+// holdHistogram registers, in reg, a collector that has the name of a collector of the middleware.
+func holdHistogram(t *testing.T, reg *prometheus.Registry) *prometheus.HistogramVec {
+	t.Helper()
+
+	held := prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "request_duration_seconds",
+			Help:    "The HTTP request latencies in seconds.",
+			Buckets: prometheus.DefBuckets,
+		},
+		[]string{"code", "method", "host", "url"},
+	)
+	require.NoError(t, reg.Register(held))
+	held.WithLabelValues("200", "GET", "h", "/").Observe(1)
+
+	return held
+}
+
+// familyNames are the names of the metric families that the registry holds.
+func familyNames(t *testing.T, reg *prometheus.Registry) []string {
+	t.Helper()
+
+	families, err := reg.Gather()
+	require.NoError(t, err)
+
+	var names []string
+	for _, f := range families {
+		names = append(names, f.GetName())
+	}
+
+	return names
+}
+
+// gather adds to got what the registry holds of the series, the histograms and the text, for what want names.
+func gather(t *testing.T, reg *prometheus.Registry, want outcome, host string, got outcome) outcome {
+	t.Helper()
+
+	if !got.built {
+		return got
+	}
+
+	counts := promtest.Counts(t, reg, reqTotal)
+
+	if want.series != nil {
+		got.series = map[string]int{}
+		for k, n := range counts {
+			got.series[strings.Replace(k, "host="+host+",", "host="+hostMark+",", 1)] = n
+		}
+	} else {
+		got.distinct = len(counts)
+
+		for _, n := range counts {
+			got.total += n
+		}
+	}
+
+	if want.hist != nil {
+		var h hist
+
+		h.duration, h.count = promtest.Histogram(t, reg, "request_duration_seconds")
+		h.response, _ = promtest.Histogram(t, reg, "response_size_bytes")
+		h.request, _ = promtest.Histogram(t, reg, "request_size_bytes")
+		got.hist = &h
+	}
+
+	if want.exposition != "" {
+		got.exposition = promtest.Exposition(t, reg)
+	}
+
+	return got
+}
+
+// serveRequests sends the requests of the row: one after the other, or from workers goroutines at once.
+func serveRequests(t *testing.T, mw metrics.Middleware, tt row) {
+	t.Helper()
+
+	var wg sync.WaitGroup
+
+	for w := range max(tt.workers, 1) {
+		run := func() {
+			for _, rq := range tt.requests {
+				for i := range max(rq.times, 1) {
+					send(t, mw, rq, w*max(rq.times, 1)+i)
+				}
+			}
+		}
+
+		if tt.workers == 0 {
+			run()
+
+			continue
+		}
+
+		wg.Go(run)
+	}
+
+	wg.Wait()
+}
+
+// send sends the i-th copy of the request through the middleware.
+func send(t *testing.T, mw metrics.Middleware, rq request, i int) {
+	t.Helper()
+
+	method := http.MethodGet
+	if rq.method != "" {
+		method = rq.method
+	}
+
+	var body io.Reader = http.NoBody
+	if rq.body != "" {
+		body = strings.NewReader(rq.body)
+	}
+
+	path := "/x"
+	if rq.path != "" {
+		path = rq.path
+	}
+
+	req := httptest.NewRequestWithContext(t.Context(), method, path, body)
+	if rq.host != "" {
+		req.Host = rq.host
+	}
+
+	if rq.declared != 0 {
+		req.ContentLength = rq.declared
+	}
+
+	if rq.vary != nil {
+		rq.vary(req, i)
+	}
+
+	handler := rq.handler
+	if handler == nil {
+		pattern := "/"
+		if rq.pattern != nil {
+			pattern = rq.pattern(i)
+		}
+
+		handler = routed(pattern, rq.status, "")
+	}
+
+	if rq.panics {
+		require.PanicsWithValue(t, http.ErrAbortHandler, func() { serve(mw(handler), req) })
+
+		return
+	}
+
+	serve(mw(handler), req)
+}
+
+// serveWire serves the request from a real server, waits until the chain has ended and returns the address of the
+// server (the host of the series).
+func serveWire(t *testing.T, mw metrics.Middleware, wr *wireRequest) string {
+	t.Helper()
+
+	// the hijacked connection and the aborted one end before the middleware counts: wait for the chain.
+	var inflight sync.WaitGroup
+
+	flushed := make(chan error, 1)
+	chain := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Pattern = "GET " + wr.path
+		wr.handle(w, r, flushed)
+	}))
+	srv := httpserver.Start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inflight.Add(1)
+		defer inflight.Done()
+
+		chain.ServeHTTP(w, r)
+	}))
+	addr := srv.Listener.Addr().String()
+
+	if wr.drops {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+wr.path, http.NoBody)
+		require.NoError(t, err)
+
+		res, err := srv.Client().Do(req)
+		require.NoError(t, err)
+		require.NoError(t, <-flushed)
+		require.NoError(t, res.Body.Close())
+		srv.CloseClientConnections()
+		srv.Close() // waits for the handler
+	} else {
+		conn := httpserver.Raw(t, srv, "GET "+wr.path+" HTTP/1.1\r\nHost: "+addr+"\r\nConnection: close\r\n\r\n")
+		_, _ = io.ReadAll(conn)
+	}
+
+	inflight.Wait()
+
+	return addr
 }
