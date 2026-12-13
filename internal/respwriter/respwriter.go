@@ -68,6 +68,18 @@ func (w *writer) Write(p []byte) (int, error) {
 	return n, err //nolint:wrapcheck // transparent pass-through of the response writer error
 }
 
+// WriteString sends a string body without copying it when the writer behind takes one (net/http does), so that
+// [io.WriteString] of a constant answer allocates nothing.
+func (w *writer) WriteString(s string) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := io.WriteString(w.ResponseWriter, s)
+	w.n += int64(n)
+
+	return n, err //nolint:wrapcheck // transparent pass-through of the response writer error
+}
+
 // Flush keeps streaming responses working.
 func (w *writer) Flush() { _ = w.FlushError() }
 

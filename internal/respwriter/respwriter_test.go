@@ -92,6 +92,11 @@ func TestSlot_Status(t *testing.T) {
 			copyTo(w, "x")
 		}, want: http.StatusPartialContent},
 		{
+			name: "string implies ok",
+			use:  func(w http.ResponseWriter) { _, _ = io.WriteString(w, "x") },
+			want: http.StatusOK,
+		},
+		{
 			name: "body implies ok",
 			use:  func(w http.ResponseWriter) { _, _ = w.Write([]byte("x")) },
 			want: http.StatusOK,
@@ -121,14 +126,16 @@ func TestSlot_Size(t *testing.T) {
 
 	tests := []struct {
 		name   string
-		writes []string
-		copies []string
+		writes  []string
+		strings []string
+		copies  []string
 		want   int64
 	}{
 		{name: "none", want: 0},
 		{name: "two writes", writes: []string{"ab", tail}, want: 5},
 		{name: "write and read from", writes: []string{"ab"}, copies: []string{tail}, want: 5},
 		{name: "read from", copies: []string{tail, "f"}, want: 4},
+		{name: "strings", strings: []string{"ab", tail}, want: 5},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -138,6 +145,10 @@ func TestSlot_Size(t *testing.T) {
 			w := s.Wrap(readFromRecorder{httptest.NewRecorder()})
 			for _, p := range tt.writes {
 				_, err := w.Write([]byte(p))
+				require.NoError(t, err)
+			}
+			for _, p := range tt.strings {
+				_, err := io.WriteString(w, p)
 				require.NoError(t, err)
 			}
 			for _, p := range tt.copies {

@@ -17,11 +17,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/blackbirdworks/huma-middleware/middleware/accesslog"
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
+	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
 )
@@ -58,6 +60,10 @@ func (r *copyRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 // interfaceWrappers lists the net/http wrappers of the library, alone and stacked.
 func interfaceWrappers() []interfaceWrapper {
 	quiet := slog.New(slog.DiscardHandler)
+	count, err := metrics.Handler(prometheus.NewRegistry())
+	if err != nil {
+		panic(err)
+	}
 
 	return []interfaceWrapper{
 		{name: "none", wrap: func(h http.Handler) http.Handler { return h }},
@@ -67,15 +73,19 @@ func interfaceWrappers() []interfaceWrapper {
 			wrap: func(h http.Handler) http.Handler { return logging.Handler(h, logging.WithLogger(quiet)) },
 		},
 		{name: "accesslog", wrap: accesslog.Handler(accesslog.WithLogger(quiet))},
+		{name: "metrics", wrap: count},
 		{name: "recover", wrap: recovery.Handler(recovery.WithLogger(quiet))},
 		{name: "all", wrap: func(h http.Handler) http.Handler {
 			return tracing.Handler(logging.Handler(accesslog.Handler(accesslog.WithLogger(quiet))(
-				recovery.Handler(recovery.WithLogger(quiet))(h)), logging.WithLogger(quiet)))
+				count(recovery.Handler(recovery.WithLogger(quiet))(h))), logging.WithLogger(quiet)))
+		}},
+		{name: "metrics outside", wrap: func(h http.Handler) http.Handler {
+			return count(accesslog.Handler(accesslog.WithLogger(quiet))(recovery.Handler(recovery.WithLogger(quiet))(h)))
 		}},
 		{name: "twice", wrap: func(h http.Handler) http.Handler {
 			once := func(h http.Handler) http.Handler {
 				return tracing.Handler(logging.Handler(accesslog.Handler(accesslog.WithLogger(quiet))(
-					recovery.Handler(recovery.WithLogger(quiet))(h)), logging.WithLogger(quiet)))
+					count(recovery.Handler(recovery.WithLogger(quiet))(h))), logging.WithLogger(quiet)))
 			}
 
 			return once(once(h))

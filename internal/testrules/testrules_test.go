@@ -58,11 +58,11 @@ func repoRules() testrules.Rules {
 		"middleware:TestSlots":      "cross-package: the slots of the request state of logging, one user each",
 		"middleware:TestReadme":     "cross-package: the README snippets mirror the compiled examples",
 	}
-	for _, pkg := range []string{"accesslog", "cleanpath", "compression", "logging", "recovery", "tracing"} {
+	for _, pkg := range []string{"accesslog", "cleanpath", "compression", "etag", "logging", "metrics", "recovery", "tracing"} {
 		names["middleware/"+pkg+":TestAllocs"] = reasonTotal
 	}
 	serial["middleware/cleanpath/cleanpath_test.go:TestAllocs"] = reasonAllocs
-	for _, pkg := range []string{"accesslog", "compression", "logging", "recovery", "tracing"} {
+	for _, pkg := range []string{"accesslog", "compression", "etag", "logging", "metrics", "recovery", "tracing"} {
 		serial["middleware/"+pkg+"/allocs_test.go:TestAllocs"] = reasonAllocs
 	}
 

@@ -9,6 +9,8 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/require"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -18,6 +20,7 @@ import (
 	"github.com/blackbirdworks/huma-middleware/middleware/accesslog"
 	"github.com/blackbirdworks/huma-middleware/middleware/cleanpath"
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
+	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
 )
@@ -83,6 +86,31 @@ func relayPlain(tp trace.TracerProvider, size int, access ...accesslog.Option) h
 	return tracing.Handler(h, relayTracing(tp)...)
 }
 
+// relayMetrics is [relayPlain] with the request metrics between the access log and the path cleaning, as the relay
+// server runs it.
+func relayMetrics(tb testing.TB, tp trace.TracerProvider, size int) http.Handler {
+	tb.Helper()
+
+	count, err := metrics.Handler(prometheus.NewRegistry())
+	require.NoError(tb, err)
+
+	body := perfBody(size)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/flags", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", ctJSON)
+		_, _ = w.Write(body)
+	})
+
+	var h http.Handler = mux
+	h = recovery.Handler(recovery.WithLogger(quietLogger()))(h)
+	h = cleanpath.Handler()(h)
+	h = count(h)
+	h = accesslog.Handler(accesslog.WithLogger(quietLogger()))(h)
+	h = logging.Handler(h, logging.WithLogger(quietLogger()))
+
+	return tracing.Handler(h, relayTracing(tp)...)
+}
+
 // relayHuma is the same chain in the huma form, with the compression middleware inside (the relay does not compress).
 func relayHuma(tb testing.TB, tp trace.TracerProvider, size int) http.Handler {
 	tb.Helper()
@@ -128,6 +156,7 @@ func BenchmarkRelay(b *testing.B) {
 		l.LogAttrs(ctx, slog.LevelInfo, "request", slog.Int("status", r.Status), slog.String("route", r.Route))
 	})
 	skip := accesslog.WithRequestSkip(func(r *http.Request) bool { return r.URL.Path == "/health" })
+	run("plain/noop/small-metrics", relayMetrics(b, noop, relaySmall), "")
 	run("plain/never/small-record-func", relayPlain(relayTracers()[1].tp, relaySmall, recFn, skip), "")
 	run("plain/noop/bulk", relayPlain(noop, relayBulk), "")
 	run("huma/noop/bulk-gzip", relayHuma(b, noop, relayBulk), encGzip)

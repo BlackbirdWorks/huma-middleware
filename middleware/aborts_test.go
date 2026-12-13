@@ -14,10 +14,12 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/blackbirdworks/huma-middleware/middleware/accesslog"
+	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 )
 
@@ -54,6 +56,7 @@ func TestAborts(t *testing.T) {
 		{name: "panic after hijack", run: runAbortsPanicAfterHijack},
 		{name: "client gone", run: runAbortsClientGone},
 		{name: "panic in read from", run: runAbortsPanicInReadFrom},
+		{name: "metrics", run: runAbortsMetrics},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -246,4 +249,89 @@ func runAbortsClientGone(t *testing.T) {
 	require.Len(t, recs, 1, "one access record")
 	assert.Equal(t, http.StatusOK, recs[0].Status)
 	assert.Equal(t, total, recs[0].Size, "the size is what the writer accepted")
+}
+
+// requestSeries returns the series of the requests counter by their code, with the number of requests of each.
+func requestSeries(t *testing.T, reg *prometheus.Registry) map[string]int {
+	t.Helper()
+
+	families, err := reg.Gather()
+	require.NoError(t, err)
+
+	out := map[string]int{}
+
+	for _, f := range families {
+		if f.GetName() != "requests_total" {
+			continue
+		}
+
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "code" {
+					out[l.GetValue()] += int(m.GetCounter().GetValue())
+				}
+			}
+		}
+	}
+
+	return out
+}
+
+// runAbortsMetrics checks that the metrics, stacked with the access log and recovery in each order, count a request
+// that ends abnormally once and with the status that was sent: a panic before the response started is not counted (the
+// recovery answers 500, which is what the client sees: that is the one count), a panic after it started is counted
+// with the status sent, and a client that goes away mid-response is counted once.
+func runAbortsMetrics(t *testing.T) {
+	t.Helper()
+
+	quiet := slog.New(slog.DiscardHandler)
+	scripts := map[string]http.HandlerFunc{
+		"before": func(http.ResponseWriter, *http.Request) { panic("before") },
+		"after": func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, "part")
+			_ = http.NewResponseController(w).Flush()
+
+			panic("after")
+		},
+	}
+	orders := map[string]func(mw func(http.Handler) http.Handler, h http.Handler) http.Handler{
+		"metrics outside": func(mw func(http.Handler) http.Handler, h http.Handler) http.Handler {
+			return mw(accesslog.Handler(accesslog.WithLogger(quiet))(recovery.Handler(recovery.WithLogger(quiet))(h)))
+		},
+		"metrics inside": func(mw func(http.Handler) http.Handler, h http.Handler) http.Handler {
+			return accesslog.Handler(accesslog.WithLogger(quiet))(recovery.Handler(recovery.WithLogger(quiet))(mw(h)))
+		},
+	}
+	// what the client is answered, and what is counted, for each script and order
+	want := map[string]map[string]int{
+		"before/metrics outside": {"500": 1}, "before/metrics inside": {},
+		"after/metrics outside": {"202": 1}, "after/metrics inside": {"202": 1},
+	}
+
+	for script, handler := range scripts {
+		for order, build := range orders {
+			t.Run(script+"/"+order, func(t *testing.T) {
+				t.Parallel()
+
+				reg := prometheus.NewRegistry()
+				mw, err := metrics.Handler(reg)
+				require.NoError(t, err)
+
+				srv := httptest.NewServer(build(mw, handler))
+				req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, http.NoBody)
+				require.NoError(t, err)
+
+				res, err := srv.Client().Do(req)
+				if err == nil {
+					_, _ = io.ReadAll(res.Body)
+					_ = res.Body.Close()
+				}
+
+				srv.Close() // waits for the handler and so for the count
+
+				assert.Equal(t, want[script+"/"+order], requestSeries(t, reg))
+			})
+		}
+	}
 }

@@ -1,0 +1,285 @@
+package metrics
+
+import (
+	"maps"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+// RoutePattern returns the route that served the request, in the form of the labels of the metrics: the path
+// template with its parameters written ":name" ("/v1/feature/:flagKey/eval"), or the path of the request when no
+// route matched (the mux answers it with the pattern "/").
+func RoutePattern(r *http.Request) string {
+	if namesPath(r.Pattern) {
+		return r.URL.Path
+	}
+
+	return routeLabel(routeOf(r.Pattern))
+}
+
+// routeOf is the path part of a mux pattern, which may start with a method.
+func routeOf(pattern string) string {
+	if _, route, found := strings.Cut(pattern, " "); found {
+		return route
+	}
+
+	return pattern
+}
+
+// namesPath says that the pattern is no route of the mux: the request that has it is labelled by its path.
+func namesPath(pattern string) bool {
+	route := routeOf(pattern)
+
+	return route == "" || route == "/"
+}
+
+// routeLabel writes the parameters of a mux pattern ":name", a rest-of-path parameter "*", and drops the "{$}" that
+// anchors a path ending with a slash.
+func routeLabel(pattern string) string {
+	var b strings.Builder
+
+	for {
+		start := strings.IndexByte(pattern, '{')
+		if start < 0 {
+			break
+		}
+
+		end := strings.IndexByte(pattern[start:], '}')
+		if end < 0 {
+			break
+		}
+
+		_, _ = b.WriteString(pattern[:start])
+
+		name := pattern[start+1 : start+end]
+		switch {
+		case name == "$":
+		case strings.HasSuffix(name, "..."):
+			_, _ = b.WriteString("*")
+		default:
+			_, _ = b.WriteString(":" + name)
+		}
+
+		pattern = pattern[start+end+1:]
+	}
+
+	_, _ = b.WriteString(pattern)
+
+	return b.String()
+}
+
+// maxClientLabelValues is how many distinct values of a label that the client chooses (the host, the path that no
+// route serves) get a series each.
+const maxClientLabelValues = 64
+
+// maxMetricSeries is how many resolved HTTP metric label tuples are kept in the lock-free cache.
+const maxMetricSeries = 1024
+
+// otherLabel is the value of a label that is past its limit.
+const otherLabel = "other"
+
+type metricKey struct {
+	code   string
+	method string
+	host   string
+	url    string
+}
+
+type children struct {
+	duration prometheus.Observer
+	count    prometheus.Counter
+	reqSize  prometheus.Observer
+	respSize prometheus.Observer
+}
+
+// seriesCache maps a resolved label tuple to its pre-resolved Prometheus child metrics via copy-on-write snapshots so
+// steady-state requests observe without taking a lock or hashing label strings.
+type seriesCache struct {
+	snap atomic.Pointer[map[metricKey]children]
+	mu   sync.Mutex
+}
+
+func newSeriesCache() *seriesCache {
+	c := &seriesCache{}
+	m := map[metricKey]children{}
+	c.snap.Store(&m)
+
+	return c
+}
+
+func (c *seriesCache) get(key metricKey) (children, bool) {
+	s, ok := (*c.snap.Load())[key]
+
+	return s, ok
+}
+
+func (c *seriesCache) put(key metricKey, series children) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	cur := *c.snap.Load()
+	if _, held := cur[key]; held || len(cur) >= maxMetricSeries {
+		return
+	}
+
+	next := make(map[metricKey]children, len(cur)+1)
+	maps.Copy(next, cur)
+
+	cloned := metricKey{
+		code:   strings.Clone(key.code),
+		method: strings.Clone(key.method),
+		host:   strings.Clone(key.host),
+		url:    strings.Clone(key.url),
+	}
+	next[cloned] = series
+	c.snap.Store(&next)
+}
+
+// routeValue is the url label of a request: its route, or its path when no route serves it (a guarded value: the path
+// is the client's).
+func routeValue(r *http.Request, routes *routeLabels, paths *labelGuard, admit bool) string {
+	if route, ok := routes.cached(r.Pattern); ok {
+		return route
+	}
+
+	if namesPath(r.Pattern) {
+		return strings.ToValidUTF8(paths.value(r.URL.Path, admit), "\uFFFD")
+	}
+
+	return routes.store(r)
+}
+
+// statusValue is the code label of a status: the text of the number, without building it for the usual ones.
+func statusValue(status int) string {
+	switch status {
+	case http.StatusOK:
+		return "200"
+	case http.StatusNoContent:
+		return "204"
+	case http.StatusNotModified:
+		return "304"
+	case http.StatusBadRequest:
+		return "400"
+	case http.StatusUnauthorized:
+		return "401"
+	case http.StatusForbidden:
+		return "403"
+	case http.StatusNotFound:
+		return "404"
+	case http.StatusRequestEntityTooLarge:
+		return "413"
+	case http.StatusInternalServerError:
+		return "500"
+	default:
+		return strconv.Itoa(status)
+	}
+}
+
+// maxRouteLabels is the number of route labels that are kept. The mux sets the pattern of a request from the
+// patterns it was given, so there are as many as there are routes; the limit only guards against a mux that
+// does otherwise.
+const maxRouteLabels = 1024
+
+// routeLabels keeps the sanitized label of each pattern of the mux via copy-on-write snapshots so a steady-state
+// request resolves its route label without locking or re-validating UTF-8.
+type routeLabels struct {
+	snap atomic.Pointer[map[string]string]
+	mu   sync.Mutex
+}
+
+func newRouteLabels() *routeLabels {
+	l := &routeLabels{}
+	m := map[string]string{}
+	l.snap.Store(&m)
+
+	return l
+}
+
+func (l *routeLabels) cached(pattern string) (string, bool) {
+	label, ok := (*l.snap.Load())[pattern]
+
+	return label, ok
+}
+
+// store sanitizes [RoutePattern] once for a routed request and caches it under r.Pattern when below maxRouteLabels.
+func (l *routeLabels) store(r *http.Request) string {
+	label := strings.ToValidUTF8(RoutePattern(r), "\uFFFD")
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	cur := *l.snap.Load()
+	if len(cur) >= maxRouteLabels {
+		return label
+	}
+
+	next := make(map[string]string, len(cur)+1)
+	maps.Copy(next, cur)
+	next[strings.Clone(r.Pattern)] = label
+	l.snap.Store(&next)
+
+	return label
+}
+
+// methodValue is the method label of a request: the method when it is a standard one, "other" for a token that the
+// client made up (any token is a valid method for net/http: a series for each would grow without bound).
+func methodValue(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
+		http.MethodConnect, http.MethodOptions, http.MethodTrace:
+		return method
+	default:
+		return otherLabel
+	}
+}
+
+// labelGuard limits the number of values of a label that the client chooses: the first limit values that come with a
+// served request are kept, every other value is "other". Its memory is bounded by the limit, and steady-state reads
+// are lock-free via a copy-on-write snapshot.
+type labelGuard struct {
+	snap  atomic.Pointer[map[string]struct{}]
+	limit int
+	mu    sync.Mutex
+}
+
+func newLabelGuard(limit int) *labelGuard {
+	g := &labelGuard{limit: limit}
+	m := make(map[string]struct{}, limit)
+	g.snap.Store(&m)
+
+	return g
+}
+
+func (g *labelGuard) value(label string, admit bool) string {
+	if _, ok := (*g.snap.Load())[label]; ok {
+		return label
+	}
+
+	if !admit {
+		return otherLabel
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	cur := *g.snap.Load()
+	_, held := cur[label]
+
+	if !held && len(cur) >= g.limit {
+		return otherLabel
+	}
+
+	if !held {
+		next := make(map[string]struct{}, len(cur)+1)
+		maps.Copy(next, cur)
+		next[strings.Clone(label)] = struct{}{}
+		g.snap.Store(&next)
+	}
+
+	return label
+}

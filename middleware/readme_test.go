@@ -29,6 +29,8 @@ func TestReadme(t *testing.T) {
 		"recovery":    false,
 		"compression": false,
 		"cleanpath":   false,
+		"metrics":     false,
+		"etag":        false,
 	}
 	for _, s := range snippets {
 		wantPackages[s[1]] = true

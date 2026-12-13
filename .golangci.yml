@@ -335,6 +335,24 @@ linters:
               desc: dependency isolation.
             - pkg: github.com/klauspost/compress
               desc: dependency isolation.
+        "only metrics imports prometheus":
+          files:
+            - "!$test"
+            - "!**/middleware/metrics/**"
+          deny:
+            - pkg: github.com/prometheus
+              desc: dependency isolation, only the metrics package links the Prometheus client.
+        "metrics has no OTel and no compression":
+          files:
+            - "**/middleware/metrics/**"
+            - "!$test"
+          deny:
+            - pkg: go.opentelemetry.io
+              desc: dependency isolation.
+            - pkg: github.com/andybalholm/brotli
+              desc: dependency isolation.
+            - pkg: github.com/klauspost/compress
+              desc: dependency isolation.
         "compression has no OTel":
           files:
             - "**/middleware/compression/**"
