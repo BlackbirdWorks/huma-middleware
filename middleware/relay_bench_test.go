@@ -134,6 +134,7 @@ func runRelay(b *testing.B, h http.Handler, ae string) {
 	b.ReportAllocs()
 	for b.Loop() {
 		clear(w.h)
+		req.Pattern = "" // the chain gives the routed pattern back to the request; a new request has none
 		h.ServeHTTP(w, req)
 	}
 }

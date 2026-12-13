@@ -328,8 +328,9 @@ func recordingHandler(next http.Handler, formatter func(method, route string) st
 		defer func() { h.pattern = r.Pattern }()
 		defer func() {
 			if v := recover(); v != nil {
+				// otelhttp names the span after the handler returns, not after it panicked or aborted.
+				nameSpan(trace.SpanFromContext(r.Context()), r, formatter)
 				if !isAbort(v) {
-					nameSpan(trace.SpanFromContext(r.Context()), r, formatter)
 					recordPanic(trace.SpanFromContext(r.Context()), v, slot.Started())
 				}
 				panic(v)

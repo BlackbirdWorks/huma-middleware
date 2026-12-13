@@ -573,6 +573,13 @@ func runHandlerPutsTheRouteOnTheSpan(t *testing.T) {
 			wantRoute: "/boom/{id}",
 			panics:    true,
 		},
+		{
+			name:      "an abort keeps the route",
+			target:    "/abort/7",
+			wantName:  "GET /abort/{id}",
+			wantRoute: "/abort/{id}",
+			panics:    true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -583,6 +590,7 @@ func runHandlerPutsTheRouteOnTheSpan(t *testing.T) {
 			mux.HandleFunc("GET /raw/{id}", func(http.ResponseWriter, *http.Request) {})
 			mux.HandleFunc("GET example.com/h/{id}", func(http.ResponseWriter, *http.Request) {})
 			mux.HandleFunc("GET /boom/{id}", func(http.ResponseWriter, *http.Request) { panic("boom") })
+			mux.HandleFunc("GET /abort/{id}", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
 			h := tracing.Handler(mux, tracing.WithTracerProvider(tp))
 			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, tt.target, http.NoBody)
 			if tt.host != "" {

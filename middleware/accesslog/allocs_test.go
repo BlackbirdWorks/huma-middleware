@@ -120,9 +120,8 @@ func runLoggerOutsideAllocations(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	info := slog.New(&levelOnly{nopHandler{}, slog.LevelInfo})
 	errorsOnly := slog.New(&levelOnly{nopHandler{}, slog.LevelError})
-	w := &nullWriter{h: http.Header{}}
 	only := logging.Handler(handler, logging.WithLogger(info))
-	bare := testing.AllocsPerRun(50, func() { only.ServeHTTP(w, req) })
+	bare := testing.AllocsPerRun(50, func() { only.ServeHTTP(&nullWriter{h: http.Header{}}, req) })
 
 	tests := []struct {
 		logger *slog.Logger
@@ -135,7 +134,8 @@ func runLoggerOutsideAllocations(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := logging.Handler(accesslog.Handler()(handler), logging.WithLogger(tt.logger))
-			assert.InDelta(t, bare+tt.added, testing.AllocsPerRun(50, func() { h.ServeHTTP(w, req) }), 0)
+			got := testing.AllocsPerRun(50, func() { h.ServeHTTP(&nullWriter{h: http.Header{}}, req) })
+			assert.InDelta(t, bare+tt.added, got, 0)
 		})
 	}
 }
