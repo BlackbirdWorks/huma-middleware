@@ -50,7 +50,7 @@ func TestInterim(t *testing.T) {
 		want bool
 	}{
 		{name: "continue", code: http.StatusContinue, want: true},
-		{name: "early hints", code: http.StatusEarlyHints, want: true},
+		{name: nameEarlyHints, code: http.StatusEarlyHints, want: true},
 		{name: "switching protocols", code: http.StatusSwitchingProtocols},
 		{name: "ok", code: http.StatusOK},
 		{name: "server error", code: http.StatusInternalServerError},
@@ -73,7 +73,7 @@ func TestWrap(t *testing.T) {
 		wantStarted bool
 	}{
 		{name: "nothing", use: func(http.ResponseWriter) {}},
-		{name: "early hints", use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusEarlyHints) }},
+		{name: nameEarlyHints, use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusEarlyHints) }},
 		{name: "status", use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusAccepted) }, wantStarted: true},
 		{name: "body", use: func(w http.ResponseWriter) { _, _ = w.Write([]byte("x")) }, wantStarted: true},
 		{name: "flush", use: func(w http.ResponseWriter) { f, _ := w.(http.Flusher); f.Flush() }, wantStarted: true},
@@ -142,3 +142,55 @@ func TestWrap(t *testing.T) {
 		assert.False(t, ok, "not a ReaderFrom when the writer is not")
 	})
 }
+
+func TestSlot_Wrap(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		rw           http.ResponseWriter
+		name         string
+		wantHijacker bool
+	}{
+		{name: "plain writer", rw: httptest.NewRecorder()},
+		{name: "hijacker", rw: hijackRecorder{httptest.NewRecorder()}, wantHijacker: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var s startwriter.Slot
+			w := s.Wrap(tt.rw)
+			_, ok := w.(http.Hijacker)
+			assert.Equal(t, tt.wantHijacker, ok)
+			assert.False(t, s.Started())
+			_, err := w.Write([]byte("x"))
+			require.NoError(t, err)
+			assert.True(t, s.Started())
+		})
+	}
+}
+
+func TestSlot_Started(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		use  func(http.ResponseWriter)
+		name string
+		want bool
+	}{
+		{name: "nothing", use: func(http.ResponseWriter) {}},
+		{name: nameEarlyHints, use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusEarlyHints) }},
+		{name: "final status", use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusOK) }, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var s startwriter.Slot
+			tt.use(s.Wrap(httptest.NewRecorder()))
+			assert.Equal(t, tt.want, s.Started())
+		})
+	}
+}
+
+const nameEarlyHints = "early hints"

@@ -5,11 +5,14 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 
 	"github.com/danielgtaylor/huma/v2"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/blackbirdworks/huma-middleware/internal/reqlog"
+	"github.com/blackbirdworks/huma-middleware/internal/respwriter"
+	"github.com/blackbirdworks/huma-middleware/internal/startwriter"
 )
 
 // state is the per-request state: one allocation holds the context handed on (it is a [context.Context] itself,
@@ -18,21 +21,26 @@ import (
 type state struct {
 	context.Context
 
-	wrap     wrapper
-	logger   *slog.Logger
-	handler  lazyHandler
-	quiet    lazyHandler
-	reqID    string
-	method   string
-	opID     string
-	route    string
-	traceHex string
-	spanHex  string
-	late     []slog.Attr
-	mu       sync.Mutex
-	traceID  trace.TraceID
-	spanID   trace.SpanID
-	hasTrace bool
+	wrap        wrapper
+	built       slog.Logger
+	logger      *slog.Logger
+	handler     lazyHandler
+	quiet       lazyHandler
+	start       startwriter.Slot
+	reqID       string
+	opID        string
+	route       string
+	traceHex    string
+	spanHex     string
+	method      string
+	writer      respwriter.Slot
+	late        []slog.Attr
+	mu          sync.Mutex
+	writerTaken atomic.Bool
+	startTaken  atomic.Bool
+	traceID     trace.TraceID
+	spanID      trace.SpanID
+	hasTrace    bool
 }
 
 // Value returns the state for the key of the package, and the parent context's values for the others.
@@ -49,7 +57,8 @@ func (s *state) requestLogger() *slog.Logger {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.logger == nil {
-		s.logger = slog.New(&s.handler)
+		s.built = *slog.New(&s.handler) // the temporary stays on the stack: [slog.New] inlines
+		s.logger = &s.built
 		if st := s.handler.cfg.stats; st != nil {
 			st.built.Add(1)
 		}
@@ -69,6 +78,9 @@ func (s *state) Handler() slog.Handler {
 	h, ok := l.Handler().(*lazyHandler)
 	if !ok {
 		return l.Handler()
+	}
+	if h == &s.handler {
+		return &s.quiet // the logger is the one built here: nothing was added to it, the quiet handler is the same
 	}
 	q := *h
 	q.quiet = true
@@ -90,6 +102,24 @@ func (s *state) AddIDs(rec *slog.Record, buf []slog.Attr) {
 	f := &s.handler.cfg.fields
 	buf = append(buf[:0], slog.String(f.TraceID, traceHex), slog.String(f.SpanID, spanHex))
 	rec.AddAttrs(slog.Attr{Value: slog.GroupValue(buf...)}) // an empty key inlines the group
+}
+
+// WriterSlot implements [reqlog.Source].
+func (s *state) WriterSlot() *respwriter.Slot {
+	if s.writerTaken.CompareAndSwap(false, true) {
+		return &s.writer
+	}
+
+	return nil
+}
+
+// StartSlot implements [reqlog.Source].
+func (s *state) StartSlot() *startwriter.Slot {
+	if s.startTaken.CompareAndSwap(false, true) {
+		return &s.start
+	}
+
+	return nil
 }
 
 // SetRequestID implements [reqlog.Source].
