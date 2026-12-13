@@ -74,19 +74,25 @@ type Record struct {
 	Status int
 }
 
-// Header returns a request header value.
+// Header returns a request header value; a record made by hand, which has no request, returns "".
 func (r *Record) Header(name string) string {
 	if r.req != nil {
 		return r.req.Header.Get(name)
+	}
+	if r.hctx == nil {
+		return ""
 	}
 
 	return r.hctx.Header(name)
 }
 
-// RequestURI returns the request target (path and raw query).
+// RequestURI returns the request target (path and raw query); a record made by hand returns "".
 func (r *Record) RequestURI() string {
 	if r.req != nil {
 		return r.req.RequestURI
+	}
+	if r.hctx == nil {
+		return ""
 	}
 	u := r.hctx.URL()
 

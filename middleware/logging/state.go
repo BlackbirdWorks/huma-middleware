@@ -269,9 +269,18 @@ func FromContext(ctx context.Context) *slog.Logger {
 }
 
 // NewContext returns ctx carrying l as the logger returned by [FromContext].
-// The middleware does this itself; use it in tests or background work.
+// The middleware does this itself; use it in tests or background work. The state it carries behaves as one made by
+// [New] with no options would (default attribute names and request ID header), so the access log, recovery and
+// tracing middleware treat the context as having a logger: they find it and work with it. FromContext returns l
+// itself; a nil l means [slog.Default].
 func NewContext(ctx context.Context, l *slog.Logger) context.Context {
-	return &state{Context: ctx, logger: l}
+	if l == nil {
+		l = slog.Default()
+	}
+	s := newState(ctx, newConfig(nil), l, "", "", "", "", trace.SpanContext{})
+	s.logger = l
+
+	return s
 }
 
 // AddAttrs adds attributes to the current request: they are added to every later record of the request logger and

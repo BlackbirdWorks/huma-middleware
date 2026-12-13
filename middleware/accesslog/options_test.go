@@ -574,6 +574,7 @@ func TestRecord_Header(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
+			assert.Empty(t, (&accesslog.Record{}).Header(tt.hdr), "a record made by hand has no request")
 			var fromHuma, fromRequest string
 			l, _ := newLogger(slog.LevelDebug)
 			h, api := newAPI(t)
@@ -605,6 +606,7 @@ func TestRecord_RequestURI(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
+			assert.Empty(t, (&accesslog.Record{}).RequestURI(), "a record made by hand has no request")
 			var fromHuma, fromRequest string
 			l, _ := newLogger(slog.LevelDebug)
 			h, api := newAPI(t)
