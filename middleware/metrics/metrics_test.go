@@ -18,6 +18,7 @@ import (
 
 	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
 	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/promtest"
 )
 
 const (
@@ -139,7 +140,7 @@ func runSeries(t *testing.T) {
 				serve(mw(tt.handler), req)
 			}
 
-			assert.Equal(t, tt.want, counts(t, reg, reqTotal))
+			assert.Equal(t, tt.want, promtest.Counts(t, reg, reqTotal))
 		})
 	}
 }
@@ -232,15 +233,15 @@ func runSizes(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/x", strings.NewReader("abc"))
 			serve(h, req)
 
-			sum, count := histogram(t, reg, "request_duration_seconds")
+			sum, count := promtest.Histogram(t, reg, "request_duration_seconds")
 			assert.Equal(t, uint64(1), count)
 			assert.InDelta(t, 1.0, sum, 0, "one step of the clock")
 
-			sum, _ = histogram(t, reg, "response_size_bytes")
+			sum, _ = promtest.Histogram(t, reg, "response_size_bytes")
 			assert.InDelta(t, tt.wantRespSize, sum, 0)
 
 			// path, method, protocol, host, and the declared length of the body
-			sum, _ = histogram(t, reg, "request_size_bytes")
+			sum, _ = promtest.Histogram(t, reg, "request_size_bytes")
 			assert.InDelta(t, float64(len("/x")+len("POST")+len("HTTP/1.1")+len("example.com")+3), sum, 0)
 		})
 	}
@@ -357,7 +358,7 @@ func runCardinality(t *testing.T) {
 				serve(mw(routed(pattern, tt.status, "")), req)
 			}
 
-			got := counts(t, reg, reqTotal)
+			got := promtest.Counts(t, reg, reqTotal)
 			total := 0
 
 			for _, n := range got {
@@ -404,7 +405,7 @@ func runConcurrent(t *testing.T) {
 	wg.Wait()
 
 	total := 0
-	for _, n := range counts(t, reg, reqTotal) {
+	for _, n := range promtest.Counts(t, reg, reqTotal) {
 		total += n
 	}
 
@@ -497,7 +498,7 @@ func runServer(t *testing.T) {
 				want[strings.Replace(tt.want, "%s", srv.Listener.Addr().String(), 1)] = 1
 			}
 
-			assert.Equal(t, want, counts(t, reg, reqTotal))
+			assert.Equal(t, want, promtest.Counts(t, reg, reqTotal))
 		})
 	}
 }
@@ -537,7 +538,11 @@ func runClientGone(t *testing.T) {
 	srv.Close() // waits for the handler
 
 	host := strings.TrimPrefix(srv.URL, "http://")
-	assert.Equal(t, map[string]int{"code=200,host=" + host + ",method=GET,url=/slow": 1}, counts(t, reg, reqTotal))
+	assert.Equal(
+		t,
+		map[string]int{"code=200,host=" + host + ",method=GET,url=/slow": 1},
+		promtest.Counts(t, reg, reqTotal),
+	)
 }
 
 // TestHandler is the table of what the middleware counts: the series of a request, the sizes, the registration, the

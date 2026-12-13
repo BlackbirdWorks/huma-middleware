@@ -20,6 +20,7 @@ import (
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
 	"github.com/blackbirdworks/huma-middleware/testhelpers/logcapture"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/promtest"
 )
 
 // recordSink collects the access records of a server, safe for the server goroutines and the test.
@@ -226,32 +227,6 @@ func runAbortsClientGone(t *testing.T) {
 	assert.Equal(t, total, recs[0].Size, "the size is what the writer accepted")
 }
 
-// requestSeries returns the series of the requests counter by their code, with the number of requests of each.
-func requestSeries(t *testing.T, reg *prometheus.Registry) map[string]int {
-	t.Helper()
-
-	families, err := reg.Gather()
-	require.NoError(t, err)
-
-	out := map[string]int{}
-
-	for _, f := range families {
-		if f.GetName() != "requests_total" {
-			continue
-		}
-
-		for _, m := range f.GetMetric() {
-			for _, l := range m.GetLabel() {
-				if l.GetName() == "code" {
-					out[l.GetValue()] += int(m.GetCounter().GetValue())
-				}
-			}
-		}
-	}
-
-	return out
-}
-
 // runAbortsMetrics checks that the metrics, stacked with the access log and recovery in each order, count a request
 // that ends abnormally once and with the status that was sent: a panic before the response started is not counted (the
 // recovery answers 500, which is what the client sees: that is the one count), a panic after it started is counted
@@ -305,7 +280,7 @@ func runAbortsMetrics(t *testing.T) {
 
 				srv.Close() // waits for the handler and so for the count
 
-				assert.Equal(t, want[script+"/"+order], requestSeries(t, reg))
+				assert.Equal(t, want[script+"/"+order], promtest.CountsByLabel(t, reg, "requests_total", "code"))
 			})
 		}
 	}

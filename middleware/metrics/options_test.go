@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/promtest"
 )
 
 // serveOne serves one routed request through the middleware that the options make, and returns the registry.
@@ -53,7 +54,7 @@ func TestWithNamespace(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Len(t, counts(t, serveOne(t, tt.opts...), tt.want), 1)
+			assert.Len(t, promtest.Counts(t, serveOne(t, tt.opts...), tt.want), 1)
 		})
 	}
 }
@@ -74,7 +75,7 @@ func TestWithSubsystem(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Len(t, counts(t, serveOne(t, metrics.WithSubsystem(tt.sub)), tt.want), 1)
+			assert.Len(t, promtest.Counts(t, serveOne(t, metrics.WithSubsystem(tt.sub)), tt.want), 1)
 		})
 	}
 }
@@ -134,7 +135,7 @@ func TestWithClock(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			sum, count := histogram(t, serveOne(t, metrics.WithClock(tt.clock)), "request_duration_seconds")
+			sum, count := promtest.Histogram(t, serveOne(t, metrics.WithClock(tt.clock)), "request_duration_seconds")
 
 			assert.Equal(t, uint64(1), count)
 

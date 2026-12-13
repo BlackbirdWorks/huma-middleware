@@ -5,8 +5,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"sort"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -16,6 +14,7 @@ import (
 
 	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
 	"github.com/blackbirdworks/huma-middleware/testhelpers/fixtures"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/promtest"
 )
 
 // runGolden checks the output of a known consumer configuration: the subsystem "service" with native histograms. For
@@ -36,7 +35,7 @@ func runGolden(t *testing.T) {
 		}))
 	require.NoError(t, err)
 
-	assert.Equal(t, fixtures.String(t, "metrics/prefixed_native_histograms.txt"), goldenScenario(mw, reg))
+	assert.Equal(t, fixtures.String(t, "metrics/prefixed_native_histograms.txt"), goldenScenario(t, mw, reg))
 }
 
 const goldenHost = "example.com"
@@ -44,7 +43,9 @@ const goldenHost = "example.com"
 // goldenScenario serves the fixed list of requests through the middleware and dumps what the registry gathered: the
 // names, the help, the type, the label sets, the counts, the bounds of the buckets and the sums of the sizes
 // (the sums of the durations depend on the clock and are left out).
-func goldenScenario(mw func(http.Handler) http.Handler, reg *prometheus.Registry) string {
+func goldenScenario(t *testing.T, mw func(http.Handler) http.Handler, reg *prometheus.Registry) string {
+	t.Helper()
+
 	handler := mw(goldenMux())
 
 	requests := []struct {
@@ -84,7 +85,7 @@ func goldenScenario(mw func(http.Handler) http.Handler, reg *prometheus.Registry
 		handler.ServeHTTP(httptest.NewRecorder(), req)
 	}
 
-	return goldenDump(reg)
+	return promtest.Exposition(t, reg)
 }
 
 // goldenMux is the mux of the scenario: routes with parameters, every status that has a label, and a catch-all.
@@ -120,54 +121,4 @@ func goldenMux() *http.ServeMux {
 	})
 
 	return mux
-}
-
-// goldenDump writes what the registry gathered, sorted.
-func goldenDump(reg *prometheus.Registry) string {
-	families, err := reg.Gather()
-	if err != nil {
-		panic(err)
-	}
-
-	var lines []string
-
-	for _, f := range families {
-		lines = append(lines, "# "+f.GetName()+" "+f.GetType().String()+" "+f.GetHelp())
-
-		for _, m := range f.GetMetric() {
-			labels := make([]string, 0, len(m.GetLabel()))
-			for _, l := range m.GetLabel() {
-				labels = append(labels, l.GetName()+"="+strconv.Quote(l.GetValue()))
-			}
-
-			sort.Strings(labels)
-
-			line := f.GetName() + "{" + strings.Join(labels, ",") + "}"
-
-			switch {
-			case m.GetCounter() != nil:
-				line += " value=" + strconv.FormatFloat(m.GetCounter().GetValue(), 'f', -1, 64)
-			case m.GetHistogram() != nil:
-				h := m.GetHistogram()
-				line += " count=" + strconv.FormatUint(h.GetSampleCount(), 10)
-
-				if !strings.Contains(f.GetName(), "duration") {
-					line += " sum=" + strconv.FormatFloat(h.GetSampleSum(), 'f', -1, 64)
-				}
-
-				bounds := make([]string, 0, len(h.GetBucket()))
-				for _, b := range h.GetBucket() {
-					bounds = append(bounds, strconv.FormatFloat(b.GetUpperBound(), 'g', -1, 64))
-				}
-
-				line += " buckets=" + strings.Join(bounds, ",")
-			}
-
-			lines = append(lines, line)
-		}
-	}
-
-	sort.Strings(lines)
-
-	return strings.Join(lines, "\n") + "\n"
 }

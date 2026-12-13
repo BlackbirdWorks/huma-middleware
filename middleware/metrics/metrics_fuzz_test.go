@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/promtest"
 )
 
 // matchedPattern says whether a mux pattern names a route: the mux gives a request the pattern "/" (or none) when no
@@ -85,7 +86,7 @@ func FuzzHandler(f *testing.F) {
 		serve(mw(routed(pattern, code, "")), req)
 
 		total := 0
-		for _, n := range counts(t, reg, reqTotal) {
+		for _, n := range promtest.Counts(t, reg, reqTotal) {
 			total += n
 		}
 

@@ -346,6 +346,7 @@ linters:
           files:
             - "!$test"
             - "!**/middleware/metrics/**"
+            - "!**/testhelpers/**"
           deny:
             - pkg: github.com/prometheus
               desc: dependency isolation, only the metrics package links the Prometheus client.
