@@ -62,19 +62,25 @@ func CountsByLabel(tb testing.TB, reg *prometheus.Registry, family, label string
 func Histogram(tb testing.TB, reg *prometheus.Registry, family string) (float64, uint64) {
 	tb.Helper()
 
+	var (
+		sums   []float64
+		counts []uint64
+	)
+
 	for _, f := range gather(tb, reg) {
-		if f.GetName() == family {
-			require.Len(tb, f.GetMetric(), 1)
+		if f.GetName() != family {
+			continue
+		}
 
-			h := f.GetMetric()[0].GetHistogram()
-
-			return h.GetSampleSum(), h.GetSampleCount()
+		for _, m := range f.GetMetric() {
+			sums = append(sums, m.GetHistogram().GetSampleSum())
+			counts = append(counts, m.GetHistogram().GetSampleCount())
 		}
 	}
 
-	require.Failf(tb, "family missing", "%s", family)
+	require.Len(tb, sums, 1, "the histogram family %q has one series", family)
 
-	return 0, 0
+	return sums[0], counts[0]
 }
 
 // Exposition dumps every family of the registry as sorted lines: a "# name TYPE help" line per family, and per series
