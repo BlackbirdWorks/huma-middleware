@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -197,6 +198,8 @@ func TestNew(t *testing.T) {
 		{name: "counter race", run: runCounterIsSafeForStreamingAdapters},
 		{name: "write deadline", run: runWriteDeadlineThroughTheCounter},
 		{name: "adapter unwrap", run: runAdapterUnwrapSeesThroughTheWrapper},
+		{name: "panic", run: runPanicIsRecorded},
+		{name: "early hints", run: runEarlyHintsAreNotTheStatus},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -482,6 +485,8 @@ func TestHandler(t *testing.T) {
 		{name: "flush errors", run: runHandlerFlushErrors},
 		{name: "hijack by capability", run: runHandlerOnlyAdvertisesHijackWhenItCan},
 		{name: "status and hijack", run: runHandlerStatusAndHijack},
+		{name: "panic", run: runHandlerPanicIsRecorded},
+		{name: "read from", run: runHandlerReadFrom},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -652,6 +657,22 @@ func runHandlerStatusAndHijack(t *testing.T) {
 			handler: func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusEarlyHints)
 				w.WriteHeader(http.StatusInternalServerError)
+			},
+			w: httptest.NewRecorder(),
+		},
+		{
+			name: "103 then 200", wantStatus: 200,
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusOK)
+			},
+			w: httptest.NewRecorder(),
+		},
+		{
+			name: "103 then a body", wantStatus: 200,
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusEarlyHints)
+				_, _ = w.Write([]byte("x"))
 			},
 			w: httptest.NewRecorder(),
 		},
@@ -833,5 +854,241 @@ func runHandlerConcurrentState(t *testing.T) {
 	require.Len(t, got.paths, 320)
 	for path, size := range got.paths {
 		assert.Equal(t, int64(len(path)), size)
+	}
+}
+
+// panicCase is a request that ends by a panic: what the handler sent before it, and the record expected.
+type panicCase struct {
+	send       func(w http.ResponseWriter)
+	name       string
+	wantSize   int64
+	wantStatus int
+}
+
+func panicCases() []panicCase {
+	return []panicCase{
+		{
+			name:       "after the response started",
+			wantStatus: http.StatusAccepted,
+			wantSize:   7,
+			send: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte("partial"))
+			},
+		},
+		{
+			name:       "after a body without a status",
+			wantStatus: http.StatusOK,
+			wantSize:   1,
+			send: func(w http.ResponseWriter) {
+				_, _ = w.Write([]byte("x"))
+			},
+		},
+		{name: "before anything was sent", wantStatus: 0, send: func(http.ResponseWriter) {}},
+	}
+}
+
+// runPanicIsRecorded checks that a panic crossing the huma middleware is not recovered, and that the one record is
+// still written, with what was sent: no status when nothing was.
+func runPanicIsRecorded(t *testing.T) {
+	t.Helper()
+
+	for _, tt := range panicCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var got []accesslog.Record
+			mw := accesslog.New(accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+				got = append(got, *r)
+			}))
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody)
+			hctx := humatest.NewContext(&huma.Operation{OperationID: "x", Path: "/x"}, req, rec)
+			assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
+				mw(hctx, func(c huma.Context) {
+					// status and body through the context, as a handler does
+					if tt.wantStatus == http.StatusAccepted {
+						c.SetStatus(tt.wantStatus)
+					}
+					if tt.wantSize > 0 {
+						_, _ = c.BodyWriter().Write(make([]byte, tt.wantSize))
+					}
+					panic(http.ErrAbortHandler)
+				})
+			})
+			require.Len(t, got, 1)
+			assert.Equal(t, tt.wantSize, got[0].Size)
+			assert.Equal(t, tt.wantStatus, got[0].Status)
+		})
+	}
+}
+
+// runHandlerPanicIsRecorded is runPanicIsRecorded for the net/http form.
+func runHandlerPanicIsRecorded(t *testing.T) {
+	t.Helper()
+
+	for _, tt := range panicCases() {
+		for _, skip := range []bool{false, true} {
+			t.Run(tt.name+"/skip="+strconv.FormatBool(skip), func(t *testing.T) {
+				t.Parallel()
+				var got []accesslog.Record
+				opts := []accesslog.Option{
+					accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+						got = append(got, *r)
+					}),
+					accesslog.WithRequestSkip(func(*http.Request) bool { return skip }),
+				}
+				h := accesslog.Handler(opts...)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					tt.send(w)
+					panic(http.ErrAbortHandler)
+				}))
+				assert.PanicsWithValue(t, http.ErrAbortHandler, func() { serve(h, "/x") })
+				if skip {
+					assert.Empty(t, got)
+
+					return
+				}
+				require.Len(t, got, 1)
+				assert.Equal(t, tt.wantStatus, got[0].Status)
+				assert.Equal(t, tt.wantSize, got[0].Size)
+			})
+		}
+	}
+}
+
+// runEarlyHintsAreNotTheStatus checks the huma form: a 103 then a final status or a body without one records the
+// status that the client got (the final one, or 200), never the 103.
+func runEarlyHintsAreNotTheStatus(t *testing.T) {
+	t.Helper()
+
+	tests := []struct {
+		send       func(c huma.Context)
+		name       string
+		wantStatus int
+	}{
+		{name: "103 then 200", wantStatus: 200, send: func(c huma.Context) {
+			c.SetStatus(http.StatusEarlyHints)
+			c.SetStatus(http.StatusOK)
+		}},
+		{name: "103 then 404", wantStatus: 404, send: func(c huma.Context) {
+			c.SetStatus(http.StatusEarlyHints)
+			c.SetStatus(http.StatusNotFound)
+		}},
+		{name: "103 then a body", wantStatus: 200, send: func(c huma.Context) {
+			c.SetStatus(http.StatusEarlyHints)
+			_, _ = c.BodyWriter().Write([]byte("x"))
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var got []accesslog.Record
+			mw := accesslog.New(accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+				got = append(got, *r)
+			}))
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody)
+			mw(humatest.NewContext(&huma.Operation{OperationID: "x", Path: "/x"}, req, rec), tt.send)
+			require.Len(t, got, 1)
+			assert.Equal(t, tt.wantStatus, got[0].Status)
+		})
+	}
+}
+
+// errCopy is what the source of a copy fails with midway.
+var errCopy = errors.New("source failed")
+
+// failingReader gives n bytes, then errCopy. It has no WriterTo, so [io.Copy] goes to the ReadFrom of the writer.
+type failingReader struct{ n int }
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if r.n == 0 {
+		return 0, errCopy
+	}
+	k := min(len(p), r.n)
+	r.n -= k
+
+	return k, nil
+}
+
+// runHandlerReadFrom serves a body copied with [io.Copy] from a source without WriterTo (so the ReadFrom of the writer
+// is used, the sendfile path) from a real server, and checks the access record: the writer of the access log must stay
+// an [io.ReaderFrom] and still record the status and the bytes.
+func runHandlerReadFrom(t *testing.T) {
+	t.Helper()
+
+	const size = 4096
+	tests := []struct {
+		serve      func(w http.ResponseWriter) (int64, error)
+		wantErr    error
+		name       string
+		method     string
+		wantSize   int64
+		wantStatus int
+	}{
+		{
+			name: "only write", method: http.MethodGet, wantStatus: http.StatusOK, wantSize: size,
+			serve: func(w http.ResponseWriter) (int64, error) {
+				return io.Copy(w, struct{ io.Reader }{bytes.NewReader(make([]byte, size))})
+			},
+		},
+		{
+			name: "after a status", method: http.MethodGet, wantStatus: http.StatusPartialContent, wantSize: size,
+			serve: func(w http.ResponseWriter) (int64, error) {
+				w.WriteHeader(http.StatusPartialContent)
+
+				return io.Copy(w, struct{ io.Reader }{bytes.NewReader(make([]byte, size))})
+			},
+		},
+		{
+			name: "fails midway", method: http.MethodGet, wantStatus: http.StatusOK, wantSize: 1000, wantErr: errCopy,
+			serve: func(w http.ResponseWriter) (int64, error) { return io.Copy(w, &failingReader{n: 1000}) },
+		},
+		{
+			name: "head", method: http.MethodHead, wantStatus: http.StatusOK, wantSize: size,
+			serve: func(w http.ResponseWriter) (int64, error) {
+				return io.Copy(w, struct{ io.Reader }{bytes.NewReader(make([]byte, size))})
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var mu sync.Mutex
+			var recs []accesslog.Record
+			type result struct {
+				err error
+				n   int64
+			}
+			done := make(chan result, 1)
+			h := accesslog.Handler(
+				accesslog.WithLogger(slog.New(slog.DiscardHandler)),
+				accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+					mu.Lock()
+					defer mu.Unlock()
+					recs = append(recs, *r)
+				}),
+			)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				n, err := tt.serve(w)
+				done <- result{n: n, err: err}
+			}))
+			srv := httptest.NewServer(h)
+			req, err := http.NewRequestWithContext(context.Background(), tt.method, srv.URL, http.NoBody)
+			require.NoError(t, err)
+			res, err := srv.Client().Do(req)
+			require.NoError(t, err)
+			_, _ = io.Copy(io.Discard, res.Body)
+			require.NoError(t, res.Body.Close())
+			srv.Close() // waits for the handler and so for the record
+
+			got := <-done
+			require.ErrorIs(t, got.err, tt.wantErr)
+			assert.Equal(t, tt.wantSize, got.n, "the copy reports what it copied")
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, recs, 1)
+			assert.Equal(t, tt.wantStatus, recs[0].Status)
+			assert.Equal(t, tt.wantSize, recs[0].Size, "the record keeps the bytes actually copied")
+		})
 	}
 }

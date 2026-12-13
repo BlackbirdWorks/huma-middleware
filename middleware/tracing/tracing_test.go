@@ -752,8 +752,9 @@ func readFromHandler(mode, file string, problems chan<- string) http.Handler {
 	})
 }
 
-// getAll serves one request on a real server and returns the status and the body once the handler has returned.
-func getAll(t *testing.T, h http.Handler, rangeHeader string) (int, []byte) {
+// getAll serves one request on a real server and returns the status, the body and the error of reading it, once the
+// handler has returned.
+func getAll(t *testing.T, h http.Handler, rangeHeader string) (int, []byte, error) {
 	t.Helper()
 
 	done := make(chan struct{}, 1)
@@ -769,12 +770,23 @@ func getAll(t *testing.T, h http.Handler, rangeHeader string) (int, []byte) {
 	}
 	resp, err := srv.Client().Do(req)
 	require.NoError(t, err)
-	body, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
+	body, readErr := io.ReadAll(resp.Body)
 	require.NoError(t, resp.Body.Close())
 	<-done
 
-	return resp.StatusCode, body
+	return resp.StatusCode, body, readErr
+}
+
+// assertReadError checks the error of reading a body: the response was cut when a panic ended it after it started.
+func assertReadError(t *testing.T, err error, cut bool) {
+	t.Helper()
+
+	if cut {
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the client sees that the response was cut")
+
+		return
+	}
+	require.NoError(t, err)
 }
 
 // assertNo500 checks that no span got status code 500.
@@ -837,7 +849,11 @@ func runHandlerKeepsReadFrom(t *testing.T) {
 				tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
 				started := make(chan bool, 1)
 				problems := make(chan string, 8)
-				status, body := getAll(t, build(readFromHandler(tt.mode, file, problems), tp, started), tt.header)
+				status, body, readErr := getAll(
+					t,
+					build(readFromHandler(tt.mode, file, problems), tp, started),
+					tt.header,
+				)
 
 				close(problems)
 				for p := range problems {
@@ -845,6 +861,7 @@ func runHandlerKeepsReadFrom(t *testing.T) {
 				}
 				assert.Equal(t, tt.wantStatus, status)
 				assert.Equal(t, tt.wantBody, body)
+				assertReadError(t, readErr, tt.mode == modePanic)
 				if tt.mode == modePanic {
 					assert.True(t, <-started, "the hook sees a started response")
 					assertNo500(t, exp)
@@ -1065,7 +1082,17 @@ func runRecoveryOutsideTracing(t *testing.T) {
 					}}, nil
 				})
 			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/p", http.NoBody))
+			serve := func() {
+				mux.ServeHTTP(
+					rec,
+					httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/p", http.NoBody),
+				)
+			}
+			if tt.late {
+				assert.PanicsWithValue(t, http.ErrAbortHandler, serve, "recovery aborts a response that started")
+			} else {
+				assert.NotPanics(t, serve)
+			}
 			assert.Equal(t, tt.wantStatus, rec.Code)
 
 			spans := exp.GetSpans()

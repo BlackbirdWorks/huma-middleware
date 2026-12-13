@@ -7,6 +7,10 @@
 // [WithHeaders]; Authorization, cookies and API key headers are redacted by default. [WithRecordFunc] replaces the
 // record entirely, for applications with an established log format.
 //
+// A request that ends by a panic (an aborted response, or a handler with no recovery in the chain) gets its record
+// too, written while the panic goes on: the status is the one that was sent, or 0 when nothing was, and the size is
+// what was written.
+//
 // The response size counts the bytes handed to the next writer. When compression runs inside this middleware that is
 // the compressed size.
 //
@@ -47,6 +51,7 @@ import (
 
 	"github.com/blackbirdworks/huma-middleware/internal/bodywriter"
 	"github.com/blackbirdworks/huma-middleware/internal/reqlog"
+	"github.com/blackbirdworks/huma-middleware/internal/startwriter"
 )
 
 // Middleware is the huma middleware signature.
@@ -222,7 +227,7 @@ func (a *accessLog) serve(hctx huma.Context, next func(huma.Context)) {
 	cfg := a.cfg
 	var reqID string
 	if cfg.requestID != "" {
-		reqID = hctx.Header(cfg.idKey)
+		reqID = reqlog.ClientID(hctx.Header(cfg.idKey))
 	}
 	ctx := hctx.Context()
 	src, _ := ctx.Value(reqlog.Key{}).(reqlog.Source)
@@ -238,35 +243,59 @@ func (a *accessLog) serve(hctx huma.Context, next func(huma.Context)) {
 		}
 	}
 
+	// The record is written when the chain ends by a panic too (an aborted response, [http.ErrAbortHandler], a
+	// handler without recovery): the request happened and the log tells how far it went. The panic is not recovered
+	// here, so it keeps its stack and goes on.
+	ended := false
+	defer func() {
+		if !ended {
+			a.finish(hctx, c, src, reqID, start, true)
+		}
+	}()
 	next(&c.wrap)
-
-	if cfg.skip == nil || !cfg.skip(hctx) {
-		if reqID == "" {
-			reqID = c.respID
-		}
-		u := hctx.URL()
-		r := &c.record
-		*r = Record{
-			hctx:       hctx,
-			Method:     hctx.Method(),
-			Path:       u.Path,
-			Host:       hctx.Host(),
-			RemoteAddr: hctx.RemoteAddr(),
-			UserAgent:  hctx.Header("User-Agent"),
-			RequestID:  reqID,
-			Duration:   max(0, cfg.clock().Sub(start)), // a clock that went backwards gives zero, not a negative time
-			Size:       c.counter.n.Load(),
-			Status:     statusOf(hctx.Status()),
-		}
-		if op := hctx.Operation(); op != nil {
-			r.Route, r.OperationID = op.Path, op.OperationID
-		}
-		a.write(ctx, src, r)
-	}
+	ended = true
+	a.finish(hctx, c, src, reqID, start, false)
 }
 
-func statusOf(s int) int {
-	if s == 0 {
+// finish writes the record of a request of the huma form, unless the skip function says no. aborted is true when the
+// chain ended by a panic.
+func (a *accessLog) finish(hctx huma.Context, c *call, src reqlog.Source, reqID string, start time.Time, aborted bool) {
+	cfg := a.cfg
+	if cfg.skip != nil && cfg.skip(hctx) {
+		return
+	}
+	if reqID == "" {
+		reqID = c.respID
+	}
+	u := hctx.URL()
+	r := &c.record
+	size := c.counter.n.Load()
+	status := hctx.Status()
+	if startwriter.Interim(status) {
+		status = 0 // an early hint is not the final status: the response is a 200 unless a final status follows
+	}
+	*r = Record{
+		hctx:       hctx,
+		Method:     hctx.Method(),
+		Path:       u.Path,
+		Host:       hctx.Host(),
+		RemoteAddr: hctx.RemoteAddr(),
+		UserAgent:  hctx.Header("User-Agent"),
+		RequestID:  reqID,
+		Duration:   max(0, cfg.clock().Sub(start)), // a clock that went backwards gives zero, not a negative time
+		Size:       size,
+		Status:     statusOf(status, aborted && size == 0),
+	}
+	if op := hctx.Operation(); op != nil {
+		r.Route, r.OperationID = op.Path, op.OperationID
+	}
+	a.write(hctx.Context(), src, r)
+}
+
+// statusOf is the status of a record: 200 when the handler set none, as net/http sends. A request that ended by a
+// panic before anything was sent (unsent) has status 0: nothing was answered.
+func statusOf(s int, unsent bool) int {
+	if s == 0 && !unsent {
 		return http.StatusOK
 	}
 

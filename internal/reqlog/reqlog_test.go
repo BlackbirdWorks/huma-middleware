@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -70,6 +72,59 @@ func TestWrapStart(t *testing.T) {
 			assert.False(t, slot.Started())
 			w.WriteHeader(http.StatusTeapot)
 			assert.True(t, slot.Started())
+		})
+	}
+}
+
+func TestClientID(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		id   string
+		want string
+	}{
+		{name: "empty", id: "", want: ""},
+		{name: "uuid", id: "123e4567-e89b-12d3-a456-426614174000", want: "123e4567-e89b-12d3-a456-426614174000"},
+		{name: "at the bound", id: strings.Repeat("a", reqlog.MaxIDLen), want: strings.Repeat("a", reqlog.MaxIDLen)},
+		{name: "above the bound", id: strings.Repeat("a", 10240), want: strings.Repeat("a", reqlog.MaxIDLen)},
+		{
+			name: "cut on a character boundary",
+			id:   strings.Repeat("a", reqlog.MaxIDLen-1) + "é" + "tail",
+			want: strings.Repeat("a", reqlog.MaxIDLen-1),
+		},
+		{name: "invalid bytes", id: strings.Repeat("\xff", 1000), want: strings.Repeat("\xff", reqlog.MaxIDLen)},
+		{
+			name: "stray continuation bytes",
+			id:   strings.Repeat("\x80", 1000),
+			want: strings.Repeat("\x80", reqlog.MaxIDLen),
+		},
+		{
+			name: "three byte character over the bound",
+			id:   strings.Repeat("a", reqlog.MaxIDLen-1) + "日" + "tail",
+			want: strings.Repeat("a", reqlog.MaxIDLen-1),
+		},
+		{
+			name: "four byte character over the bound",
+			id:   strings.Repeat("a", reqlog.MaxIDLen-2) + "😀" + "tail",
+			want: strings.Repeat("a", reqlog.MaxIDLen-2),
+		},
+		{
+			name: "character ends at the bound",
+			id:   strings.Repeat("a", reqlog.MaxIDLen-2) + "é" + "tail",
+			want: strings.Repeat("a", reqlog.MaxIDLen-2) + "é",
+		},
+		{name: "only spaces", id: strings.Repeat(" ", 300), want: strings.Repeat(" ", reqlog.MaxIDLen)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := reqlog.ClientID(tt.id)
+			assert.Equal(t, tt.want, got)
+			assert.LessOrEqual(t, len(got), reqlog.MaxIDLen)
+			if utf8.ValidString(tt.id) {
+				assert.True(t, utf8.ValidString(got))
+			}
 		})
 	}
 }

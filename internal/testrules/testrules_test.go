@@ -49,9 +49,11 @@ func repoRules() testrules.Rules {
 	}
 	names := map[string]string{
 		"middleware:TestStack":      "cross-package: the handlers stacked in front of one router",
+		"middleware:TestInterfaces": "cross-package: Flush, write deadline, ReadFrom, Hijack through each wrapper",
 		"middleware:TestLogs":       "cross-package: the request logger and the access log together, in both orders",
 		"middleware:TestCombined":   "cross-package: every middleware in one chain",
 		"middleware:TestNewContext": "cross-package: every middleware on a context made by logging.NewContext",
+		"middleware:TestAborts":     "cross-package: panic after hijack and a client that goes away, access log and recovery",
 		"middleware:TestSlots":      "cross-package: the slots of the request state of logging, one user each",
 		"middleware:TestReadme":     "cross-package: the README snippets mirror the compiled examples",
 	}

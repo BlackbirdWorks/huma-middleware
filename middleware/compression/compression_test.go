@@ -123,10 +123,10 @@ func headerCases1() []headerCase {
 		{
 			name:       "small body is not compressed",
 			reqHeaders: []string{hdrAE, allAE},
-			next:       reply(200, jsonHeaders(), `{"a":1}`),
+			next:       reply(200, jsonHeaders(), tinyJSON),
 			wantVary:   []string{varyAE},
 			wantStatus: 200,
-			wantBody:   `{"a":1}`,
+			wantBody:   tinyJSON,
 		},
 	}
 }
@@ -157,8 +157,8 @@ func headerCases2() []headerCase {
 		},
 		{
 			name: "small content-length kept", reqHeaders: []string{hdrAE, allAE},
-			next: reply(200, []string{hdrCT, ctJSON, hdrCL, "7"}, `{"a":1}`), wantCL: "7",
-			wantVary: []string{varyAE}, wantStatus: 200, wantBody: `{"a":1}`,
+			next: reply(200, []string{hdrCT, ctJSON, hdrCL, "7"}, tinyJSON), wantCL: "7",
+			wantVary: []string{varyAE}, wantStatus: 200, wantBody: tinyJSON,
 		},
 		{
 			name: "content-length dropped when compressing", reqHeaders: []string{hdrAE, encGzip},
@@ -256,6 +256,62 @@ func headerCases3() []headerCase {
 			name: "vary is appended", reqHeaders: []string{hdrAE, encGzip},
 			next:         reply(200, []string{hdrCT, ctJSON, hdrVary, origin}, big()),
 			wantEncoding: encGzip, wantVary: []string{origin, varyAE}, wantStatus: 200, wantBody: big(),
+		},
+	}
+}
+
+// tinyJSON is a body below the minimum size.
+const tinyJSON = `{"a":1}`
+
+// headerCases5 are the replies that head requests and copies of readers make.
+func headerCases5() []headerCase {
+	return []headerCase{
+		{
+			name:       "head with a body write keeps its length",
+			method:     http.MethodHead,
+			reqHeaders: []string{hdrAE, allAE},
+			next: func(ctx huma.Context) {
+				ctx.SetHeader(hdrCT, ctJSON)
+				ctx.SetHeader(hdrCL, strconv.Itoa(len(big())))
+				ctx.SetStatus(200)
+				_, _ = ctx.BodyWriter().Write([]byte(big()))
+			},
+			wantCL: strconv.Itoa(
+				len(big()),
+			),
+			wantVary:   []string{varyAE},
+			wantStatus: 200,
+			wantBody:   big(),
+			passedAsIs: true,
+		},
+		{
+			name: "copy of a reader is compressed", reqHeaders: []string{hdrAE, encGzip},
+			next: func(ctx huma.Context) {
+				ctx.SetHeader(hdrCT, ctJSON)
+				ctx.SetStatus(200)
+				_, _ = io.Copy(ctx.BodyWriter(), strings.NewReader(big()))
+			},
+			wantEncoding: encGzip, wantVary: []string{varyAE}, wantStatus: 200, wantBody: big(),
+		},
+		{
+			name: "copy of a reader drops the length it compressed", reqHeaders: []string{hdrAE, encGzip},
+			next: func(ctx huma.Context) {
+				ctx.SetHeader(hdrCT, ctJSON)
+				ctx.SetHeader(hdrCL, strconv.Itoa(len(big())))
+				ctx.SetStatus(200)
+				_, _ = io.Copy(ctx.BodyWriter(), strings.NewReader(big()))
+			},
+			wantEncoding: encGzip, wantVary: []string{varyAE}, wantStatus: 200, wantBody: big(),
+		},
+		{
+			name: "copy of a reader below the minimum keeps its length", reqHeaders: []string{hdrAE, encGzip},
+			next: func(ctx huma.Context) {
+				ctx.SetHeader(hdrCT, ctJSON)
+				ctx.SetHeader(hdrCL, "7")
+				ctx.SetStatus(200)
+				_, _ = io.Copy(ctx.BodyWriter(), strings.NewReader(tinyJSON))
+			},
+			wantCL: "7", wantVary: []string{varyAE}, wantStatus: 200, wantBody: tinyJSON, passedAsIs: true,
 		},
 	}
 }
@@ -358,7 +414,7 @@ func TestNew(t *testing.T) {
 func runHeadersAndBodies(t *testing.T) {
 	t.Helper()
 
-	tests := slices.Concat(headerCases1(), headerCases2(), headerCases3(), headerCases4())
+	tests := slices.Concat(headerCases1(), headerCases2(), headerCases3(), headerCases4(), headerCases5())
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -575,13 +631,14 @@ func runEarlyHintsAreSentAtOnce(t *testing.T) {
 
 	tests := []struct {
 		name      string
+		wantEnc   string
 		statuses  []int
 		wantCodes []int
 	}{
-		{name: "103 then 200", statuses: []int{103, 200}, wantCodes: []int{103, 200}},
-		{name: "100 then 201", statuses: []int{100, 201}, wantCodes: []int{100, 201}},
+		{name: "103 then 200", statuses: []int{103, 200}, wantCodes: []int{103, 200}, wantEnc: encGzip},
+		{name: "100 then 201", statuses: []int{100, 201}, wantCodes: []int{100, 201}, wantEnc: encGzip},
 		{name: "101 is a final status", statuses: []int{101}, wantCodes: []int{101}},
-		{name: "plain 200", statuses: []int{200}, wantCodes: []int{200}},
+		{name: "plain 200", statuses: []int{200}, wantCodes: []int{200}, wantEnc: encGzip},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -597,6 +654,14 @@ func runEarlyHintsAreSentAtOnce(t *testing.T) {
 			})
 			assert.Equal(t, tt.wantCodes, w.codes)
 			assert.NotEmpty(t, w.header.Get("Link"))
+			assert.Equal(
+				t,
+				tt.wantEnc,
+				w.header.Get(hdrCE),
+				"the final response is compressed, a 1xx is not the final one",
+			)
+			assert.Equal(t, tt.wantEnc != "", w.header.Get(hdrVary) != "", "vary goes with the coding")
+			assert.Empty(t, w.header.Get(hdrCL))
 		})
 	}
 }

@@ -429,7 +429,7 @@ func TestWithOnPanic(t *testing.T) {
 		{name: "after the response started", run: func(t *testing.T, form string) {
 			t.Helper()
 			out := scenario{value: "late", late: true}.run(t, form)
-			require.Nil(t, out.panics)
+			assert.Equal(t, http.ErrAbortHandler, out.panics, "the started response is aborted after the hook")
 			assert.Equal(t, http.StatusAccepted, out.rec.Code, "the client keeps the status that was sent")
 			assert.Equal(t, bodyPartial, out.rec.Body.String())
 			require.Len(t, out.calls, 1)
@@ -441,7 +441,8 @@ func TestWithOnPanic(t *testing.T) {
 			assert.Equal(t, http.StatusAccepted, c.recorderSet)
 			require.Len(t, out.records, 1)
 			assert.Equal(t, codes.Error, out.span.Status.Code, "the span is still an error")
-			assert.Equal(t, []string{"*recovery.PanicError"}, exceptionTypes(out.span))
+			// the SDK adds the event of the abort that crosses the span when it ends (stock SDK behaviour)
+			assert.Equal(t, []string{"*recovery.PanicError", "*errors.errorString"}, exceptionTypes(out.span))
 			for _, kv := range out.span.Attributes {
 				if string(kv.Key) == attrStatus {
 					assert.Equal(t, int64(http.StatusAccepted), kv.Value.AsInt64())

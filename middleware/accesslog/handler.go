@@ -1,8 +1,10 @@
 package accesslog
 
 import (
+	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/blackbirdworks/huma-middleware/internal/reqlog"
 	"github.com/blackbirdworks/huma-middleware/internal/respwriter"
@@ -54,27 +56,44 @@ func (a *accessLog) servePlain(w http.ResponseWriter, r *http.Request, next http
 	}
 	start := cfg.clock()
 
+	// The record is written when the chain ends by a panic too: see serve.
+	ended := false
+	defer func() {
+		if !ended {
+			a.finishPlain(ctx, src, slot, rec, reqID, start, w, r, true)
+		}
+	}()
 	next.ServeHTTP(slot.Wrap(w), r)
+	ended = true
+	a.finishPlain(ctx, src, slot, rec, reqID, start, w, r, false)
+}
 
-	if cfg.reqSkip == nil || !cfg.reqSkip(r) {
-		if reqID == "" && cfg.requestID != "" {
-			reqID = w.Header().Get(cfg.idKey)
-		}
-		*rec = Record{
-			req:        r,
-			Method:     r.Method,
-			Path:       r.URL.Path,
-			Route:      routePart(r.Pattern),
-			Host:       r.Host,
-			RemoteAddr: r.RemoteAddr,
-			UserAgent:  r.UserAgent(),
-			RequestID:  reqID,
-			Duration:   max(0, cfg.clock().Sub(start)), // a clock that went backwards gives zero, not a negative time
-			Size:       slot.Size(),
-			Status:     statusOf(slot.Status()),
-		}
-		a.write(ctx, src, rec)
+// finishPlain writes the record of a request of the net/http form, unless the skip function says no.
+func (a *accessLog) finishPlain(
+	ctx context.Context, src reqlog.Source, slot *respwriter.Slot, rec *Record, reqID string, start time.Time,
+	w http.ResponseWriter, r *http.Request, aborted bool,
+) {
+	cfg := a.cfg
+	if cfg.reqSkip != nil && cfg.reqSkip(r) {
+		return
 	}
+	if reqID == "" && cfg.requestID != "" {
+		reqID = w.Header().Get(cfg.idKey)
+	}
+	*rec = Record{
+		req:        r,
+		Method:     r.Method,
+		Path:       r.URL.Path,
+		Route:      routePart(r.Pattern),
+		Host:       r.Host,
+		RemoteAddr: r.RemoteAddr,
+		UserAgent:  r.UserAgent(),
+		RequestID:  reqID,
+		Duration:   max(0, cfg.clock().Sub(start)), // a clock that went backwards gives zero, not a negative time
+		Size:       slot.Size(),
+		Status:     statusOf(slot.Status(), aborted && slot.Size() == 0),
+	}
+	a.write(ctx, src, rec)
 }
 
 // requestIDs resolves the request ID of a plain handler: the request header; failing that the response header (an ID
@@ -85,7 +104,7 @@ func requestIDs(cfg *config, r *http.Request, w http.ResponseWriter) (string, st
 		return "", ""
 	}
 	if v := r.Header[cfg.idKey]; len(v) > 0 && v[0] != "" {
-		return v[0], ""
+		return reqlog.ClientID(v[0]), ""
 	}
 	respID := w.Header().Get(cfg.idKey)
 	if respID == "" && cfg.idGen != nil {

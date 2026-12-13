@@ -89,9 +89,11 @@ func reply(status int, headers []string, chunks ...string) func(huma.Context) {
 
 // result is a finished response: headers, status and the body as sent.
 type result struct {
-	Header     http.Header
-	Raw        []byte
-	StatusCode int
+	Header http.Header
+	Raw    []byte
+	// Informational is the 1xx statuses sent before the final one, where the writer records them.
+	Informational []int
+	StatusCode    int
 }
 
 // resultOf reads a recorded response.
