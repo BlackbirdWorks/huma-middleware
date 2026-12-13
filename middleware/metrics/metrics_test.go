@@ -1,7 +1,6 @@
 package metrics_test
 
 import (
-	"bufio"
 	"context"
 	"io"
 	"net"
@@ -18,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
 )
 
 const (
@@ -477,24 +477,18 @@ func runServer(t *testing.T) {
 				r.Pattern = "GET " + tt.path
 				tt.handle(w, r, nil)
 			}))
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httpserver.Start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				inflight.Add(1)
 				defer inflight.Done()
 
 				chain.ServeHTTP(w, r)
 			}))
-			defer srv.Close()
 
-			conn, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", srv.Listener.Addr().String())
-			require.NoError(t, err)
-
-			_, err = io.WriteString(
-				conn,
+			conn := httpserver.Raw(t,
+				srv,
 				"GET "+tt.path+" HTTP/1.1\r\nHost: "+srv.Listener.Addr().String()+"\r\nConnection: close\r\n\r\n",
 			)
-			require.NoError(t, err)
-			_, _ = io.ReadAll(bufio.NewReader(conn))
-			_ = conn.Close()
+			_, _ = io.ReadAll(conn)
 
 			inflight.Wait()
 
@@ -529,7 +523,7 @@ func runClientGone(t *testing.T) {
 		<-r.Context().Done()
 		_, _ = io.WriteString(w, strings.Repeat("x", 1<<20))
 	}))
-	srv := httptest.NewServer(chain)
+	srv := httpserver.Start(t, chain)
 
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/slow", http.NoBody)
 	require.NoError(t, err)
@@ -563,7 +557,7 @@ func TestHandler(t *testing.T) {
 		{name: "concurrent", run: runConcurrent},
 		{name: "server", run: runServer},
 		{name: "client gone", run: runClientGone},
-		{name: "relay golden", run: runGolden},
+		{name: "prefixed native histograms output", run: runGolden},
 	}
 
 	for _, tt := range tests {

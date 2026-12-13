@@ -1,13 +1,10 @@
 package middleware_test
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +18,8 @@ import (
 	"github.com/blackbirdworks/huma-middleware/middleware/accesslog"
 	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/logcapture"
 )
 
 // recordSink collects the access records of a server, safe for the server goroutines and the test.
@@ -83,7 +82,7 @@ func runAbortsPanicAfterHijack(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			var logs syncBytes
+			var logs logcapture.Buffer
 			logger := slog.New(slog.NewJSONHandler(&logs, nil))
 			sink := &recordSink{}
 			hijackFailed := make(chan error, 1)
@@ -125,16 +124,11 @@ func runAbortsPanicAfterHijack(t *testing.T) {
 			}
 			// The hijacked connection is not tracked by the server: wait for the handler chain to end.
 			done := make(chan struct{})
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httpserver.Start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(done)
 				h.ServeHTTP(w, r)
 			}))
-			defer srv.Close()
-			conn, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", srv.Listener.Addr().String())
-			require.NoError(t, err)
-			defer func() { _ = conn.Close() }()
-			_, err = io.WriteString(conn, "GET /x HTTP/1.1\r\nHost: t\r\n\r\n")
-			require.NoError(t, err)
+			conn := httpserver.Raw(t, srv, "GET /x HTTP/1.1\r\nHost: t\r\n\r\n")
 			got, err := io.ReadAll(conn)
 			require.NoError(t, err)
 			<-done
@@ -166,7 +160,7 @@ func (r *panicReader) Read(p []byte) (int, error) {
 func runAbortsPanicInReadFrom(t *testing.T) {
 	t.Helper()
 
-	var logs syncBytes
+	var logs logcapture.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
 	sink := &recordSink{}
 	h := accesslog.Handler(accesslog.WithLogger(logger), sink.option())(
@@ -174,7 +168,7 @@ func runAbortsPanicInReadFrom(t *testing.T) {
 			http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = io.Copy(w, &panicReader{n: 4096})
 			})))
-	srv := httptest.NewServer(h)
+	srv := httpserver.Start(t, h)
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, http.NoBody)
 	require.NoError(t, err)
 	res, err := srv.Client().Do(req)
@@ -187,26 +181,6 @@ func runAbortsPanicInReadFrom(t *testing.T) {
 
 	assert.Len(t, sink.all(), 1, "one access record")
 	assert.Equal(t, 1, strings.Count(logs.String(), "panic recovered"), "the panic is logged once")
-}
-
-// syncBytes is a buffer safe for the server goroutines and the test.
-type syncBytes struct {
-	buf bytes.Buffer
-	mu  sync.Mutex
-}
-
-func (b *syncBytes) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return b.buf.Write(p)
-}
-
-func (b *syncBytes) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return b.buf.String()
 }
 
 // runAbortsClientGone checks that a client that closes the connection in the middle of a response gives one access
@@ -232,8 +206,7 @@ func runAbortsClientGone(t *testing.T) {
 				total += int64(n)
 				accepted <- total
 			})))
-	srv := httptest.NewServer(h)
-	defer srv.Close()
+	srv := httpserver.Start(t, h)
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, http.NoBody)
 	require.NoError(t, err)
 	res, err := srv.Client().Do(req)
@@ -320,7 +293,7 @@ func runAbortsMetrics(t *testing.T) {
 				mw, err := metrics.Handler(reg)
 				require.NoError(t, err)
 
-				srv := httptest.NewServer(build(mw, handler))
+				srv := httpserver.Start(t, build(mw, handler))
 				req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, http.NoBody)
 				require.NoError(t, err)
 

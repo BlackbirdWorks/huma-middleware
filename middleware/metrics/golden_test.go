@@ -2,7 +2,6 @@ package metrics_test
 
 import (
 	"context"
-	_ "embed"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,26 +15,19 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/fixtures"
 )
 
-// semaphoreGolden is the exposition of the fixed requests of [goldenScenario] as the middleware of the relay server
-// (semaphore, pull request 533) produced it. It was made by running that code, unchanged, on the same scenario: the
-// file prometheus.go of the relay with the type of its middleware stubbed, and this function copied as it is, in a
-// scratch module outside both repositories, printing what it returned. Only what does not depend on the clock is in
-// it: the sums of the durations are left out.
-//
-//go:embed testdata/semaphore_golden.txt
-var semaphoreGolden string
-
-// runGolden checks that the options of the relay (the subsystem "semaphore", native histograms) make this package
-// produce, for the same requests, the names, help, types, label sets, counts, bucket bounds and size sums of the
-// relay's own middleware.
+// runGolden checks the output of a known consumer configuration: the subsystem "service" with native histograms. For
+// the fixed requests of [goldenScenario] it must produce the names, help, types, label sets, counts, bucket bounds and
+// size sums of the fixture file, which was made by a metrics middleware that this package replaces, run unchanged on
+// the same scenario. Only what does not depend on the clock is in it: the sums of the durations are left out.
 func runGolden(t *testing.T) {
 	t.Helper()
 
 	reg := prometheus.NewRegistry()
 	mw, err := metrics.Handler(reg,
-		metrics.WithSubsystem("semaphore"),
+		metrics.WithSubsystem("service"),
 		metrics.WithHistogramOpts(func(opts prometheus.HistogramOpts) prometheus.HistogramOpts {
 			opts.NativeHistogramBucketFactor = 1.1
 			opts.NativeHistogramMaxBucketNumber = 160
@@ -44,7 +36,7 @@ func runGolden(t *testing.T) {
 		}))
 	require.NoError(t, err)
 
-	assert.Equal(t, semaphoreGolden, goldenScenario(mw, reg))
+	assert.Equal(t, fixtures.String(t, "metrics/prefixed_native_histograms.txt"), goldenScenario(mw, reg))
 }
 
 const goldenHost = "example.com"
@@ -62,8 +54,8 @@ func goldenScenario(mw func(http.Handler) http.Handler, reg *prometheus.Registry
 		{http.MethodGet, goldenHost, "/items/1", 0},
 		{http.MethodGet, goldenHost, "/items/2", 0},
 		{http.MethodGet, "other.example", "/items/3", 0},
-		{http.MethodPost, goldenHost, "/v1/feature/abc/eval", 100},
-		{http.MethodPost, goldenHost, "/v1/feature/def/eval", 7},
+		{http.MethodPost, goldenHost, "/v1/records/abc/eval", 100},
+		{http.MethodPost, goldenHost, "/v1/records/def/eval", 7},
 		{http.MethodGet, goldenHost, "/files/a/b/c", 0},
 		{http.MethodGet, goldenHost, "/dir/", 0},
 		{http.MethodGet, goldenHost, "/fresh", 0},
@@ -107,7 +99,7 @@ func goldenMux() *http.ServeMux {
 	}
 
 	mux.HandleFunc("GET /items/{id}", status(http.StatusOK, "item"))
-	mux.HandleFunc("POST /v1/feature/{flagKey}/eval", status(http.StatusOK, body))
+	mux.HandleFunc("POST /v1/records/{itemKey}/eval", status(http.StatusOK, body))
 	mux.HandleFunc("GET /files/{path...}", status(http.StatusOK, body+body))
 	mux.HandleFunc("GET /dir/{$}", status(http.StatusNoContent, ""))
 	mux.HandleFunc("GET /fresh", status(http.StatusNotModified, ""))

@@ -1,9 +1,7 @@
 package respwriter_test
 
 import (
-	"bufio"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,27 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/blackbirdworks/huma-middleware/internal/respwriter"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/writers"
 )
-
-type hijackRecorder struct{ *httptest.ResponseRecorder }
-
-// readFromRecorder has ReadFrom like the writer of net/http.
-type readFromRecorder struct{ *httptest.ResponseRecorder }
-
-func (r readFromRecorder) ReadFrom(src io.Reader) (int64, error) {
-	return io.Copy(struct{ io.Writer }{r.ResponseRecorder}, src)
-}
-
-// bothRecorder can be hijacked and has ReadFrom.
-type bothRecorder struct{ readFromRecorder }
-
-func (bothRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return nil, nil, http.ErrNotSupported
-}
-
-func (hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return nil, nil, http.ErrNotSupported
-}
 
 func TestSlot_Wrap(t *testing.T) {
 	t.Parallel()
@@ -45,11 +24,19 @@ func TestSlot_Wrap(t *testing.T) {
 		wantReaderFrom bool
 	}{
 		{name: "plain writer", rw: httptest.NewRecorder()},
-		{name: "hijacker", rw: hijackRecorder{httptest.NewRecorder()}, wantHijacker: true},
-		{name: "reader from", rw: readFromRecorder{httptest.NewRecorder()}, wantReaderFrom: true},
 		{
-			name: "both", rw: bothRecorder{readFromRecorder{httptest.NewRecorder()}},
-			wantHijacker: true, wantReaderFrom: true,
+			name:         "hijacker",
+			rw:           &writers.Hijacker{ResponseRecorder: httptest.NewRecorder(), Err: http.ErrNotSupported},
+			wantHijacker: true,
+		},
+		{name: "reader from", rw: writers.ReaderFrom{ResponseRecorder: httptest.NewRecorder()}, wantReaderFrom: true},
+		{
+			name: "both",
+			rw: writers.Both{
+				Hijacker: &writers.Hijacker{ResponseRecorder: httptest.NewRecorder(), Err: http.ErrNotSupported},
+			},
+			wantHijacker:   true,
+			wantReaderFrom: true,
 		},
 	}
 	for _, tt := range tests {
@@ -107,7 +94,7 @@ func TestSlot_Status(t *testing.T) {
 			t.Parallel()
 
 			var s respwriter.Slot
-			tt.use(s.Wrap(readFromRecorder{httptest.NewRecorder()}))
+			tt.use(s.Wrap(writers.ReaderFrom{ResponseRecorder: httptest.NewRecorder()}))
 			assert.Equal(t, tt.want, s.Status())
 		})
 	}
@@ -142,7 +129,7 @@ func TestSlot_Size(t *testing.T) {
 			t.Parallel()
 
 			var s respwriter.Slot
-			w := s.Wrap(readFromRecorder{httptest.NewRecorder()})
+			w := s.Wrap(writers.ReaderFrom{ResponseRecorder: httptest.NewRecorder()})
 			for _, p := range tt.writes {
 				_, err := w.Write([]byte(p))
 				require.NoError(t, err)

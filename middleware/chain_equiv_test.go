@@ -2,7 +2,6 @@ package middleware_test
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -10,8 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -32,6 +29,8 @@ import (
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/fixtures"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/logcapture"
 )
 
 const (
@@ -115,26 +114,6 @@ func eqConfigs() []eqCfg {
 	}
 }
 
-// eqBuf is a concurrent buffer.
-type eqBuf struct {
-	b  bytes.Buffer
-	mu sync.Mutex
-}
-
-func (l *eqBuf) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	return l.b.Write(p)
-}
-
-func (l *eqBuf) String() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	return l.b.String()
-}
-
 func eqJSON(w io.Writer, lv slog.Leveler) slog.Handler {
 	return slog.NewJSONHandler(w, &slog.HandlerOptions{Level: lv, ReplaceAttr: func(g []string, a slog.Attr) slog.Attr {
 		if len(g) == 0 && a.Key == slog.TimeKey {
@@ -201,18 +180,22 @@ func eqMux(c eqCfg, lv *slog.LevelVar, tr trace.Tracer) http.Handler {
 
 // eqRun is the chain of one run and what it recorded.
 type eqRun struct {
-	log     *eqBuf
+	log     *logcapture.Buffer
 	spans   *tracetest.InMemoryExporter
 	metrics *sdkmetric.ManualReader
 	emitted *[]string
 	handler http.Handler
 }
 
-// eqChain builds the relay chain of the net/http form around the router: tracing, the request logger, the access log
-// and the recovery, with a handler outside that adds attributes before the access log and one inside that adds them
-// after the router returned.
+// eqChain builds the full server chain of the net/http form around the router: tracing, the request logger, the
+// access log and the recovery, with a handler outside that adds attributes before the access log and one inside that
+// adds them after the router returned.
 func eqChain(c eqCfg) eqRun {
-	run := eqRun{log: &eqBuf{}, spans: tracetest.NewInMemoryExporter(), metrics: sdkmetric.NewManualReader()}
+	run := eqRun{
+		log:     &logcapture.Buffer{},
+		spans:   tracetest.NewInMemoryExporter(),
+		metrics: sdkmetric.NewManualReader(),
+	}
 	lv := &slog.LevelVar{}
 	lv.Set(c.level)
 	logger := slog.New(eqJSON(run.log, lv))
@@ -410,10 +393,10 @@ var (
 	eqTP     = regexp.MustCompile(`tp="00-` + eqInput + `-[0-9a-f]+-01"`)
 )
 
-// TestChainEquiv runs a set of requests through the relay chain (tracing, request logger, access log) in
+// TestChainEquiv runs a set of requests through the full server chain (tracing, request logger, access log) in
 // the net/http form, in several configurations, and compares what the client sees, the log records, the record
 // function calls, the spans and the server metrics with what the chain gave before the allocation work of the pull
-// request (testdata/chain/*.golden): every field of every record, the span names and attributes, and the route label
+// request (fixtures chain/*.golden): every field of every record, the span names and attributes, and the route label
 // of the metrics, also for spans that are not recorded.
 func TestChainEquiv(t *testing.T) {
 	t.Parallel()
@@ -430,9 +413,7 @@ func TestChainEquiv(t *testing.T) {
 			got = eqSpanID.ReplaceAllString(got, `"span_id":"S"`)
 			got = eqStack.ReplaceAllString(got, "")
 			got = eqTP.ReplaceAllString(got, "tp=TP")
-			want, err := os.ReadFile(filepath.Join("testdata", "chain", c.name+".golden"))
-			require.NoError(t, err)
-			require.Equal(t, string(want), got)
+			require.Equal(t, fixtures.String(t, "chain/"+c.name+".golden"), got)
 		})
 	}
 }

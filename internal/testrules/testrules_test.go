@@ -54,7 +54,7 @@ func repoRules() testrules.Rules {
 		"middleware:TestCombined":   "cross-package: every middleware in one chain",
 		"middleware:TestNewContext": "cross-package: every middleware on a context made by logging.NewContext",
 		"middleware:TestAborts":     "cross-package: panic after hijack and a client that goes away, access log and recovery",
-		"middleware:TestChainEquiv": "cross-package: the relay chain, every record, span and metric as before",
+		"middleware:TestChainEquiv": "cross-package: the full server chain, every record, span and metric as before",
 		"middleware:TestSlots":      "cross-package: the slots of the request state of logging, one user each",
 		"middleware:TestReadme":     "cross-package: the README snippets mirror the compiled examples",
 	}
@@ -179,6 +179,13 @@ func symbolCases() []checkCase {
 			files: map[string]string{
 				srcName: srcNew + "\nfunc helper() {}\n", testName: passTest,
 				"i_test.go": "package p\n\nimport \"testing\"\n\n" + namedFunc("TestHelper"),
+			},
+		},
+		{
+			name: "test support needs no test per exported function",
+			files: map[string]string{
+				srcName: srcNew, testName: passTest,
+				"testhelpers/h/h.go": "package h\n\nfunc Start() {}\n",
 			},
 		},
 		{

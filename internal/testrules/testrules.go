@@ -5,7 +5,8 @@
 //   - every Test function calls t.Parallel, unless it is allow-listed as serial (with the reason);
 //   - the name of a Test function is the exported symbol it tests (TestNew, TestWithMode, TestType_Method), apart
 //     from the allow-listed names, and from the unexported helpers that an internal test file may test;
-//   - every exported function and method has a Test function of that name.
+//   - every exported function and method has a Test function of that name (not in the testhelpers tree: test support
+//     is not API).
 package testrules
 
 import (
@@ -211,6 +212,9 @@ func (p *pkg) check(rules Rules, used map[string]bool) []Violation {
 			out = append(out, listed(rules.Names, "name", p.dir+":"+tf.name, tf, whyName, used)...)
 		}
 	}
+	if isTestHelpers(p.dir) {
+		return out
+	}
 	seen := map[string]bool{}
 	for _, f := range p.funcs {
 		if seen[f] {
@@ -239,6 +243,13 @@ func (p *pkg) check(rules Rules, used map[string]bool) []Violation {
 	}
 
 	return out
+}
+
+// isTestHelpers reports whether dir is the testhelpers tree: its packages are test support, not API, so their exported
+// functions need no Test function of the same name (the helpers with logic carry tests of their own, which follow the
+// table rules like any other).
+func isTestHelpers(dir string) bool {
+	return dir == "testhelpers" || strings.HasPrefix(dir, "testhelpers/")
 }
 
 // listed is the violation why for tf, unless the allow-list has a reason for key; an entry without a reason is a

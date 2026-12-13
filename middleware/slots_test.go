@@ -1,11 +1,9 @@
 package middleware_test
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,22 +19,11 @@ import (
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/logcapture"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/writers"
 )
 
 var errHijacked = errors.New("hijack reached the server writer")
-
-// hijackRecorder is a server-like writer that can be hijacked and flushed.
-type hijackRecorder struct {
-	*httptest.ResponseRecorder
-
-	hijacked bool
-}
-
-func (h *hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	h.hijacked = true
-
-	return nil, nil, errHijacked
-}
 
 // slotChain is the plain chain with every middleware that takes a slot of the request state of logging. The records
 // of the access log are appended to recs.
@@ -240,13 +227,13 @@ func runSlotsHijackFlush(t *testing.T) {
 		fl.Flush()
 		ctlErr = http.NewResponseController(w).Flush()
 	}))
-	rec := &hijackRecorder{ResponseRecorder: httptest.NewRecorder()}
+	rec := &writers.Hijacker{ResponseRecorder: httptest.NewRecorder(), Err: errHijacked}
 	slotGet(h, rec)
 
 	assert.True(t, isHijacker)
 	assert.True(t, isFlusher)
 	require.ErrorIs(t, hijackErr, errHijacked)
-	assert.True(t, rec.hijacked)
+	assert.True(t, rec.Hijacked)
 	require.NoError(t, ctlErr)
 	assert.True(t, rec.Flushed)
 	require.Len(t, *recs, 1)
@@ -309,7 +296,7 @@ func runSlotsStacked(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			var first, second []accesslog.Record // written on this goroutine only: the handler is served by slotGet
-			var logs syncBytes
+			var logs logcapture.Buffer
 			logger := slog.New(slog.NewJSONHandler(&logs, nil))
 			sinkTo := func(dst *[]accesslog.Record) accesslog.Option {
 				return accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {

@@ -28,7 +28,7 @@ func matchedPattern(pattern string) bool {
 // which is what keeps the number of series bounded).
 func FuzzRoutePattern(f *testing.F) {
 	for _, seed := range [][2]string{
-		{"GET /v1/feature/{flagKey}/eval", "/v1/feature/secret-1/eval"},
+		{"GET /v1/records/{itemKey}/eval", "/v1/records/secret-1/eval"},
 		{"/", "/a/b"},
 		{"", "/a"},
 		{"GET /files/{path...}", "/files/x/y"},

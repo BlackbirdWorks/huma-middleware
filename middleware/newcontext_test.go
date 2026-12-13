@@ -17,6 +17,7 @@ import (
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/logcapture"
 )
 
 // mwList is a list of huma middleware.
@@ -118,8 +119,8 @@ func TestNewContext(t *testing.T) {
 	}
 }
 
-func newBufLogger() (*lockedBuffer, *slog.Logger) {
-	buf := &lockedBuffer{}
+func newBufLogger() (*logcapture.Buffer, *slog.Logger) {
+	buf := &logcapture.Buffer{}
 
 	return buf, slog.New(slog.NewJSONHandler(buf, nil))
 }
@@ -134,7 +135,7 @@ func compressMW(t *testing.T) func(huma.Context, func(huma.Context)) {
 }
 
 // serveNC sends a request whose context carries the state of logging.NewContext through h and checks the outcome.
-func serveNC(t *testing.T, h http.Handler, buf *lockedBuffer, l *slog.Logger, panics, wantAccess bool) {
+func serveNC(t *testing.T, h http.Handler, buf *logcapture.Buffer, l *slog.Logger, panics, wantAccess bool) {
 	t.Helper()
 	wantStatus := http.StatusOK
 	if panics {
@@ -149,7 +150,7 @@ func serveNC(t *testing.T, h http.Handler, buf *lockedBuffer, l *slog.Logger, pa
 	rec := httptest.NewRecorder()
 	require.NotPanics(t, func() { h.ServeHTTP(rec, req) })
 	assert.Equal(t, wantStatus, rec.Code)
-	lines := buf.lines(t)
+	lines := buf.Lines(t)
 	if wantAccess {
 		access := findMsg(lines, "request")
 		require.NotNil(t, access, "the access log writes to the logger of the context")

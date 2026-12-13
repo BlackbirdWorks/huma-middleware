@@ -302,6 +302,13 @@ linters:
               desc: No router imports in non-test code.
             - pkg: github.com/gin-gonic/gin
               desc: No router imports in non-test code.
+        "testhelpers are for tests":
+          files:
+            - "!$test"
+            - "!**/testhelpers/**"
+          deny:
+            - pkg: github.com/blackbirdworks/huma-middleware/testhelpers
+              desc: testhelpers hold test servers, fakes and fixtures; only _test.go files (and testhelpers itself) import them.
         "logging has no OTel SDK":
           files:
             - "**/middleware/logging/**"

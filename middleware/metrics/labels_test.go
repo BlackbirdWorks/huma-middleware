@@ -28,7 +28,7 @@ func TestRoutePattern(t *testing.T) {
 		{name: "method only root", pattern: "GET /", want: nested},
 		{name: "static route", pattern: "GET /" + health, want: "/" + health},
 		{name: "no method", pattern: "/" + health, want: "/" + health},
-		{name: "parameter", pattern: "POST /v1/feature/{flagKey}/eval", want: "/v1/feature/:flagKey/eval"},
+		{name: "parameter", pattern: "POST /v1/records/{itemKey}/eval", want: "/v1/records/:itemKey/eval"},
 		{name: "two parameters", pattern: "/a/{x}/b/{y}", want: "/a/:x/b/:y"},
 		{name: "rest of the path", pattern: "GET /files/{path...}", want: "/files/*"},
 		{name: "anchored path", pattern: "GET /debug/pprof/{$}", want: "/debug/pprof/"},

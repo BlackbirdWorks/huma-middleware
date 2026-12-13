@@ -28,6 +28,7 @@ import (
 
 	"github.com/blackbirdworks/huma-middleware/internal/reqlog"
 	"github.com/blackbirdworks/huma-middleware/middleware/accesslog"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
 )
 
 const (
@@ -1072,7 +1073,7 @@ func runHandlerReadFrom(t *testing.T) {
 				n, err := tt.serve(w)
 				done <- result{n: n, err: err}
 			}))
-			srv := httptest.NewServer(h)
+			srv := httpserver.Start(t, h)
 			req, err := http.NewRequestWithContext(context.Background(), tt.method, srv.URL, http.NoBody)
 			require.NoError(t, err)
 			res, err := srv.Client().Do(req)

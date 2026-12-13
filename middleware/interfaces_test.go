@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +25,7 @@ import (
 	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
 )
 
 // copyRecorder is the response writer under the middleware under test: the real writer of the server, which records
@@ -101,8 +101,8 @@ type interfaceWrapper struct {
 	name string
 }
 
-// TestInterfaces serves each net/http wrapper, and all of them stacked, from a real server and uses what semaphore's
-// streams and websockets need from the response writer: Flush, a write deadline, Hijack and ReadFrom, all through
+// TestInterfaces serves each net/http wrapper, and all of them stacked, from a real server and uses what streams
+// and websockets need from the response writer: Flush, a write deadline, Hijack and ReadFrom, all through
 // [http.ResponseController] as the handler would.
 func TestInterfaces(t *testing.T) {
 	t.Parallel()
@@ -171,12 +171,11 @@ func TestInterfaces(t *testing.T) {
 				inner := wr.wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					failed <- u.use(w)
 				}))
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				srv := httpserver.Start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					cr := &copyRecorder{ResponseWriter: w}
 					rec <- cr
 					inner.ServeHTTP(cr, r)
 				}))
-				defer srv.Close()
 				req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, http.NoBody)
 				require.NoError(t, err)
 				res, err := srv.Client().Do(req)
