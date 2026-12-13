@@ -93,8 +93,12 @@ func (a *accessLog) finishPlain(
 		if !a.wanted(ctx, src, status) {
 			return
 		}
-		e := &emission{}
-		rec, out = &e.record, &e.out
+		if cfg.emit != nil {
+			rec = new(Record) // a record function builds its own log record: no storage for one
+		} else {
+			e := &emission{}
+			rec, out = &e.record, &e.out
+		}
 	}
 	*rec = Record{
 		req:        r,
