@@ -3,7 +3,9 @@ package recovery_test
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 
@@ -61,4 +63,36 @@ func ExampleWithOnPanic() {
 	// Output:
 	// panic: something broke started: false
 	// 500
+}
+
+// ExampleHijacked tells the middleware that a handler took the connection over. The panic after the hijack writes
+// no 500 onto the connection: the middleware closes it, and the client reads its raw answer and then the end.
+func ExampleHijacked() {
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("example", "1.0.0"))
+	api.UseMiddleware(recovery.New(api, recovery.WithLogger(slog.New(slog.DiscardHandler))))
+	api.UseMiddleware(func(ctx huma.Context, _ func(huma.Context)) {
+		_, w := humago.Unwrap(ctx) // the adapter's way to the net/http writer
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			panic(err)
+		}
+		recovery.Hijacked(ctx, conn) // right after the hijack succeeded
+		_, _ = rw.WriteString("raw answer\n")
+		_ = rw.Flush()
+		panic("something broke") // writes nothing on the connection, which is closed
+	})
+	huma.Get(api, "/upgrade", func(context.Context, *struct{}) (*struct{}, error) { return &struct{}{}, nil })
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	conn, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", srv.Listener.Addr().String())
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_, _ = conn.Write([]byte("GET /upgrade HTTP/1.1\r\nHost: example\r\n\r\n"))
+	all, err := io.ReadAll(conn) // returns at the end of the connection
+	fmt.Printf("%q %v\n", all, err)
+	// Output: "raw answer\n" <nil>
 }
