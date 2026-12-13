@@ -777,6 +777,18 @@ func getAll(t *testing.T, h http.Handler, rangeHeader string) (int, []byte, erro
 	return resp.StatusCode, body, readErr
 }
 
+// assertReadError checks the error of reading a body: the response was cut when a panic ended it after it started.
+func assertReadError(t *testing.T, err error, cut bool) {
+	t.Helper()
+
+	if cut {
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF, "the client sees that the response was cut")
+
+		return
+	}
+	require.NoError(t, err)
+}
+
 // assertNo500 checks that no span got status code 500.
 func assertNo500(t *testing.T, exp *tracetest.InMemoryExporter) {
 	t.Helper()
@@ -837,7 +849,11 @@ func runHandlerKeepsReadFrom(t *testing.T) {
 				tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
 				started := make(chan bool, 1)
 				problems := make(chan string, 8)
-				status, body, readErr := getAll(t, build(readFromHandler(tt.mode, file, problems), tp, started), tt.header)
+				status, body, readErr := getAll(
+					t,
+					build(readFromHandler(tt.mode, file, problems), tp, started),
+					tt.header,
+				)
 
 				close(problems)
 				for p := range problems {
@@ -845,11 +861,7 @@ func runHandlerKeepsReadFrom(t *testing.T) {
 				}
 				assert.Equal(t, tt.wantStatus, status)
 				assert.Equal(t, tt.wantBody, body)
-				if tt.mode == modePanic {
-					assert.ErrorIs(t, readErr, io.ErrUnexpectedEOF, "the client sees that the response was cut")
-				} else {
-					assert.NoError(t, readErr)
-				}
+				assertReadError(t, readErr, tt.mode == modePanic)
 				if tt.mode == modePanic {
 					assert.True(t, <-started, "the hook sees a started response")
 					assertNo500(t, exp)
@@ -1071,7 +1083,10 @@ func runRecoveryOutsideTracing(t *testing.T) {
 				})
 			rec := httptest.NewRecorder()
 			serve := func() {
-				mux.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/p", http.NoBody))
+				mux.ServeHTTP(
+					rec,
+					httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/p", http.NoBody),
+				)
 			}
 			if tt.late {
 				assert.PanicsWithValue(t, http.ErrAbortHandler, serve, "recovery aborts a response that started")

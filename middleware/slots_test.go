@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -76,6 +77,7 @@ func TestSlots(t *testing.T) {
 		{name: "access log outside logging", run: runSlotsAccessLogOutside},
 		{name: "context replaced inside the chain", run: runSlotsContextReplaced},
 		{name: "panic after the response started", run: runSlotsPanicStarted},
+		{name: "stacked access logs and recoveries", run: runSlotsStacked},
 		{name: "panic before the response started", run: runSlotsPanicNotStarted},
 		{name: "hijack and flush reach the server writer", run: runSlotsHijackFlush},
 		{name: "goroutines log while the access log ends", run: runSlotsFanOut},
@@ -271,4 +273,72 @@ func runSlotsFanOut(t *testing.T) {
 
 	require.Len(t, *recs, 1)
 	assert.Equal(t, http.StatusOK, (*recs)[0].Status)
+}
+
+// runSlotsStacked puts two access logs and two recoveries under one logging: each slot is handed out once, the second
+// claimant of each kind gets storage of its own (never nil), and every layer works on its own state: both access logs
+// write one record with the same status, and a panic is logged by the inner recovery only (the abort it raises passes
+// through the outer one unlogged).
+func runSlotsStacked(t *testing.T) {
+	t.Helper()
+
+	tests := []struct {
+		next       http.HandlerFunc
+		name       string
+		wantStatus int
+		wantPanic  bool
+		wantLogs   int
+	}{
+		{name: "plain", wantStatus: http.StatusOK, next: func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		}},
+		{
+			name: "panic before a response", wantStatus: http.StatusInternalServerError, wantLogs: 1,
+			next: func(http.ResponseWriter, *http.Request) { panic("early") },
+		},
+		{
+			name: "panic after a response started", wantStatus: http.StatusAccepted, wantPanic: true,
+			wantLogs: 1, next: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte("partial"))
+				panic("late")
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var first, second []accesslog.Record // written on this goroutine only: the handler is served by slotGet
+			var logs syncBytes
+			logger := slog.New(slog.NewJSONHandler(&logs, nil))
+			sinkTo := func(dst *[]accesslog.Record) accesslog.Option {
+				return accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+					*dst = append(*dst, *r)
+				})
+			}
+			h := logging.Handler(
+				accesslog.Handler(sinkTo(&first))(accesslog.Handler(sinkTo(&second))(
+					recovery.Handler(
+						recovery.WithLogger(logger),
+					)(
+						recovery.Handler(recovery.WithLogger(logger))(tt.next),
+					),
+				)),
+				logging.WithLogger(logger))
+			rec := httptest.NewRecorder()
+			run := func() { slotGet(h, rec) }
+			if tt.wantPanic {
+				assert.PanicsWithValue(t, http.ErrAbortHandler, run)
+			} else {
+				assert.NotPanics(t, run)
+			}
+			require.Len(t, first, 1)
+			require.Len(t, second, 1)
+			assert.Equal(t, tt.wantStatus, first[0].Status)
+			assert.Equal(t, first[0].Status, second[0].Status)
+			assert.Equal(t, first[0].Size, second[0].Size)
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			assert.Equal(t, tt.wantLogs, strings.Count(logs.String(), "panic recovered"))
+		})
+	}
 }

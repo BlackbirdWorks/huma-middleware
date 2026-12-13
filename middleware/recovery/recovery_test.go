@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -292,7 +291,12 @@ func runRecoveredResponses(t *testing.T) {
 
 				rec, p := get(h, tt.path)
 				if tt.wantAbort {
-					assert.Equal(t, http.ErrAbortHandler, p, "a started response is aborted, so that the client sees the cut")
+					assert.Equal(
+						t,
+						http.ErrAbortHandler,
+						p,
+						"a started response is aborted, so that the client sees the cut",
+					)
 				} else {
 					require.Nil(t, p, "the panic is recovered")
 				}
@@ -777,7 +781,10 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 			},
 		},
 		{
-			name: "a hijack starts the response: no 500 is written over it", wantStatus: 0, hijackable: true, wantAbort: true,
+			name:       "a hijack starts the response: no 500 is written over it",
+			wantStatus: 0,
+			hijackable: true,
+			wantAbort:  true,
 			next: func(w http.ResponseWriter, _ *http.Request) {
 				h, ok := w.(http.Hijacker)
 				if assert.True(t, ok, "a direct assertion works when the writer is a hijacker") {
@@ -968,6 +975,43 @@ func (a *asyncStreamerCtx) StreamBody(fn func(io.Writer)) {
 	a.done.Go(func() { fn(a.sink) })
 }
 
+// abortChain is the access log (emit) outside recovery around a handler that panics: after it flushed the start of a
+// response, or before anything was written when early is true.
+func abortChain(t *testing.T, viaHuma, early bool, logger *slog.Logger, emit accesslog.Option) http.Handler {
+	t.Helper()
+
+	if !viaHuma {
+		return accesslog.Handler(emit)(recovery.Handler(recovery.WithLogger(logger))(
+			http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if early {
+					panic(valBoom)
+				}
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(bodyPartial))
+				assert.NoError(t, http.NewResponseController(w).Flush())
+				panic(valBoom)
+			})))
+	}
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("t", "1"))
+	api.UseMiddleware(accesslog.New(emit), recovery.New(api, recovery.WithLogger(logger)))
+	huma.Register(api, huma.Operation{OperationID: "x", Method: http.MethodGet, Path: "/x"},
+		func(context.Context, *empty) (*huma.StreamResponse, error) {
+			return &huma.StreamResponse{Body: func(ctx huma.Context) {
+				ctx.SetHeader("Content-Type", "text/plain")
+				ctx.SetStatus(http.StatusAccepted)
+				_, _ = ctx.BodyWriter().Write([]byte(bodyPartial))
+				if f, ok := ctx.BodyWriter().(http.Flusher); assert.True(t, ok) {
+					f.Flush()
+				}
+				panic(valBoom)
+			}}, nil
+		})
+
+	return mux
+}
+
 // runHandlerAbortOnARealServer checks, over a real connection, that a panic after the response started cuts the
 // response the way net/http does for a panic: the client sees an error (an unexpected EOF on HTTP/1.1, a reset stream
 // on HTTP/2) and not a body that looks complete, the panic is logged once, net/http logs nothing more, and the access
@@ -995,43 +1039,9 @@ func runHandlerAbortOnARealServer(t *testing.T) {
 			emit := accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
 				records <- *r
 			})
-			start := func(w http.ResponseWriter, flush func()) {
-				if tt.early {
-					panic(valBoom)
-				}
-				w.Header().Set("Content-Type", "text/plain")
-				w.WriteHeader(http.StatusAccepted)
-				_, _ = w.Write([]byte(bodyPartial))
-				flush()
-				panic(valBoom)
-			}
-			var h http.Handler
-			if tt.huma {
-				mux := http.NewServeMux()
-				api := humago.New(mux, huma.DefaultConfig("t", "1"))
-				api.UseMiddleware(accesslog.New(emit), recovery.New(api, recovery.WithLogger(logger)))
-				huma.Register(api, huma.Operation{OperationID: "x", Method: http.MethodGet, Path: "/x"},
-					func(context.Context, *empty) (*huma.StreamResponse, error) {
-						return &huma.StreamResponse{Body: func(ctx huma.Context) {
-							ctx.SetHeader("Content-Type", "text/plain")
-							ctx.SetStatus(http.StatusAccepted)
-							_, _ = ctx.BodyWriter().Write([]byte(bodyPartial))
-							if f, ok := ctx.BodyWriter().(http.Flusher); assert.True(t, ok) {
-								f.Flush()
-							}
-							panic(valBoom)
-						}}, nil
-					})
-				h = mux
-			} else {
-				h = accesslog.Handler(emit)(recovery.Handler(recovery.WithLogger(logger))(
-					http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-						start(w, func() { assert.NoError(t, http.NewResponseController(w).Flush()) })
-					})))
-			}
 			var serverLog syncBuffer
-			srv := httptest.NewUnstartedServer(h)
-			srv.Config.ErrorLog = log.New(&serverLog, "", 0)
+			srv := httptest.NewUnstartedServer(abortChain(t, tt.huma, tt.early, logger, emit))
+			srv.Config.ErrorLog = slog.NewLogLogger(slog.NewTextHandler(&serverLog, nil), slog.LevelError)
 			srv.EnableHTTP2 = tt.http2
 			if tt.http2 {
 				srv.StartTLS()
@@ -1043,20 +1053,19 @@ func runHandlerAbortOnARealServer(t *testing.T) {
 			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/x", http.NoBody)
 			require.NoError(t, err)
 			resp, err := srv.Client().Do(req)
+			require.NoError(t, err)
 			if tt.early {
-				require.NoError(t, err)
 				assert.Equal(t, http.StatusInternalServerError, resp.StatusCode, "nothing was sent: the 500 is written")
 				_, err = io.ReadAll(resp.Body)
 				require.NoError(t, err)
 				require.NoError(t, resp.Body.Close())
 			} else {
-				require.NoError(t, err)
 				assert.Equal(t, http.StatusAccepted, resp.StatusCode)
 				body, readErr := io.ReadAll(resp.Body)
 				require.NoError(t, resp.Body.Close())
 				require.Error(t, readErr, "the client sees the cut, not a clean end")
 				if !tt.http2 {
-					assert.ErrorIs(t, readErr, io.ErrUnexpectedEOF)
+					require.ErrorIs(t, readErr, io.ErrUnexpectedEOF)
 				}
 				assert.Equal(t, bodyPartial, string(body))
 			}

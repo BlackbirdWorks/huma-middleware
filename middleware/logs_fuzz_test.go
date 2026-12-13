@@ -69,48 +69,82 @@ func FuzzLogs(f *testing.F) {
 		"%zz",
 		"\xc3\x28",
 		"\x1b[31m",
-		strings.Repeat("A", 10240),
-		strings.Repeat("1,", 5000),
+		strings.Repeat("A", 1024),
+		strings.Repeat("1,", 500),
 		"00-"+strings.Repeat("0", 32),
 		byte(2),
 	)
+	// A long ID in every combination of output format and form.
+	for mode := range byte(4) {
+		f.Add("GET", "/long", "", "ua", "", strings.Repeat("\u00e9", 400), "", "", mode)
+		f.Add("GET", "/long", "", "ua", "", strings.Repeat("a", 300), "", "", mode)
+	}
 	f.Add("G E T", "", "", "", "", `{"level":"INFO","msg":"request"}`+"\n", "", "", byte(3))
+	// The chains are built once for the target and the buffer is reset for each input: the fuzz function of a worker
+	// runs one input at a time, so the shared buffer is never written by two.
+	var buf bytes.Buffer
+	chains := [2]fuzzChain{newFuzzChain(&buf, false), newFuzzChain(&buf, true)}
 	f.Fuzz(func(t *testing.T, method, path, query, ua, referer, id, xff, traceparent string, mode byte) {
-		if len(method)+len(path)+len(query)+len(ua)+len(referer)+len(id)+len(xff)+len(traceparent) > 1<<16 {
+		if len(method)+len(path)+len(query)+len(ua)+len(referer)+len(id)+len(xff)+len(traceparent) > maxFuzzInput {
 			t.Skip()
 		}
-		var buf bytes.Buffer
+		buf.Reset()
 		jsonOut := mode&1 == 0
-		var h slog.Handler = slog.NewTextHandler(&buf, nil)
+		chain := chains[0]
 		if jsonOut {
-			h = slog.NewJSONHandler(&buf, nil)
+			chain = chains[1]
 		}
-		logger := slog.New(h)
 		req := fuzzRequest(method, path, query, ua, referer, id, xff, traceparent)
 		rec := httptest.NewRecorder()
-		acc := []accesslog.Option{
-			accesslog.WithLogger(logger), accesslog.WithRequestIDGenerator(func() string { return "generated" }),
-			accesslog.WithHeaders("Referer", "X-Forwarded-For"),
-		}
-		logOpts := []logging.Option{logging.WithLogger(logger)}
 		if mode&2 == 0 {
-			next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				logging.FromContext(r.Context()).InfoContext(r.Context(), "handler")
-				_, _ = w.Write([]byte("ok"))
-			})
-			logging.Handler(accesslog.Handler(acc...)(next), logOpts...).ServeHTTP(rec, req)
+			chain.plain.ServeHTTP(rec, req)
 		} else {
 			op := &huma.Operation{OperationID: "op", Path: "/x"}
 			ctx := humatest.NewContext(op, req, rec)
-			logging.New(logOpts...)(ctx, func(c huma.Context) {
-				accesslog.New(acc...)(c, func(c huma.Context) {
+			chain.huma(ctx, func(huma.Context) {})
+		}
+		checkLogs(t, buf.String(), rec.Header(), jsonOut, path, id)
+	})
+}
+
+// maxFuzzInput bounds the bytes of one input: the properties do not depend on more, and big inputs make an execution
+// slow.
+const maxFuzzInput = 1 << 12
+
+// fuzzChain is logging and the access log in both forms, writing to one buffer.
+type fuzzChain struct {
+	plain http.Handler
+	huma  func(huma.Context, func(huma.Context))
+}
+
+func newFuzzChain(buf *bytes.Buffer, jsonOut bool) fuzzChain {
+	var h slog.Handler = slog.NewTextHandler(buf, nil)
+	if jsonOut {
+		h = slog.NewJSONHandler(buf, nil)
+	}
+	logger := slog.New(h)
+	acc := []accesslog.Option{
+		accesslog.WithLogger(logger), accesslog.WithRequestIDGenerator(func() string { return "generated" }),
+		accesslog.WithHeaders("Referer", "X-Forwarded-For"),
+	}
+	logOpts := []logging.Option{logging.WithLogger(logger)}
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		logging.FromContext(r.Context()).InfoContext(r.Context(), "handler")
+		_, _ = w.Write([]byte("ok"))
+	})
+	logMW, accMW := logging.New(logOpts...), accesslog.New(acc...)
+
+	return fuzzChain{
+		plain: logging.Handler(accesslog.Handler(acc...)(next), logOpts...),
+		huma: func(ctx huma.Context, _ func(huma.Context)) {
+			logMW(ctx, func(c huma.Context) {
+				accMW(c, func(c huma.Context) {
 					logging.FromContext(c.Context()).InfoContext(c.Context(), "handler")
 					_, _ = c.BodyWriter().Write([]byte("ok"))
 				})
 			})
-		}
-		checkLogs(t, buf.String(), rec.Header(), jsonOut, path, id)
-	})
+		},
+	}
 }
 
 // checkLogs asserts what the access log promises about the output of one request: the handler record and exactly
@@ -137,6 +171,13 @@ func checkLogs(t *testing.T, out string, header http.Header, jsonOut bool, path,
 		}
 		m := map[string]any{}
 		require.NoError(t, json.Unmarshal([]byte(l), &m), "one JSON object per line: %q", l)
+		rid, _ := m["request_id"].(string)
+		if utf8.ValidString(id) {
+			assert.LessOrEqual(t, len(rid), maxFuzzID, "request ID is bounded in every record")
+		} else {
+			// An invalid byte is logged as U+FFFD, 3 bytes.
+			assert.LessOrEqual(t, len(rid), 3*maxFuzzID, "request ID is bounded in every record")
+		}
 		if m["msg"] != "request" {
 			continue
 		}
@@ -144,9 +185,6 @@ func checkLogs(t *testing.T, out string, header http.Header, jsonOut bool, path,
 		if utf8.ValidString(path) {
 			assert.Equal(t, path, m["path"])
 		}
-		rid, _ := m["request_id"].(string)
-		// An invalid byte is logged as U+FFFD, 3 bytes.
-		assert.LessOrEqual(t, len(rid), 3*maxFuzzID, "request ID is bounded")
 		if id != "" && len(id) <= maxFuzzID && utf8.ValidString(id) {
 			assert.Equal(t, id, rid)
 		}

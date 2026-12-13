@@ -198,6 +198,7 @@ func TestNew(t *testing.T) {
 		{name: "write deadline", run: runWriteDeadlineThroughTheCounter},
 		{name: "adapter unwrap", run: runAdapterUnwrapSeesThroughTheWrapper},
 		{name: "panic", run: runPanicIsRecorded},
+		{name: "early hints", run: runEarlyHintsAreNotTheStatus},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -658,6 +659,22 @@ func runHandlerStatusAndHijack(t *testing.T) {
 			w: httptest.NewRecorder(),
 		},
 		{
+			name: "103 then 200", wantStatus: 200,
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusEarlyHints)
+				w.WriteHeader(http.StatusOK)
+			},
+			w: httptest.NewRecorder(),
+		},
+		{
+			name: "103 then a body", wantStatus: 200,
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusEarlyHints)
+				_, _ = w.Write([]byte("x"))
+			},
+			w: httptest.NewRecorder(),
+		},
+		{
 			name: "101 is final", wantStatus: 101,
 			handler: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusSwitchingProtocols) },
 			w:       httptest.NewRecorder(),
@@ -840,21 +857,31 @@ func runHandlerConcurrentState(t *testing.T) {
 
 // panicCase is a request that ends by a panic: what the handler sent before it, and the record expected.
 type panicCase struct {
-	name       string
 	send       func(w http.ResponseWriter)
-	wantStatus int
+	name       string
 	wantSize   int64
+	wantStatus int
 }
 
 func panicCases() []panicCase {
 	return []panicCase{
-		{name: "after the response started", wantStatus: http.StatusAccepted, wantSize: 7, send: func(w http.ResponseWriter) {
-			w.WriteHeader(http.StatusAccepted)
-			_, _ = w.Write([]byte("partial"))
-		}},
-		{name: "after a body without a status", wantStatus: http.StatusOK, wantSize: 1, send: func(w http.ResponseWriter) {
-			_, _ = w.Write([]byte("x"))
-		}},
+		{
+			name:       "after the response started",
+			wantStatus: http.StatusAccepted,
+			wantSize:   7,
+			send: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte("partial"))
+			},
+		},
+		{
+			name:       "after a body without a status",
+			wantStatus: http.StatusOK,
+			wantSize:   1,
+			send: func(w http.ResponseWriter) {
+				_, _ = w.Write([]byte("x"))
+			},
+		},
 		{name: "before anything was sent", wantStatus: 0, send: func(http.ResponseWriter) {}},
 	}
 }
@@ -923,5 +950,44 @@ func runHandlerPanicIsRecorded(t *testing.T) {
 				assert.Equal(t, tt.wantSize, got[0].Size)
 			})
 		}
+	}
+}
+
+// runEarlyHintsAreNotTheStatus checks the huma form: a 103 then a final status or a body without one records the
+// status that the client got (the final one, or 200), never the 103.
+func runEarlyHintsAreNotTheStatus(t *testing.T) {
+	t.Helper()
+
+	tests := []struct {
+		send       func(c huma.Context)
+		name       string
+		wantStatus int
+	}{
+		{name: "103 then 200", wantStatus: 200, send: func(c huma.Context) {
+			c.SetStatus(http.StatusEarlyHints)
+			c.SetStatus(http.StatusOK)
+		}},
+		{name: "103 then 404", wantStatus: 404, send: func(c huma.Context) {
+			c.SetStatus(http.StatusEarlyHints)
+			c.SetStatus(http.StatusNotFound)
+		}},
+		{name: "103 then a body", wantStatus: 200, send: func(c huma.Context) {
+			c.SetStatus(http.StatusEarlyHints)
+			_, _ = c.BodyWriter().Write([]byte("x"))
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var got []accesslog.Record
+			mw := accesslog.New(accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+				got = append(got, *r)
+			}))
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody)
+			mw(humatest.NewContext(&huma.Operation{OperationID: "x", Path: "/x"}, req, rec), tt.send)
+			require.Len(t, got, 1)
+			assert.Equal(t, tt.wantStatus, got[0].Status)
+		})
 	}
 }

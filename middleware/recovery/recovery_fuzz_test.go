@@ -70,6 +70,8 @@ func FuzzHandler(f *testing.F) {
 	f.Add(byte(5), "k", byte(2), false, false)
 	f.Add(byte(6), "wrapped", byte(8), true, false)
 	f.Add(byte(7), "", byte(8), false, false)
+	f.Add(byte(7), "", byte(8), true, true)
+	f.Add(byte(6), "wrapped", byte(8), false, true)
 	f.Fuzz(func(t *testing.T, kind byte, s string, runes byte, partial, viaHuma bool) {
 		if len(s) > 1<<14 {
 			t.Skip()

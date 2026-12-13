@@ -51,6 +51,7 @@ import (
 
 	"github.com/blackbirdworks/huma-middleware/internal/bodywriter"
 	"github.com/blackbirdworks/huma-middleware/internal/reqlog"
+	"github.com/blackbirdworks/huma-middleware/internal/startwriter"
 )
 
 // Middleware is the huma middleware signature.
@@ -269,6 +270,10 @@ func (a *accessLog) finish(hctx huma.Context, c *call, src reqlog.Source, reqID 
 	u := hctx.URL()
 	r := &c.record
 	size := c.counter.n.Load()
+	status := hctx.Status()
+	if startwriter.Interim(status) {
+		status = 0 // an early hint is not the final status: the response is a 200 unless a final status follows
+	}
 	*r = Record{
 		hctx:       hctx,
 		Method:     hctx.Method(),
@@ -279,7 +284,7 @@ func (a *accessLog) finish(hctx huma.Context, c *call, src reqlog.Source, reqID 
 		RequestID:  reqID,
 		Duration:   max(0, cfg.clock().Sub(start)), // a clock that went backwards gives zero, not a negative time
 		Size:       size,
-		Status:     statusOf(hctx.Status(), aborted && size == 0),
+		Status:     statusOf(status, aborted && size == 0),
 	}
 	if op := hctx.Operation(); op != nil {
 		r.Route, r.OperationID = op.Path, op.OperationID

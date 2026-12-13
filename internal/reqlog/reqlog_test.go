@@ -94,7 +94,11 @@ func TestClientID(t *testing.T) {
 			want: strings.Repeat("a", reqlog.MaxIDLen-1),
 		},
 		{name: "invalid bytes", id: strings.Repeat("\xff", 1000), want: strings.Repeat("\xff", reqlog.MaxIDLen)},
-		{name: "stray continuation bytes", id: strings.Repeat("\x80", 1000), want: strings.Repeat("\x80", reqlog.MaxIDLen)},
+		{
+			name: "stray continuation bytes",
+			id:   strings.Repeat("\x80", 1000),
+			want: strings.Repeat("\x80", reqlog.MaxIDLen),
+		},
 		{
 			name: "three byte character over the bound",
 			id:   strings.Repeat("a", reqlog.MaxIDLen-1) + "日" + "tail",
