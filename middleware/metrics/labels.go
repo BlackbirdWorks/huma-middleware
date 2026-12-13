@@ -12,7 +12,7 @@ import (
 )
 
 // RoutePattern returns the route that served the request, in the form of the labels of the metrics: the path
-// template with its parameters written ":name" ("/v1/feature/:flagKey/eval"), or the path of the request when no
+// template with its parameters written ":name" ("/items/:id"), or the path of the request when no
 // route matched (the mux answers it with the pattern "/").
 func RoutePattern(r *http.Request) string {
 	if namesPath(r.Pattern) {

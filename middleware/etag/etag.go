@@ -138,7 +138,9 @@ func (c *validatorContext) WithContext(ctx context.Context) huma.Context {
 }
 
 // Validator is the middleware of an operation whose handler knows the tag of its answer before it builds it (see
-// [Revalidate]): the answer is not buffered nor hashed, and the tag is sent with a 200 or a 304 only.
+// [Revalidate]): the answer is not buffered nor hashed, and the tag is sent with a 200 or a 304 only. It looks at no
+// method and no header of the request itself: the handler decides through [Revalidate] (which reads If-None-Match),
+// the middleware only decides what the answer carries (the ETag header for a 200 or a 304, no body for a 304).
 func Validator() Middleware {
 	return func(ctx huma.Context, next func(huma.Context)) { Serve(ctx.Context(), ctx, next) }
 }

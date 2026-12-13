@@ -63,7 +63,8 @@ type request struct {
 
 // Handler returns the metrics middleware for a plain [http.Handler] and registers its collectors with reg. It fails
 // for a nil registerer and when a collector is already registered (the metrics are registered once: share the
-// returned middleware between the servers of a process).
+// returned middleware between the servers of a process). The label values that the client chooses are bounded: 64 for
+// the host and for the path of an unrouted request, then "other"; see the package documentation.
 func Handler(reg prometheus.Registerer, opts ...Option) (Middleware, error) {
 	cfg := newConfig(opts)
 	if reg == nil {
