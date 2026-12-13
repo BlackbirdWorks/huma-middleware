@@ -1,9 +1,12 @@
 package cleanpath_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -120,6 +123,54 @@ func FuzzClean(f *testing.F) {
 	})
 }
 
+// FuzzRedirect drives the real handler with arbitrary request targets, the way a server hands them over: a Location
+// never leaves the origin (net/url and the WHATWG reference agree), the next handler never sees a raw backslash in the
+// request target, cleaning is idempotent, a clean path is never redirected, and nothing panics.
+func FuzzRedirect(f *testing.F) {
+	for _, s := range []string{
+		`/\evil.example`, `/\evil.example/`, `/\/evil.example`, "/%5Cevil.example", "/%5cevil.example/", "//evil.example",
+		"///evil.example", "/%2Fevil.example", "/%2f%2fevil.example", "/.//evil.example", `/./\evil.example`,
+		"/a/..//evil.example", `/a/../\evil.example`, `/\\evil.example`, `/\t/evil.example`, "/%09/evil.example",
+		"/@evil.example", "/evil.example%2F..", `/\evil.example?next=//evil.example`, "/a/b", "/a/b/", "/a//b?x=%2F",
+		"http://evil.example/a/../b",
+	} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, raw string) {
+		u, err := url.ParseRequestURI(raw)
+		if err != nil || u.Path == "*" || u.Opaque != "" {
+			t.Skip()
+		}
+		for _, ts := range []cleanpath.TrailingSlash{cleanpath.KeepSlash, cleanpath.StripSlash, cleanpath.AddSlash} {
+			p := u.EscapedPath()
+			once := cleanpath.Clean(p, ts)
+			assert.Equal(t, once, cleanpath.Clean(once, ts), "idempotent")
+			for _, mode := range []cleanpath.Mode{cleanpath.Redirect, cleanpath.Rewrite, cleanpath.Reject} {
+				var seenURI string
+				called := false
+				h := cleanpath.Handler(cleanpath.WithMode(mode), cleanpath.WithTrailingSlash(ts))(
+					http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { called, seenURI = true, r.RequestURI }))
+				req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", http.NoBody)
+				c := *u
+				req.URL, req.RequestURI = &c, raw
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if loc := rec.Header().Get("Location"); loc != "" {
+					assert.True(t, staysOnOrigin(t, loc), loc)
+					assert.False(t, called)
+				}
+				if called {
+					pathPart, _, _ := strings.Cut(seenURI, "?")
+					assert.NotContains(t, pathPart, `\`, "the next handler sees no raw backslash")
+				}
+				if once == p && !strings.Contains(raw, `\`) {
+					assert.True(t, called, "a clean path is never redirected, rewritten or rejected")
+				}
+			}
+		}
+	})
+}
+
 // TestHandler covers cleaning, the real routers behind it and what the rewritten copy gives back.
 func TestHandler(t *testing.T) {
 	t.Parallel()
@@ -131,6 +182,8 @@ func TestHandler(t *testing.T) {
 		{name: "rewrite", run: runRewriteKeepSlash},
 		{name: "empty and relative", run: runEmptyAndRelativePaths},
 		{name: "real routers", run: runInFrontOfRealRouters},
+		{name: "over the wire", run: runOverTheWire},
+		{name: "raw backslash target", run: runRawBackslashTarget},
 		{name: "multipart and pattern given back", run: runRewriteGivesBackWhatItsCopyLearned},
 	}
 	for _, tt := range tests {
@@ -461,11 +514,11 @@ func openRedirectCases() []redirectCase {
 			wantLocation: pathEvil,
 		},
 		{
-			name:       "backslash host",
-			method:     http.MethodGet,
-			target:     "/\\evil.example",
-			wantCode:   http.StatusOK,
-			wantCalled: true,
+			name:         "backslash host",
+			method:       http.MethodGet,
+			target:       "/\\evil.example",
+			wantCode:     http.StatusMovedPermanently,
+			wantLocation: "/%5Cevil.example",
 		},
 		{
 			name:         "encoded backslash host",
@@ -517,11 +570,11 @@ func openRedirectCases() []redirectCase {
 			wantLocation: "/evil.example?next=//other",
 		},
 		{
-			name:       "backslash host with query",
-			method:     http.MethodGet,
-			target:     "/\\evil.example?x=1",
-			wantCode:   http.StatusOK,
-			wantCalled: true,
+			name:         "backslash host with query",
+			method:       http.MethodGet,
+			target:       "/\\evil.example?x=1",
+			wantCode:     http.StatusMovedPermanently,
+			wantLocation: "/%5Cevil.example?x=1",
 		},
 	}
 }
@@ -894,6 +947,212 @@ func TestClean(t *testing.T) {
 					assert.Equal(t, served, got, "the same as the middleware")
 				}
 			}
+		})
+	}
+}
+
+// wireResult is what a client that does not follow redirects sees, and what the next handler saw.
+type wireResult struct {
+	location string // the Location header
+	seen     string // escaped path and request target the next handler saw, "" when it was not called
+	status   int
+}
+
+// overTheWire writes the request target to a real server as it is, so that no client normalises it, and reads the
+// answer. The handler is the middleware in front of a handler that records what it was given.
+func overTheWire(t *testing.T, target string, front func(http.Handler) http.Handler) wireResult {
+	t.Helper()
+	var seen string
+	srv := httptest.NewServer(front(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.URL.EscapedPath() + "|" + r.RequestURI
+		w.WriteHeader(http.StatusNoContent)
+	})))
+	t.Cleanup(srv.Close)
+
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, conn.Close()) })
+	_, err = fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: good.example\r\nConnection: close\r\n\r\n", target)
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	return wireResult{status: resp.StatusCode, location: resp.Header.Get("Location"), seen: seen}
+}
+
+// staysOnOrigin is a small WHATWG URL reference: a Location resolved against "http://good.example/" keeps the host
+// "good.example" only when, after the parser dropped tabs and newlines, it is a path whose second character is neither
+// a slash nor a backslash. A Location of another form is never written by this package, so it counts as leaving.
+func staysOnOrigin(t *testing.T, loc string) bool {
+	t.Helper()
+	dropped := strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(loc)
+	if dropped == "" || dropped[0] != '/' || (len(dropped) > 1 && (dropped[1] == '/' || dropped[1] == '\\')) {
+		return false
+	}
+	base, err := url.Parse("http://good.example/")
+	require.NoError(t, err)
+	// The query and the fragment are the client's own bytes and decide nothing about the host.
+	head, _, _ := strings.Cut(loc, "?")
+	head, _, _ = strings.Cut(head, "#")
+	got, err := base.Parse(head)
+	if err != nil {
+		return false
+	}
+
+	return got.Host == "good.example"
+}
+
+// runOverTheWire sends the request targets of an open redirect attempt to a real server, in every mode and for every
+// trailing slash policy.
+func runOverTheWire(t *testing.T) {
+	t.Helper()
+
+	const (
+		keep, strip, add = cleanpath.KeepSlash, cleanpath.StripSlash, cleanpath.AddSlash
+		redirect, rewrite, reject = cleanpath.Redirect, cleanpath.Rewrite, cleanpath.Reject
+		moved                     = http.StatusMovedPermanently
+		served                    = http.StatusNoContent
+	)
+	tests := []struct {
+		name   string
+		target string
+		want   wireResult
+		mode   cleanpath.Mode
+		slash  cleanpath.TrailingSlash
+	}{
+		{name: "redirect backslash host", target: `/\evil.example`, mode: redirect, slash: keep,
+			want: wireResult{status: moved, location: "/%5Cevil.example"}},
+		{name: "redirect backslash host slash", target: `/\evil.example/`, mode: redirect, slash: keep,
+			want: wireResult{status: moved, location: "/%5Cevil.example/"}},
+		{name: "redirect backslash host strip", target: `/\evil.example/`, mode: redirect, slash: strip,
+			want: wireResult{status: moved, location: "/%5Cevil.example"}},
+		{name: "redirect backslash host add", target: `/\evil.example`, mode: redirect, slash: add,
+			want: wireResult{status: moved, location: "/%5Cevil.example/"}},
+		{name: "redirect backslash slash host", target: `/\/evil.example`, mode: redirect, slash: keep,
+			want: wireResult{status: moved, location: "/%5C/evil.example"}},
+		{name: "redirect two backslashes", target: `/\\evil.example`, mode: redirect, slash: keep,
+			want: wireResult{status: moved, location: "/%5C%5Cevil.example"}},
+		{name: "redirect backslash literal t", target: `/\t/evil.example`, mode: redirect, slash: keep,
+			want: wireResult{status: moved, location: "/%5Ct/evil.example"}},
+		{name: "redirect encoded backslash", target: "/%5Cevil.example", mode: redirect, slash: keep,
+			want: wireResult{status: served, seen: "/%5Cevil.example|/%5Cevil.example"}},
+		{name: "redirect encoded backslash lower", target: "/%5cevil.example/", mode: redirect, slash: keep,
+			want: wireResult{status: served, seen: "/%5cevil.example/|/%5cevil.example/"}},
+		{name: "redirect encoded backslash lower strip", target: "/%5cevil.example/", mode: redirect, slash: strip,
+			want: wireResult{status: moved, location: "/%5cevil.example"}},
+		{name: "redirect double slash", target: "//evil.example", mode: redirect, slash: keep,
+			want: wireResult{status: moved, location: "/evil.example"}},
+		{name: "redirect triple slash", target: "///evil.example", mode: redirect, slash: keep,
+			want: wireResult{status: moved, location: "/evil.example"}},
+		{name: "redirect encoded slash", target: "/%2Fevil.example", mode: redirect, slash: keep,
+			want: wireResult{status: served, seen: "/%2Fevil.example|/%2Fevil.example"}},
+		{name: "redirect two encoded slashes", target: "/%2f%2fevil.example", mode: redirect, slash: keep,
+			want: wireResult{status: served, seen: "/%2f%2fevil.example|/%2f%2fevil.example"}},
+		{name: "redirect dot double slash", target: "/.//evil.example", mode: redirect, slash: keep,
+			want: wireResult{status: moved, location: "/evil.example"}},
+		{name: "redirect dot backslash", target: `/./\evil.example`, mode: redirect, slash: keep,
+			want: wireResult{status: moved, location: "/%5Cevil.example"}},
+		{name: "redirect dotdot double slash", target: "/a/..//evil.example", mode: redirect, slash: keep,
+			want: wireResult{status: moved, location: "/evil.example"}},
+		{name: "redirect dotdot backslash", target: `/a/../\evil.example`, mode: redirect, slash: keep,
+			want: wireResult{status: moved, location: "/%5Cevil.example"}},
+		{name: "redirect encoded tab", target: "/%09/evil.example", mode: redirect, slash: keep,
+			want: wireResult{status: served, seen: "/%09/evil.example|/%09/evil.example"}},
+		{name: "redirect encoded newline", target: "/%0a/evil.example", mode: redirect, slash: keep,
+			want: wireResult{status: served, seen: "/%0a/evil.example|/%0a/evil.example"}},
+		{name: "redirect raw tab", target: "/\t/evil.example", mode: redirect, slash: keep,
+			want: wireResult{status: http.StatusBadRequest}},
+		{name: "redirect raw newline", target: "/\n/evil.example", mode: redirect, slash: keep,
+			want: wireResult{status: http.StatusBadRequest}},
+		{name: "redirect at sign", target: "/@evil.example", mode: redirect, slash: keep,
+			want: wireResult{status: served, seen: "/@evil.example|/@evil.example"}},
+		{name: "redirect encoded slash dotdot", target: "/evil.example%2F..", mode: redirect, slash: keep,
+			want: wireResult{status: served, seen: "/evil.example%2F..|/evil.example%2F.."}},
+		{name: "redirect absolute form", target: "http://evil.example/a/../b", mode: redirect, slash: keep,
+			want: wireResult{status: moved, location: "/b"}},
+		{name: "redirect query kept", target: "/a/b/..?next=//evil.example", mode: redirect, slash: keep,
+			want: wireResult{status: moved, location: "/a?next=//evil.example"}},
+		{name: "redirect query kept add", target: "/a//b?q=%2F%2F", mode: redirect, slash: add,
+			want: wireResult{status: moved, location: "/a/b/?q=%2F%2F"}},
+		{name: "redirect backslash query kept", target: `/\evil.example?next=//evil.example&x=\y`, mode: redirect,
+			slash: keep, want: wireResult{status: moved, location: `/%5Cevil.example?next=//evil.example&x=\y`}},
+		{name: "redirect empty query kept", target: "/a/..?", mode: redirect, slash: keep,
+			want: wireResult{status: moved, location: "/?"}},
+		{name: "redirect slash change only", target: "/a/b", mode: redirect, slash: add,
+			want: wireResult{status: moved, location: "/a/b/"}},
+		{name: "redirect clean", target: "/a/b", mode: redirect, slash: keep,
+			want: wireResult{status: served, seen: "/a/b|/a/b"}},
+		{name: "rewrite backslash host", target: `/\evil.example`, mode: rewrite, slash: keep,
+			want: wireResult{status: served, seen: "/%5Cevil.example|/%5Cevil.example"}},
+		{name: "rewrite backslash host slash strip", target: `/\evil.example/`, mode: rewrite, slash: strip,
+			want: wireResult{status: served, seen: "/%5Cevil.example|/%5Cevil.example"}},
+		{name: "rewrite backslash query", target: `/\evil.example?x=\y`, mode: rewrite, slash: keep,
+			want: wireResult{status: served, seen: `/%5Cevil.example|/%5Cevil.example?x=\y`}},
+		{name: "rewrite double slash", target: "//evil.example", mode: rewrite, slash: keep,
+			want: wireResult{status: served, seen: "/evil.example|/evil.example"}},
+		{name: "rewrite encoded slash", target: "/%2f%2fevil.example", mode: rewrite, slash: add,
+			want: wireResult{status: served, seen: "/%2f%2fevil.example/|/%2f%2fevil.example/"}},
+		{name: "reject backslash host", target: `/\evil.example`, mode: reject, slash: keep,
+			want: wireResult{status: http.StatusNotFound}},
+		{name: "reject double slash", target: "//evil.example", mode: reject, slash: keep,
+			want: wireResult{status: http.StatusNotFound}},
+		{name: "reject encoded backslash", target: "/%5Cevil.example", mode: reject, slash: keep,
+			want: wireResult{status: served, seen: "/%5Cevil.example|/%5Cevil.example"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := overTheWire(t, tt.target, cleanpath.Handler(cleanpath.WithMode(tt.mode), cleanpath.WithTrailingSlash(tt.slash)))
+			assert.Equal(t, tt.want, got)
+			if got.location != "" {
+				assert.True(t, staysOnOrigin(t, got.location), got.location)
+			}
+		})
+	}
+}
+
+// runRawBackslashTarget is the huma form: the middleware in front of a huma API on an http.ServeMux. A raw backslash
+// in the request target is answered like any other unclean path, in every mode, before the router sees it.
+func runRawBackslashTarget(t *testing.T) {
+	t.Helper()
+
+	type out struct {
+		Body struct{ OK bool }
+	}
+	front := func(mode cleanpath.Mode) func(http.Handler) http.Handler {
+		return func(_ http.Handler) http.Handler {
+			mux := http.NewServeMux()
+			api := humago.New(mux, huma.DefaultConfig("test", "1"))
+			huma.Get(api, "/evil.example", func(context.Context, *struct{}) (*out, error) {
+				return &out{}, nil
+			})
+
+			return cleanpath.Handler(cleanpath.WithMode(mode))(mux)
+		}
+	}
+	tests := []struct {
+		name   string
+		target string
+		want   wireResult
+		mode   cleanpath.Mode
+	}{
+		{name: "redirect", target: `/\evil.example`, mode: cleanpath.Redirect,
+			want: wireResult{status: http.StatusMovedPermanently, location: "/%5Cevil.example"}},
+		{name: "redirect double slash", target: "//evil.example", mode: cleanpath.Redirect,
+			want: wireResult{status: http.StatusMovedPermanently, location: "/evil.example"}},
+		{name: "rewrite double slash", target: "//evil.example", mode: cleanpath.Rewrite,
+			want: wireResult{status: http.StatusOK}},
+		{name: "rewrite backslash", target: `/\evil.example`, mode: cleanpath.Rewrite,
+			want: wireResult{status: http.StatusNotFound}},
+		{name: "reject backslash", target: `/\evil.example`, mode: cleanpath.Reject,
+			want: wireResult{status: http.StatusNotFound}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := overTheWire(t, tt.target, front(tt.mode))
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }
