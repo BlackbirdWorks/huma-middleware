@@ -33,6 +33,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/blackbirdworks/huma-middleware/middleware/accesslog"
+	"github.com/blackbirdworks/huma-middleware/middleware/compression"
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
@@ -634,6 +635,7 @@ func TestHandler(t *testing.T) {
 		{name: "form", run: runHandlerForm},
 		{name: "interim status and hijack", run: runHandlerInterimStatusAndHijack},
 		{name: "abort on a real server", run: runHandlerAbortOnARealServer},
+		{name: "hijack on a real server", run: runHandlerHijackOnARealServer},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1080,6 +1082,183 @@ func runHandlerAbortOnARealServer(t *testing.T) {
 			assert.Empty(t, records, "one access record")
 			assert.Len(t, buf.records(t), 1, "the panic is logged once")
 			assert.Empty(t, serverLog.buf.String(), "net/http logs no second stack")
+		})
+	}
+}
+
+// upgradeReply is what a handler that took the connection over writes on it, by hand.
+const upgradeReply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\nhello"
+
+// readDeadline bounds how long the client waits for the end of a hijacked connection.
+const readDeadline = 10 * time.Second
+
+// hijackResult is what the client read from a connection the handler took over, and what the server side recorded.
+type hijackResult struct {
+	read      string // everything the client read before the connection ended
+	serverLog string // what net/http logged
+	status    int    // the status of the access record
+	panics    int    // the records of the recovery logger
+	ended     bool   // the client saw the end of the connection, and not its read deadline
+}
+
+// takeOver hijacks the connection of w, writes the upgrade by hand and, when panics, panics. mark is told of the
+// connection (the huma form).
+func takeOver(w http.ResponseWriter, closeIt bool, panics any, mark func(net.Conn)) {
+	conn, rw, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		panic(err)
+	}
+	if mark != nil {
+		mark(conn)
+	}
+	if closeIt {
+		defer func() { _ = conn.Close() }()
+	}
+	_, _ = rw.WriteString(upgradeReply)
+	_ = rw.Flush()
+	if panics != nil {
+		panic(panics)
+	}
+}
+
+// hijackRequest describes one request to a handler that takes the connection over.
+type hijackRequest struct {
+	panics   any  // what the handler panics with after it wrote the upgrade, nil for no panic
+	compress bool // the huma chain has the compression middleware, and the client accepts gzip
+	closeIt  bool // the handler closes the connection itself
+	bare     bool // the handler also tells a context that does not carry the middleware
+}
+
+// bareContext is a huma context that wraps nothing: it has no Unwrap and does not carry the recovery guard.
+type bareContext struct{ bareBase }
+
+type bareBase huma.Context
+
+// plainChain is the net/http form: the access log outside recovery.
+func (q hijackRequest) plainChain(emit accesslog.Option, logger *slog.Logger) http.Handler {
+	return accesslog.Handler(emit)(recovery.Handler(recovery.WithLogger(logger))(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { takeOver(w, q.closeIt, q.panics, nil) })))
+}
+
+// humaChain is the huma form: the handler takes the connection through the adapter's Unwrap and tells recovery.
+func (q hijackRequest) humaChain(t *testing.T, emit accesslog.Option, logger *slog.Logger) http.Handler {
+	t.Helper()
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("t", "1"))
+	api.UseMiddleware(accesslog.New(emit), recovery.New(api, recovery.WithLogger(logger)))
+	if q.compress {
+		cm, err := compression.New()
+		require.NoError(t, err)
+		api.UseMiddleware(cm)
+	}
+	api.UseMiddleware(func(ctx huma.Context, _ func(huma.Context)) {
+		_, w := humago.Unwrap(ctx)
+		takeOver(w, q.closeIt, q.panics, func(c net.Conn) {
+			if q.bare {
+				recovery.Hijacked(nil, c)
+				recovery.Hijacked(bareContext{ctx}, c)
+			}
+			recovery.Hijacked(ctx, c)
+		})
+	})
+	huma.Register(api, huma.Operation{OperationID: "x", Method: http.MethodGet, Path: "/x"},
+		func(context.Context, *empty) (*empty, error) { return &empty{}, nil })
+
+	return mux
+}
+
+// onARealServer sends one request to a real server and reads until the connection ends. The client's read deadline
+// bounds the wait: a connection that nobody closes shows as ended false. The access log is the outer layer and emits
+// when the request is over.
+func (q hijackRequest) onARealServer(t *testing.T, plain bool) hijackResult {
+	t.Helper()
+	logger, buf := newLogger()
+	records := make(chan accesslog.Record, 4)
+	emit := accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) { records <- *r })
+	var h http.Handler
+	if plain {
+		h = q.plainChain(emit, logger)
+	} else {
+		h = q.humaChain(t, emit, logger)
+	}
+	var serverLog syncBuffer
+	srv := httptest.NewUnstartedServer(h)
+	srv.Config.ErrorLog = slog.NewLogLogger(slog.NewTextHandler(&serverLog, nil), slog.LevelError)
+	srv.Start()
+	defer srv.Close()
+
+	client, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
+	require.NoError(t, err)
+	defer func() { _ = client.Close() }()
+	req := "GET /x HTTP/1.1\r\nHost: x\r\n"
+	if q.compress {
+		req += "Accept-Encoding: gzip\r\n"
+	}
+	_, err = client.Write([]byte(req + "\r\n"))
+	require.NoError(t, err)
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(readDeadline)))
+	read, readErr := io.ReadAll(client)
+	rec := <-records
+
+	return hijackResult{
+		read: string(read), serverLog: serverLog.buf.String(), status: rec.Status, panics: len(buf.records(t)),
+		ended: readErr == nil,
+	}
+}
+
+// runHandlerHijackOnARealServer: in the net/http form a panic after a hijack writes no 500, is logged once, and the
+// connection that nobody closed is closed by the middleware.
+func runHandlerHijackOnARealServer(t *testing.T) {
+	t.Helper()
+
+	want := hijackResult{read: upgradeReply, panics: 1, ended: true}
+	aborted := hijackResult{read: upgradeReply, ended: true} // an abort is not logged as a panic
+	tests := []struct {
+		req  hijackRequest
+		name string
+		want hijackResult
+	}{
+		{name: "the handler closes", req: hijackRequest{closeIt: true, panics: valBoom}, want: want},
+		{name: "nobody closes", req: hijackRequest{panics: valBoom}, want: want},
+		{name: "an abort of the handler", req: hijackRequest{panics: http.ErrAbortHandler}, want: aborted},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, tt.req.onARealServer(t, true))
+		})
+	}
+}
+
+// TestHijacked covers a handler of the huma form that took the connection over.
+func TestHijacked(t *testing.T) {
+	t.Parallel()
+
+	panicked := hijackResult{read: upgradeReply, panics: 1, ended: true}
+	tests := []struct {
+		req  hijackRequest
+		name string
+		want hijackResult
+	}{
+		{name: "the handler closes", req: hijackRequest{closeIt: true, panics: valBoom}, want: panicked},
+		{name: "nobody closes", req: hijackRequest{panics: valBoom}, want: panicked},
+		{
+			name: "an abort of the handler", req: hijackRequest{panics: http.ErrAbortHandler},
+			want: hijackResult{read: upgradeReply, ended: true}, // an abort is not logged as a panic
+		},
+		{
+			name: "compression and no panic", req: hijackRequest{closeIt: true, compress: true},
+			// A handler that set no status is a 200 in the huma form (see Record.Status): the access log cannot see
+			// the hijack there, and the 101 was written by hand.
+			want: hijackResult{read: upgradeReply, status: http.StatusOK, ended: true},
+		},
+		{name: "a bare context is skipped", req: hijackRequest{panics: valBoom, bare: true}, want: panicked},
+		{name: "compression and a panic", req: hijackRequest{compress: true, panics: valBoom}, want: panicked},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, tt.req.onARealServer(t, false))
 		})
 	}
 }
