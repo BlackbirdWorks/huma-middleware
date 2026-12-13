@@ -6,7 +6,9 @@
 //   - the name of a Test function is the exported symbol it tests (TestNew, TestWithMode, TestType_Method), apart
 //     from the allow-listed names, and from the unexported helpers that an internal test file may test;
 //   - every exported function and method has a Test function of that name (not in the testhelpers tree: test support
-//     is not API).
+//     is not API);
+//   - no test file outside testhelpers starts a server (httptest.NewServer, NewUnstartedServer, NewTLSServer) or
+//     listens (net.Listen and its variants): test servers live in testhelpers/httpserver.
 package testrules
 
 import (
@@ -34,6 +36,9 @@ type Rules struct {
 	// Untested lists the exported functions and methods without a Test function of their own, keyed "dir:Name" or
 	// "dir:Type_Method".
 	Untested map[string]string
+	// Servers lists the test files that start a server or listen themselves, keyed "dir/file_test.go:httptest.NewServer"
+	// (the call as written), with the reason.
+	Servers map[string]string
 }
 
 // Violation is a rule that is broken.
@@ -113,6 +118,7 @@ type pkg struct {
 	dir        string
 	tests      []testFunc
 	funcs      []string
+	servers    []testFunc
 	hasSource  bool
 }
 
@@ -122,6 +128,11 @@ func (p *pkg) add(file *ast.File, rel string, isTest bool) {
 		p.addSymbols(file)
 
 		return
+	}
+	if !isTestHelpers(p.dir) {
+		for _, call := range serverCalls(file) {
+			p.servers = append(p.servers, testFunc{file: rel, name: call})
+		}
 	}
 	internal := !strings.HasSuffix(file.Name.Name, "_test")
 	for _, decl := range file.Decls {
@@ -212,6 +223,12 @@ func (p *pkg) check(rules Rules, used map[string]bool) []Violation {
 			out = append(out, listed(rules.Names, "name", p.dir+":"+tf.name, tf, whyName, used)...)
 		}
 	}
+	for _, sv := range p.servers {
+		out = append(out, listed(
+			rules.Servers, "server", sv.file+":"+sv.name, sv,
+			"starts a server or listens itself: use testhelpers/httpserver", used,
+		)...)
+	}
 	if isTestHelpers(p.dir) {
 		return out
 	}
@@ -267,6 +284,36 @@ func listed(list map[string]string, kind, key string, tf testFunc, why string, u
 	return nil
 }
 
+// serverCalls are the calls in file that start a test server or listen, as written (httptest.NewServer, net.Listen).
+func serverCalls(file *ast.File) []string {
+	var out []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		id, ok := sel.X.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		name := id.Name + "." + sel.Sel.Name
+		switch {
+		case id.Name == "httptest" && strings.HasPrefix(sel.Sel.Name, "New") && strings.HasSuffix(sel.Sel.Name, "Server"):
+			out = append(out, name)
+		case id.Name == "net" && strings.HasPrefix(sel.Sel.Name, "Listen"):
+			out = append(out, name)
+		}
+
+		return true
+	})
+
+	return out
+}
+
 func (p *pkg) validName(tf testFunc) bool {
 	sym := strings.TrimPrefix(tf.name, "Test")
 
@@ -276,7 +323,8 @@ func (p *pkg) validName(tf testFunc) bool {
 // unused reports allow-list entries that no longer match anything, so the lists cannot rot.
 func unused(rules Rules, used map[string]bool) []Violation {
 	var out []Violation
-	lists := map[string]map[string]string{"serial": rules.Serial, "name": rules.Names, "untested": rules.Untested}
+	lists := map[string]map[string]string{"serial": rules.Serial, "name": rules.Names, "untested": rules.Untested,
+		"server": rules.Servers}
 	for kind, list := range lists {
 		for key := range list {
 			if !used[kind+" "+key] {

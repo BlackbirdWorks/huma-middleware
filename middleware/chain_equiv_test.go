@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"regexp"
 	"slices"
 	"strings"
@@ -30,6 +29,7 @@ import (
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
 	"github.com/blackbirdworks/huma-middleware/testhelpers/fixtures"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
 	"github.com/blackbirdworks/huma-middleware/testhelpers/logcapture"
 )
 
@@ -367,13 +367,10 @@ func eqOne(t *testing.T, c eqCfg, rq eqReq, out *strings.Builder) {
 	t.Helper()
 	run := eqChain(c)
 	done := make(chan struct{}, 1)
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httpserver.StartWith(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() { done <- struct{}{} }()
 		run.handler.ServeHTTP(w, r)
-	}))
-	srv.Config.ErrorLog = slog.NewLogLogger(slog.DiscardHandler, slog.LevelError)
-	srv.Start()
-	defer srv.Close()
+	}), httpserver.Options{ErrorHandler: slog.DiscardHandler})
 	fmt.Fprintf(out, "=== %s / %s %s\n", c.name, rq.name, rq.target)
 	eqClient(t, c, rq, srv.URL, out)
 	<-done

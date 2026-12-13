@@ -36,6 +36,7 @@ import (
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
 	"github.com/blackbirdworks/huma-middleware/testhelpers/writers"
 )
 
@@ -1035,15 +1036,9 @@ func runHandlerAbortOnARealServer(t *testing.T) {
 				records <- *r
 			})
 			var serverLog syncBuffer
-			srv := httptest.NewUnstartedServer(abortChain(t, tt.huma, tt.early, logger, emit))
-			srv.Config.ErrorLog = slog.NewLogLogger(slog.NewTextHandler(&serverLog, nil), slog.LevelError)
-			srv.EnableHTTP2 = tt.http2
-			if tt.http2 {
-				srv.StartTLS()
-			} else {
-				srv.Start()
-			}
-			defer srv.Close()
+			srv := httpserver.StartWith(t, abortChain(t, tt.huma, tt.early, logger, emit), httpserver.Options{
+				ErrorHandler: slog.NewTextHandler(&serverLog, nil), HTTP2: tt.http2,
+			})
 
 			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/x", http.NoBody)
 			require.NoError(t, err)
@@ -1175,19 +1170,14 @@ func (q hijackRequest) onARealServer(t *testing.T, plain bool) hijackResult {
 		h = q.humaChain(t, emit, logger)
 	}
 	var serverLog syncBuffer
-	srv := httptest.NewUnstartedServer(h)
-	srv.Config.ErrorLog = slog.NewLogLogger(slog.NewTextHandler(&serverLog, nil), slog.LevelError)
-	srv.Start()
-	defer srv.Close()
+	srv := httpserver.StartWith(t, h, httpserver.Options{ErrorHandler: slog.NewTextHandler(&serverLog, nil)})
 
-	client, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
-	require.NoError(t, err)
-	defer func() { _ = client.Close() }()
+	client := httpserver.Dial(t, srv)
 	req := "GET /x HTTP/1.1\r\nHost: x\r\n"
 	if q.compress {
 		req += "Accept-Encoding: gzip\r\n"
 	}
-	_, err = client.Write([]byte(req + "\r\n"))
+	_, err := client.Write([]byte(req + "\r\n"))
 	require.NoError(t, err)
 	require.NoError(t, client.SetReadDeadline(time.Now().Add(readDeadline)))
 	read, readErr := io.ReadAll(client)

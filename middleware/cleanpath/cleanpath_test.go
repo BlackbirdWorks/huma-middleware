@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"mime/multipart"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,6 +20,7 @@ import (
 
 	"github.com/blackbirdworks/huma-middleware/internal/racedetect"
 	"github.com/blackbirdworks/huma-middleware/middleware/cleanpath"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
 )
 
 const (
@@ -981,16 +981,13 @@ type wireResult struct {
 func overTheWire(t *testing.T, target string, front func(http.Handler) http.Handler) wireResult {
 	t.Helper()
 	var seen string
-	srv := httptest.NewServer(front(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httpserver.Start(t, front(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = r.URL.EscapedPath() + "|" + r.RequestURI
 		w.WriteHeader(http.StatusNoContent)
 	})))
-	t.Cleanup(srv.Close)
 
-	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, conn.Close()) })
-	_, err = fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: good.example\r\nConnection: close\r\n\r\n", target)
+	conn := httpserver.Dial(t, srv)
+	_, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: good.example\r\nConnection: close\r\n\r\n", target)
 	require.NoError(t, err)
 	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	require.NoError(t, err)

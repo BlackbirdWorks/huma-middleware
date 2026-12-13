@@ -3,6 +3,7 @@ package testrules_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -67,7 +68,12 @@ func repoRules() testrules.Rules {
 		serial["middleware/"+pkg+"/allocs_test.go:TestAllocs"] = reasonAllocs
 	}
 
-	return testrules.Rules{Serial: serial, Names: names}
+	servers := map[string]string{
+		"middleware/recovery/example_test.go:httptest.NewServer": "an Example has no testing.TB for the helper; it shows " +
+			"the hijack on a real connection",
+	}
+
+	return testrules.Rules{Serial: serial, Names: names, Servers: servers}
 }
 
 type checkCase struct {
@@ -265,11 +271,76 @@ func shapeCases() []checkCase {
 	}
 }
 
+// serverCases are the cases of the rule that test servers live in testhelpers.
+func serverCases() []checkCase {
+	const why = ": starts a server or listens itself: use testhelpers/httpserver"
+
+	use := func(call string) string {
+		return passTest + "\nfunc helper() {\n\t_ = " + call + "\n}\n"
+	}
+
+	return []checkCase{
+		{
+			name:  "httptest.NewServer",
+			files: map[string]string{srcName: srcNew, testName: use("httptest.NewServer(nil)")},
+			want:  []string{"p_test.go: httptest.NewServer" + why},
+		},
+		{
+			name:  "httptest.NewUnstartedServer",
+			files: map[string]string{srcName: srcNew, testName: use("httptest.NewUnstartedServer(nil)")},
+			want:  []string{"p_test.go: httptest.NewUnstartedServer" + why},
+		},
+		{
+			name:  "httptest.NewTLSServer",
+			files: map[string]string{srcName: srcNew, testName: use("httptest.NewTLSServer(nil)")},
+			want:  []string{"p_test.go: httptest.NewTLSServer" + why},
+		},
+		{
+			name:  "net.Listen",
+			files: map[string]string{srcName: srcNew, testName: use("net.Listen(\"tcp\", \"\")")},
+			want:  []string{"p_test.go: net.Listen" + why},
+		},
+		{
+			name:  "net.ListenTCP",
+			files: map[string]string{srcName: srcNew, testName: use("net.ListenTCP(\"tcp\", nil)")},
+			want:  []string{"p_test.go: net.ListenTCP" + why},
+		},
+		{
+			name:  "a method of that name and a recorder are no server",
+			files: map[string]string{srcName: srcNew, testName: use("srv.Listen() + httptest.NewRecorder()")},
+		},
+		{
+			name:  "a file with a reason",
+			files: map[string]string{srcName: srcNew, testName: use("httptest.NewServer(nil)")},
+			rules: testrules.Rules{Servers: map[string]string{"p_test.go:httptest.NewServer": "an example has no testing.TB"}},
+		},
+		{
+			name:  "an entry without a reason",
+			files: map[string]string{srcName: srcNew, testName: use("httptest.NewServer(nil)")},
+			rules: testrules.Rules{Servers: map[string]string{"p_test.go:httptest.NewServer": " "}},
+			want:  []string{"allow-list: p_test.go:httptest.NewServer: the server entry has no reason"},
+		},
+		{
+			name:  "an entry that matches nothing",
+			files: map[string]string{srcName: srcNew, testName: passTest},
+			rules: testrules.Rules{Servers: map[string]string{"p_test.go:httptest.NewServer": "left over"}},
+			want:  []string{"allow-list: p_test.go:httptest.NewServer: the server entry matches nothing: remove it"},
+		},
+		{
+			name: "the testhelpers tree may start servers",
+			files: map[string]string{
+				srcName: srcNew, testName: passTest,
+				"testhelpers/h/h_test.go": "package h_test\n\nimport \"net\"\n\nfunc helper() { _, _ = net.Listen(\"tcp\", \"\") }\n",
+			},
+		},
+	}
+}
+
 // TestCheck covers the checker on small packages, and on this repository.
 func TestCheck(t *testing.T) {
 	t.Parallel()
 
-	tests := append(append(styleCases(), symbolCases()...), shapeCases()...)
+	tests := slices.Concat(styleCases(), symbolCases(), shapeCases(), serverCases())
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
