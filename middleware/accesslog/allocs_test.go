@@ -35,8 +35,9 @@ func TestAllocs(t *testing.T) { //nolint:paralleltest // AllocsPerRun panics in 
 	}
 }
 
-// runAddedAllocations pins what the middleware allocates on top of the handler: nothing, in the huma and in the
-// net/http form, whether the record is written, its level is off or the request is skipped. It is sequential:
+// runAddedAllocations pins what the middleware allocates on top of the handler, in the huma and in the net/http
+// form: the state of the request (nothing of it is pooled, the handler can keep the writer) and, when the record is
+// written, its attribute array. It is sequential:
 // [testing.AllocsPerRun] panics in parallel tests.
 func runAddedAllocations(t *testing.T) {
 	t.Helper()
@@ -60,13 +61,15 @@ func runAddedAllocations(t *testing.T) {
 	errorsOnly := slog.New(&levelOnly{nopHandler{}, slog.LevelError})
 
 	tests := []struct {
-		name string
-		opts []accesslog.Option
+		name  string
+		opts  []accesslog.Option
+		added float64
 	}{
-		{name: "record written", opts: []accesslog.Option{accesslog.WithLogger(info)}},
-		{name: "level disabled", opts: []accesslog.Option{accesslog.WithLogger(errorsOnly)}},
+		{name: "record written", opts: []accesslog.Option{accesslog.WithLogger(info)}, added: 2},
+		{name: "level disabled", opts: []accesslog.Option{accesslog.WithLogger(errorsOnly)}, added: 1},
 		{
-			name: nameSkipped,
+			name:  nameSkipped,
+			added: 1,
 			opts: []accesslog.Option{
 				accesslog.WithLogger(info),
 				accesslog.WithSkip(func(huma.Context) bool { return true }),
@@ -74,8 +77,9 @@ func runAddedAllocations(t *testing.T) {
 			},
 		},
 		{
-			name: "no request id",
-			opts: []accesslog.Option{accesslog.WithLogger(info), accesslog.WithRequestIDHeader("")},
+			name:  "no request id",
+			opts:  []accesslog.Option{accesslog.WithLogger(info), accesslog.WithRequestIDHeader("")},
+			added: 2,
 		},
 	}
 	bareHuma := testing.AllocsPerRun(50, func() {
@@ -89,9 +93,15 @@ func runAddedAllocations(t *testing.T) {
 			wrapped := testing.AllocsPerRun(50, func() {
 				mw(humatest.NewContext(op, req, &nullWriter{h: http.Header{}}), next)
 			})
-			assert.InDelta(t, bareHuma, wrapped, 0, "huma form")
+			assert.InDelta(t, bareHuma+tt.added, wrapped, 0, "huma form")
 			h := accesslog.Handler(tt.opts...)(handler)
-			assert.InDelta(t, barePlain, testing.AllocsPerRun(50, func() { h.ServeHTTP(w, req) }), 0, "net/http form")
+			assert.InDelta(
+				t,
+				barePlain+tt.added,
+				testing.AllocsPerRun(50, func() { h.ServeHTTP(w, req) }),
+				0,
+				"net/http form",
+			)
 		})
 	}
 }

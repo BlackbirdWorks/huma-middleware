@@ -28,16 +28,16 @@ func TestAllocs(t *testing.T) { //nolint:paralleltest // AllocsPerRun panics in 
 		run  func(t *testing.T)
 		name string
 	}{
-		{name: "nothing panics", run: runNoPanicAddsNothing},
+		{name: "nothing panics", run: runNoPanicAddsTheGuard},
 	}
 	for _, tt := range tests { //nolint:paralleltest // AllocsPerRun panics in parallel tests
 		t.Run(tt.name, tt.run)
 	}
 }
 
-// runNoPanicAddsNothing checks that a request without a panic costs no allocation. It is sequential:
-// [testing.AllocsPerRun] panics in parallel tests.
-func runNoPanicAddsNothing(t *testing.T) {
+// runNoPanicAddsTheGuard pins that a request without a panic costs one allocation, the guard (never pooled: the
+// handler can keep it). It is sequential: [testing.AllocsPerRun] panics in parallel tests.
+func runNoPanicAddsTheGuard(t *testing.T) {
 	t.Helper()
 	if racedetect.Enabled {
 		t.Skip("allocation counts mean nothing under the race detector; see task allocs")
@@ -56,5 +56,5 @@ func runNoPanicAddsNothing(t *testing.T) {
 	wrapped := testing.AllocsPerRun(50, func() {
 		mw(humatest.NewContext(op, req, &nullWriter{h: http.Header{}}), next)
 	})
-	assert.InDelta(t, bare, wrapped, 0)
+	assert.InDelta(t, bare+1, wrapped, 0) // the guard, allocated for each request
 }

@@ -46,7 +46,6 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime"
-	"sync"
 	"sync/atomic"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -131,7 +130,7 @@ func WithMaxValueRunes(n int) Option {
 //
 // ctx carries the values of the request context (the span, the logger), is not cancelled when the client goes away
 // and has no deadline: work bound to it keeps running after a dropped connection. fn runs synchronously, after the
-// response was written to the response writer: a slow fn holds the connection and the server's pooled objects. Count
+// response was written to the response writer: a slow fn holds the connection and the server's objects. Count
 // the panic or push a metric in fn, and hand long work (an alert call, a retry) to a goroutine of its own.
 func WithOnPanic(fn func(ctx context.Context, recovered any, responseStarted bool)) Option {
 	return func(c *config) { c.onPanic = fn }
@@ -241,12 +240,6 @@ func (c *config) stack() string {
 // writes the response, and then a plain text 500 is written otherwise.
 func New(api huma.API, opts ...Option) Middleware {
 	cfg := newConfig(opts)
-	pool := &sync.Pool{New: func() any {
-		g := &guard{}
-		g.body.g = g
-
-		return g
-	}}
 
 	return func(ctx huma.Context, next func(huma.Context)) {
 		if cfg.skip != nil && cfg.skip(ctx) {
@@ -254,10 +247,11 @@ func New(api huma.API, opts ...Option) Middleware {
 
 			return
 		}
-		g, _ := pool.Get().(*guard)
-		g.ctxBase, g.retained = ctx, false
+		// The guard is allocated for each request and never reused: the handler, a stream callback or a goroutine
+		// of the handler can keep it after the request ends.
+		g := &guard{ctxBase: ctx}
+		g.body.g = g
 		g.body.W = ctx.BodyWriter()
-		g.wrote.Store(false)
 		defer func() {
 			v := recover()
 			if v == nil {
@@ -289,10 +283,6 @@ func New(api huma.API, opts ...Option) Middleware {
 			}
 		}()
 		next(g)
-		if !g.retained {
-			// Reached without a panic only: after one, whatever still holds the guard keeps it.
-			pool.Put(g)
-		}
 	}
 }
 
@@ -308,8 +298,6 @@ type guard struct {
 
 	body  tracker
 	wrote atomic.Bool
-	// retained is set when a stream callback may outlive the handler: the guard is then not reused.
-	retained bool
 }
 
 // tracker is the body writer of a guard.
@@ -356,7 +344,6 @@ type bodyStreamer interface {
 
 // StreamBody keeps streaming through a callback working on the adapters that need it.
 func (g *guard) StreamBody(fn func(io.Writer)) {
-	g.retained = true
 	bs, ok := g.ctxBase.(bodyStreamer)
 	if !ok {
 		fn(&g.body)

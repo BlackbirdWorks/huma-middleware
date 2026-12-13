@@ -29,8 +29,10 @@ func TestAllocs(t *testing.T) { //nolint:paralleltest // AllocsPerRun panics in 
 }
 
 // runAddedAllocations pins what the middleware allocates on top of the handler, per kind of response: nothing
-// when it has no reason to touch the response, and only what the response itself needs (the Vary header, the
-// Content-Encoding header) otherwise. It is sequential: [testing.AllocsPerRun] panics in parallel tests.
+// when the request is skipped before the response exists, the response wrapper (never pooled: the handler can keep
+// it) when it is not touched, and on top of it the Vary header, the buffer of a body below the minimum, or the
+// Content-Encoding header (the encoder comes from the store of free encoders). It is sequential:
+// [testing.AllocsPerRun] panics in parallel tests.
 func runAddedAllocations(t *testing.T) {
 	t.Helper()
 	if racedetect.Enabled {
@@ -57,19 +59,20 @@ func runAddedAllocations(t *testing.T) {
 			ct:   ctJSON,
 			body: big,
 		},
-		{name: "not compressible", req: req, ct: ctPNG, body: big},
-		{name: noCT, req: req, ct: "", body: big},
+		{name: "not compressible", req: req, ct: ctPNG, body: big, added: 2},
+		{name: noCT, req: req, ct: "", body: big, added: 2},
 		{
-			name: "disabled type",
-			req:  req,
-			opts: []compression.Option{compression.WithContentType(ctJSON, compression.Config{Disabled: true})},
-			ct:   ctJSON,
-			body: big,
+			name:  "disabled type",
+			req:   req,
+			opts:  []compression.Option{compression.WithContentType(ctJSON, compression.Config{Disabled: true})},
+			ct:    ctJSON,
+			body:  big,
+			added: 2,
 		},
-		{name: "event stream", req: req, ct: ctSSE, body: big},
-		{name: "client accepts nothing: Vary only", req: noAE, ct: ctJSON, body: big, added: 1},
-		{name: "below the minimum: Vary only", req: req, ct: ctJSON, body: tiny, added: 1},
-		{name: "compressed: Vary and Content-Encoding", req: req, ct: ctJSON, body: big, added: 2},
+		{name: "event stream", req: req, ct: ctSSE, body: big, added: 2},
+		{name: "client accepts nothing: Vary only", req: noAE, ct: ctJSON, body: big, added: 3},
+		{name: "below the minimum: Vary only", req: req, ct: ctJSON, body: tiny, added: 5},
+		{name: "compressed: Vary and Content-Encoding", req: req, ct: ctJSON, body: big, added: 4},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

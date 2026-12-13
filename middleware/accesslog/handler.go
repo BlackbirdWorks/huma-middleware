@@ -10,11 +10,11 @@ import (
 )
 
 // plain is the state of one request of the net/http form: the response writers handed to the handler (with and
-// without Hijack), the log record that is written and the Record. It is pooled.
+// without Hijack) and the Record. It is allocated for each request and never reused: the handler can keep the
+// writer after it returns.
 type plain struct {
 	w      respWriter
 	hj     hijackWriter
-	out    output
 	record Record
 }
 
@@ -44,8 +44,8 @@ func (a *accessLog) servePlain(w http.ResponseWriter, r *http.Request, next http
 	cfg := a.cfg
 	ctx := r.Context()
 	src, _ := ctx.Value(reqlog.Key{}).(reqlog.Source)
-	p, _ := a.plain.Get().(*plain)
-	p.w = respWriter{ResponseWriter: w}
+	p := newPlain()
+	p.w.ResponseWriter = w
 	reqID, respID := requestIDs(cfg, r, w)
 	if respID != "" && src != nil {
 		src.SetRequestID(respID)
@@ -76,11 +76,8 @@ func (a *accessLog) servePlain(w http.ResponseWriter, r *http.Request, next http
 			Size:       p.w.n,
 			Status:     statusOf(p.w.status),
 		}
-		a.write(ctx, src, &p.out, rec)
+		a.write(ctx, src, rec)
 	}
-	p.w = respWriter{}
-	p.record = Record{}
-	a.plain.Put(p)
 }
 
 // requestIDs resolves the request ID of a plain handler: the request header; failing that the response header (an ID

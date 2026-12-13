@@ -252,7 +252,7 @@ func TestWithContentType(t *testing.T) {
 		{name: "precedence", run: runContentTypePrecedence},
 		{name: "min size and disabled", run: runContentTypeMinSizeAndDisabled},
 		{name: "levels", run: runPerTypeLevels},
-		{name: "pools per level", run: runPoolsPerLevelInParallel},
+		{name: "encoders per level", run: runEncodersPerLevelInParallel},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -431,8 +431,8 @@ func runPerTypeLevels(t *testing.T) {
 	}
 }
 
-// runPoolsPerLevelInParallel runs two levels of one encoding side by side.
-func runPoolsPerLevelInParallel(t *testing.T) {
+// runEncodersPerLevelInParallel runs two levels of one encoding side by side.
+func runEncodersPerLevelInParallel(t *testing.T) {
 	t.Helper()
 
 	mw := mustNew(

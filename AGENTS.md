@@ -7,7 +7,7 @@ The single place to read before changing this repository (contributors and codin
 
 Reusable, router-agnostic middleware for [huma v2](https://github.com/danielgtaylor/huma): `middleware/cleanpath` (a
 `net/http` middleware that cleans the path before routing), `middleware/tracing` (OpenTelemetry through `otelhttp`),
-`middleware/logging` (`log/slog` request logger), `middleware/accesslog` (the allocation-free access log), `middleware/recovery` (panics) and
+`middleware/logging` (`log/slog` request logger), `middleware/accesslog` (the access log), `middleware/recovery` (panics) and
 `middleware/compression` (zstd, brotli, gzip). One Go module, MIT licensed.
 
 ## Design
@@ -30,10 +30,12 @@ Reusable, router-agnostic middleware for [huma v2](https://github.com/danielgtay
   No `zap`, no `echo`, no stdlib `log`.
 - Hot path: no `fmt`, no maps, no allocation that is not needed; benchmark with `task bench` before and after, compare
   with `benchstat` on pinned cores (build the test binaries of the base and of the branch once and alternate them) and
-  keep an optimisation only when it measures better than the noise. Pooled objects (response wrappers, views, guards)
-  are reset when taken, never given back after a panic or while a stream callback may still use them, and have a
-  parallel `-race` test. What each middleware allocates on top of the handler is pinned by `AllocsPerRun` tests (they
-  skip under the race detector, `task allocs` runs them).
+  keep an optimisation only when it measures better than the noise. Pools only where the code proves that nothing can
+  reference the object after it is given back, and nothing of one request can be seen by the next: an object handed to a
+  handler, a callback or the framework (response wrappers, views, guards) is never pooled; encoders may be, only because the response wrapper severs every reference to one under a lock before it is given back. A kept
+  pool says in a comment why nothing can hold the object, is cleared in full before it is given back, is given back
+  only on the normal path (never after a panic), and has a parallel `-race` test and a leak test. What each middleware allocates on top of the handler is pinned by
+  `AllocsPerRun` tests (they skip under the race detector, `task allocs` runs them).
 - Return errors, do not panic. Public API gets doc comments and a runnable `Example` with `// Output:`.
 
 ## Tests
@@ -64,13 +66,13 @@ The rules below are checked by `internal/testrules` (`TestCheck`, run by `task l
   assert allocations with `testing.AllocsPerRun` (it panics in parallel tests and would count other goroutines). They are
   still table tests, say why in a comment, carry a reasoned `//nolint:paralleltest` and are in the `Serial` list. The
   global is restored with `t.Cleanup`. Allocation pins skip under the race detector (`internal/racedetect`) and run in
-  `task allocs`. Reuse of pooled objects is not tested through a `sync.Pool` (it may drop items): inject the store.
+  `task allocs`. Reuse of a kept pool is not tested through a `sync.Pool` (it may drop items): inject the store.
 - `testify` only: `require` stops the test, `assert` continues; `t.Fatal*`/`t.Error*` are forbidden (lint).
 - Black-box tests in `package x_test`; white-box tests live in `*_internal_test.go` and only when unavoidable.
 - Every middleware is also tested under at least two real adapters (`humago` plus `humachi`) and `humatest`.
 - No wall clock: time comes from an injected clock. No `time.Sleep`; wait on channels. No flaky tests: fix at the cause.
 - Coverage is 100% of statements over all packages (`-coverpkg=./...`, `-race`), enforced by `task coverage` and CI.
-  Reach it with real tests: injected failing writers and encoders, panic paths, pool paths. Never with coverage tricks.
+  Reach it with real tests: injected failing writers and encoders, panic paths, writers kept after the request. Never with coverage tricks.
   An unreachable statement is removed, not ignored.
 - Fuzz seeds and `Example` functions count as tests.
 

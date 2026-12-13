@@ -5,7 +5,7 @@
 //
 // otelhttp only offers an [http.Handler]; huma middleware sees a [huma.Context].
 // New therefore builds one otelhttp handler at construction time and, per
-// request, drives it through a thin, pooled [http.Request] and
+// request, drives it through a thin [http.Request] and
 // [http.ResponseWriter] view of the huma context: method, URL, host, remote
 // address, protocol, TLS state and the few request headers otelhttp reads (the
 // propagator fields, User-Agent and X-Forwarded-For) go in; the status code
@@ -45,8 +45,8 @@
 //
 // # Cost
 //
-// The view is pooled, headers are copied without allocating and a filtered
-// request never enters otelhttp. See the benchmarks in this package.
+// The view is allocated for each request (nothing in it is pooled: otelhttp and the handlers can still hold it
+// when the request ends), and a filtered request never enters otelhttp. See the benchmarks in this package.
 package tracing
 
 import (
@@ -56,7 +56,6 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"sync"
 
 	"github.com/danielgtaylor/huma/v2"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -78,7 +77,7 @@ type callKey struct{}
 // Middleware is the huma middleware signature.
 type Middleware = func(ctx huma.Context, next func(huma.Context))
 
-// call is the pooled request/response view handed to otelhttp.
+// call is the request/response view handed to otelhttp.
 type call struct {
 	req        http.Request
 	hctx       huma.Context
@@ -126,24 +125,11 @@ func New(opts ...Option) Middleware {
 		keys = headerKeys(cfg.propagator)
 	}
 
-	return newMiddleware(cfg, keys, newPoolStore(keys))
+	return newMiddleware(cfg, keys)
 }
 
-// viewStore hands out the request views and takes them back.
-type viewStore interface {
-	get() *call
-	put(c *call)
-}
-
-// poolStore keeps the views in a [sync.Pool].
-type poolStore struct {
-	pool sync.Pool
-}
-
-func newPoolStore(keys []string) *poolStore {
-	return &poolStore{pool: sync.Pool{New: func() any { return newCall(keys) }}}
-}
-
+// newCall returns the view of one request. It is allocated for each request and never reused: otelhttp, the span
+// processors and the next handler (through the request context) can still hold it when the request ends.
 func newCall(keys []string) *call {
 	c := &call{hdr: make(http.Header, len(keys)), vals: make([][1]string, len(keys)), rhdr: http.Header{}}
 	c.each = c.addHeader
@@ -151,16 +137,8 @@ func newCall(keys []string) *call {
 	return c
 }
 
-func (p *poolStore) get() *call {
-	c, _ := p.pool.Get().(*call)
-
-	return c
-}
-
-func (p *poolStore) put(c *call) { p.pool.Put(c) }
-
-// newMiddleware builds the huma middleware around a store of views.
-func newMiddleware(cfg *config, keys []string, store viewStore) Middleware {
+// newMiddleware builds the huma middleware.
+func newMiddleware(cfg *config, keys []string) Middleware {
 	inner := otelhttp.NewHandler(http.HandlerFunc(serveCall), operationName, cfg.otelOptions(false)...)
 
 	return func(hctx huma.Context, next func(huma.Context)) {
@@ -171,11 +149,7 @@ func newMiddleware(cfg *config, keys []string, store viewStore) Middleware {
 			return
 		}
 
-		c := store.get()
-		defer func() {
-			c.reset()
-			store.put(c)
-		}()
+		c := newCall(keys)
 		c.fill(hctx, next, route, keys)
 
 		r := c.req.WithContext(context.WithValue(hctx.Context(), callKey{}, c))
@@ -418,15 +392,4 @@ func (c *call) addHeader(name, value string) {
 	c.vals[c.used][0] = value
 	c.hdr[key] = c.vals[c.used][:]
 	c.used++
-}
-
-func (c *call) reset() {
-	c.used = 0
-	clear(c.hdr)
-	clear(c.rhdr)
-	clear(c.vals)
-	c.req = http.Request{}
-	c.url = url.URL{}
-	c.hctx, c.next, c.status = nil, nil, 0
-	c.panicValue, c.panicked = nil, false
 }
