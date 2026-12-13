@@ -197,6 +197,7 @@ func TestNew(t *testing.T) {
 		{name: "counter race", run: runCounterIsSafeForStreamingAdapters},
 		{name: "write deadline", run: runWriteDeadlineThroughTheCounter},
 		{name: "adapter unwrap", run: runAdapterUnwrapSeesThroughTheWrapper},
+		{name: "panic", run: runPanicIsRecorded},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -482,6 +483,7 @@ func TestHandler(t *testing.T) {
 		{name: "flush errors", run: runHandlerFlushErrors},
 		{name: "hijack by capability", run: runHandlerOnlyAdvertisesHijackWhenItCan},
 		{name: "status and hijack", run: runHandlerStatusAndHijack},
+		{name: "panic", run: runHandlerPanicIsRecorded},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -833,5 +835,93 @@ func runHandlerConcurrentState(t *testing.T) {
 	require.Len(t, got.paths, 320)
 	for path, size := range got.paths {
 		assert.Equal(t, int64(len(path)), size)
+	}
+}
+
+// panicCase is a request that ends by a panic: what the handler sent before it, and the record expected.
+type panicCase struct {
+	name       string
+	send       func(w http.ResponseWriter)
+	wantStatus int
+	wantSize   int64
+}
+
+func panicCases() []panicCase {
+	return []panicCase{
+		{name: "after the response started", wantStatus: http.StatusAccepted, wantSize: 7, send: func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte("partial"))
+		}},
+		{name: "after a body without a status", wantStatus: http.StatusOK, wantSize: 1, send: func(w http.ResponseWriter) {
+			_, _ = w.Write([]byte("x"))
+		}},
+		{name: "before anything was sent", wantStatus: 0, send: func(http.ResponseWriter) {}},
+	}
+}
+
+// runPanicIsRecorded checks that a panic crossing the huma middleware is not recovered, and that the one record is
+// still written, with what was sent: no status when nothing was.
+func runPanicIsRecorded(t *testing.T) {
+	t.Helper()
+
+	for _, tt := range panicCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var got []accesslog.Record
+			mw := accesslog.New(accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+				got = append(got, *r)
+			}))
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody)
+			hctx := humatest.NewContext(&huma.Operation{OperationID: "x", Path: "/x"}, req, rec)
+			assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
+				mw(hctx, func(c huma.Context) {
+					// status and body through the context, as a handler does
+					if tt.wantStatus == http.StatusAccepted {
+						c.SetStatus(tt.wantStatus)
+					}
+					if tt.wantSize > 0 {
+						_, _ = c.BodyWriter().Write(make([]byte, tt.wantSize))
+					}
+					panic(http.ErrAbortHandler)
+				})
+			})
+			require.Len(t, got, 1)
+			assert.Equal(t, tt.wantSize, got[0].Size)
+			assert.Equal(t, tt.wantStatus, got[0].Status)
+		})
+	}
+}
+
+// runHandlerPanicIsRecorded is runPanicIsRecorded for the net/http form.
+func runHandlerPanicIsRecorded(t *testing.T) {
+	t.Helper()
+
+	for _, tt := range panicCases() {
+		for _, skip := range []bool{false, true} {
+			t.Run(tt.name+"/skip="+strconv.FormatBool(skip), func(t *testing.T) {
+				t.Parallel()
+				var got []accesslog.Record
+				opts := []accesslog.Option{
+					accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+						got = append(got, *r)
+					}),
+					accesslog.WithRequestSkip(func(*http.Request) bool { return skip }),
+				}
+				h := accesslog.Handler(opts...)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					tt.send(w)
+					panic(http.ErrAbortHandler)
+				}))
+				assert.PanicsWithValue(t, http.ErrAbortHandler, func() { serve(h, "/x") })
+				if skip {
+					assert.Empty(t, got)
+
+					return
+				}
+				require.Len(t, got, 1)
+				assert.Equal(t, tt.wantStatus, got[0].Status)
+				assert.Equal(t, tt.wantSize, got[0].Size)
+			})
+		}
 	}
 }

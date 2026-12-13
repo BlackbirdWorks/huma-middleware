@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -32,6 +33,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/blackbirdworks/huma-middleware/middleware/accesslog"
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
@@ -241,6 +243,7 @@ func runRecoveredResponses(t *testing.T) {
 		wantInBody string
 		wantStatus int
 		nilAPI     bool
+		wantAbort  bool
 	}{
 		{
 			name: "default huma error body", path: pathBoom, wantStatus: 500, wantType: problemCT,
@@ -266,8 +269,8 @@ func runRecoveredResponses(t *testing.T) {
 			},
 		},
 		{
-			name: "response already started is left alone", path: pathLate, wantStatus: http.StatusAccepted,
-			wantType: "text/plain", wantInBody: bodyPartial,
+			name: "response already started is aborted", path: pathLate, wantStatus: http.StatusAccepted,
+			wantType: "text/plain", wantInBody: bodyPartial, wantAbort: true,
 		},
 	}
 	for an, mk := range builders() {
@@ -288,7 +291,11 @@ func runRecoveredResponses(t *testing.T) {
 				registerRoutes(api)
 
 				rec, p := get(h, tt.path)
-				require.Nil(t, p, "the panic is recovered")
+				if tt.wantAbort {
+					assert.Equal(t, http.ErrAbortHandler, p, "a started response is aborted, so that the client sees the cut")
+				} else {
+					require.Nil(t, p, "the panic is recovered")
+				}
 				assert.Equal(t, tt.wantStatus, rec.Code)
 				assert.Equal(t, tt.wantType, rec.Header().Get("Content-Type"))
 				assert.Contains(t, rec.Body.String(), tt.wantInBody)
@@ -418,7 +425,7 @@ func runStartedStreamsAreLeftAlone(t *testing.T) {
 				api.UseMiddleware(recovery.New(api, recovery.WithLogger(logger)))
 				registerStreams(api)
 				rec, p := get(h, tt.path)
-				require.Nil(t, p)
+				assert.Equal(t, http.ErrAbortHandler, p, "the stream is aborted")
 				assert.Equal(t, http.StatusOK, rec.Code)
 				assert.Equal(t, tt.wantBody, rec.Body.String(), "no error body is appended to the stream")
 				assert.Len(t, buf.records(t), 1, "the panic is still logged")
@@ -622,6 +629,7 @@ func TestHandler(t *testing.T) {
 	}{
 		{name: "form", run: runHandlerForm},
 		{name: "interim status and hijack", run: runHandlerInterimStatusAndHijack},
+		{name: "abort on a real server", run: runHandlerAbortOnARealServer},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -641,13 +649,14 @@ func runHandlerForm(t *testing.T) {
 		opts       []recovery.Option
 		wantStatus int
 		wantPanic  bool
+		wantAbort  bool
 	}{
 		{
 			name: "default plain 500", next: func(http.ResponseWriter, *http.Request) { panic(valBoom) },
 			wantStatus: 500, wantBody: "Internal Server Error\n",
 		},
 		{
-			name: "response already started", wantStatus: http.StatusAccepted, wantBody: bodyPartial,
+			name: "response already started", wantAbort: true, wantStatus: http.StatusAccepted, wantBody: bodyPartial,
 			next: func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusAccepted)
 				_, _ = w.Write([]byte(bodyPartial))
@@ -655,14 +664,14 @@ func runHandlerForm(t *testing.T) {
 			},
 		},
 		{
-			name: "started by a write only", wantStatus: http.StatusOK, wantBody: "x",
+			name: "started by a write only", wantAbort: true, wantStatus: http.StatusOK, wantBody: "x",
 			next: func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = w.Write([]byte("x"))
 				panic("late")
 			},
 		},
 		{
-			name: "started by a flush only", wantStatus: http.StatusOK,
+			name: "started by a flush only", wantAbort: true, wantStatus: http.StatusOK,
 			next: func(w http.ResponseWriter, _ *http.Request) {
 				assert.NoError(t, http.NewResponseController(w).Flush())
 				panic("late")
@@ -712,9 +721,14 @@ func runHandlerForm(t *testing.T) {
 			logger, buf := newLogger()
 			h := recovery.Handler(append([]recovery.Option{recovery.WithLogger(logger)}, tt.opts...)...)(tt.next)
 			rec, p := get(h, "/x")
-			assert.Equal(t, tt.wantPanic, p != nil)
+			assert.Equal(t, tt.wantPanic || tt.wantAbort, p != nil)
 			if tt.wantPanic {
 				return
+			}
+			if tt.wantAbort {
+				assert.Equal(t, http.ErrAbortHandler, p)
+			} else {
+				assert.Nil(t, p)
 			}
 			assert.Equal(t, tt.wantStatus, rec.Code)
 			assert.Equal(t, tt.wantBody, rec.Body.String())
@@ -735,6 +749,7 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 		name       string
 		wantStatus int
 		hijackable bool
+		wantAbort  bool
 	}{
 		{
 			name: "an early hint does not count as a started response", wantStatus: http.StatusInternalServerError,
@@ -744,7 +759,7 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 			},
 		},
 		{
-			name: "101 does", wantStatus: http.StatusSwitchingProtocols,
+			name: "101 does", wantAbort: true, wantStatus: http.StatusSwitchingProtocols,
 			next: func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusSwitchingProtocols)
 				panic(valBoom)
@@ -762,7 +777,7 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 			},
 		},
 		{
-			name: "a hijack starts the response: no 500 is written over it", wantStatus: 0, hijackable: true,
+			name: "a hijack starts the response: no 500 is written over it", wantStatus: 0, hijackable: true, wantAbort: true,
 			next: func(w http.ResponseWriter, _ *http.Request) {
 				h, ok := w.(http.Hijacker)
 				if assert.True(t, ok, "a direct assertion works when the writer is a hijacker") {
@@ -773,14 +788,14 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 			},
 		},
 		{
-			name: "a flush starts the response", wantStatus: 0,
+			name: "a flush starts the response", wantStatus: 0, wantAbort: true,
 			next: func(w http.ResponseWriter, _ *http.Request) {
 				assert.NoError(t, http.NewResponseController(w).Flush())
 				panic(valBoom)
 			},
 		},
 		{
-			name: "a plain flusher assertion works too", wantStatus: 0,
+			name: "a plain flusher assertion works too", wantStatus: 0, wantAbort: true,
 			next: func(w http.ResponseWriter, _ *http.Request) {
 				if f, ok := w.(http.Flusher); assert.True(t, ok) {
 					f.Flush()
@@ -800,7 +815,11 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 				w = hijackRecorder{rec}
 			}
 			_, p := get2(h, w)
-			require.Nil(t, p)
+			if tt.wantAbort {
+				assert.Equal(t, http.ErrAbortHandler, p)
+			} else {
+				require.Nil(t, p)
+			}
 			assert.Equal(t, tt.wantStatus, rec.last)
 		})
 	}
@@ -947,4 +966,111 @@ type asyncStreamerCtx struct {
 
 func (a *asyncStreamerCtx) StreamBody(fn func(io.Writer)) {
 	a.done.Go(func() { fn(a.sink) })
+}
+
+// runHandlerAbortOnARealServer checks, over a real connection, that a panic after the response started cuts the
+// response the way net/http does for a panic: the client sees an error (an unexpected EOF on HTTP/1.1, a reset stream
+// on HTTP/2) and not a body that looks complete, the panic is logged once, net/http logs nothing more, and the access
+// log, outside recovery, still writes its one record with the status that was sent.
+func runHandlerAbortOnARealServer(t *testing.T) {
+	t.Helper()
+
+	tests := []struct {
+		name  string
+		huma  bool
+		http2 bool
+		early bool
+	}{
+		{name: "http1 net/http form"},
+		{name: "http1 huma form", huma: true},
+		{name: "http2 net/http form", http2: true},
+		{name: "http2 huma form", huma: true, http2: true},
+		{name: "http1 before the response started", early: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			logger, buf := newLogger()
+			records := make(chan accesslog.Record, 4)
+			emit := accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+				records <- *r
+			})
+			start := func(w http.ResponseWriter, flush func()) {
+				if tt.early {
+					panic(valBoom)
+				}
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(bodyPartial))
+				flush()
+				panic(valBoom)
+			}
+			var h http.Handler
+			if tt.huma {
+				mux := http.NewServeMux()
+				api := humago.New(mux, huma.DefaultConfig("t", "1"))
+				api.UseMiddleware(accesslog.New(emit), recovery.New(api, recovery.WithLogger(logger)))
+				huma.Register(api, huma.Operation{OperationID: "x", Method: http.MethodGet, Path: "/x"},
+					func(context.Context, *empty) (*huma.StreamResponse, error) {
+						return &huma.StreamResponse{Body: func(ctx huma.Context) {
+							ctx.SetHeader("Content-Type", "text/plain")
+							ctx.SetStatus(http.StatusAccepted)
+							_, _ = ctx.BodyWriter().Write([]byte(bodyPartial))
+							if f, ok := ctx.BodyWriter().(http.Flusher); assert.True(t, ok) {
+								f.Flush()
+							}
+							panic(valBoom)
+						}}, nil
+					})
+				h = mux
+			} else {
+				h = accesslog.Handler(emit)(recovery.Handler(recovery.WithLogger(logger))(
+					http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						start(w, func() { assert.NoError(t, http.NewResponseController(w).Flush()) })
+					})))
+			}
+			var serverLog syncBuffer
+			srv := httptest.NewUnstartedServer(h)
+			srv.Config.ErrorLog = log.New(&serverLog, "", 0)
+			srv.EnableHTTP2 = tt.http2
+			if tt.http2 {
+				srv.StartTLS()
+			} else {
+				srv.Start()
+			}
+			defer srv.Close()
+
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/x", http.NoBody)
+			require.NoError(t, err)
+			resp, err := srv.Client().Do(req)
+			if tt.early {
+				require.NoError(t, err)
+				assert.Equal(t, http.StatusInternalServerError, resp.StatusCode, "nothing was sent: the 500 is written")
+				_, err = io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, http.StatusAccepted, resp.StatusCode)
+				body, readErr := io.ReadAll(resp.Body)
+				require.NoError(t, resp.Body.Close())
+				require.Error(t, readErr, "the client sees the cut, not a clean end")
+				if !tt.http2 {
+					assert.ErrorIs(t, readErr, io.ErrUnexpectedEOF)
+				}
+				assert.Equal(t, bodyPartial, string(body))
+			}
+			rec := <-records
+			srv.Close()
+
+			wantStatus := http.StatusAccepted
+			if tt.early {
+				wantStatus = http.StatusInternalServerError
+			}
+			assert.Equal(t, wantStatus, rec.Status)
+			assert.Empty(t, records, "one access record")
+			assert.Len(t, buf.records(t), 1, "the panic is logged once")
+			assert.Empty(t, serverLog.buf.String(), "net/http logs no second stack")
+		})
+	}
 }

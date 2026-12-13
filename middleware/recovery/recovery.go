@@ -15,12 +15,16 @@
 //   - if nothing was written yet, a 500 response is written: through huma's
 //     error model by default (huma.WriteErr), or by the function given with
 //     [WithHandler] / [WithRequestHandler];
-//   - the function given with [WithOnPanic], if any, is called last.
+//   - the function given with [WithOnPanic], if any, is called last;
+//   - if the response had already started, the middleware raises [http.ErrAbortHandler] when it is done, which is
+//     what net/http does for a handler that panics: the server closes the connection without a second log line, so
+//     the client sees a truncated response (an unexpected EOF, or a reset stream) instead of a body that looks
+//     complete. The middleware outside this one sees that abort pass through.
 //
 // The panic value is written to the log record and to the span as text of at
 // most [WithMaxValueRunes] runes (1024 by default).
 //
-// [http.ErrAbortHandler] is not recovered: it is the standard way for a handler
+// [http.ErrAbortHandler] is not recovered or logged: it is the standard way for a handler
 // to abort a response, and it is raised again as the net/http contract says.
 //
 // # Order
@@ -34,8 +38,8 @@
 // With recovery outside tracing, tracing records the panic on the span itself
 // and reports a 500 to its metrics, then raises the panic again; recovery sees
 // no span in the context and only logs and writes the 500. With recovery
-// outside logging, the panic crosses the logging middleware, which writes no
-// access log record for that request.
+// outside the access log, the panic crosses it, and it still writes its one record, with the status
+// that was sent (none when nothing was) and no 500 that this middleware wrote.
 package recovery
 
 import (
@@ -263,10 +267,13 @@ func New(api huma.API, opts ...Option) Middleware {
 			}
 			started := g.wrote.Load()
 			cfg.report(ctx.Context(), v, started)
-			defer cfg.notify(ctx.Context(), v, started)
 			if started {
-				return // the response is already on its way, there is nothing left to write
+				// The response is on its way and cannot be changed: abort the connection, as net/http does for a
+				// panic, so that the client sees the truncation. The panic was logged above.
+				cfg.notify(ctx.Context(), v, started)
+				panic(http.ErrAbortHandler)
 			}
+			defer cfg.notify(ctx.Context(), v, started)
 			switch {
 			case cfg.handler != nil:
 				cfg.handler(ctx, v)
@@ -380,9 +387,13 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 				}
 				started := slot.Started()
 				cfg.report(r.Context(), v, started)
+				if started {
+					// See [New]: abort the connection so that the client sees the truncation.
+					cfg.notify(r.Context(), v, started)
+					panic(http.ErrAbortHandler)
+				}
 				defer cfg.notify(r.Context(), v, started)
 				switch {
-				case started:
 				case cfg.reqHandler != nil:
 					cfg.reqHandler(out, r, v)
 				default:

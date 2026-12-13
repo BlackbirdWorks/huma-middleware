@@ -187,8 +187,8 @@ func runSlotsContextReplaced(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, recs[0].Status)
 }
 
-// runSlotsPanicStarted panics after the response started: recovery, which holds the slot, writes nothing more, and
-// the access log keeps the status that was sent.
+// runSlotsPanicStarted panics after the response started: recovery, which holds the slot, writes nothing more and
+// aborts the response, and the access log, outside it, still writes its one record with the status that was sent.
 func runSlotsPanicStarted(t *testing.T) {
 	t.Helper()
 
@@ -198,7 +198,7 @@ func runSlotsPanicStarted(t *testing.T) {
 		panic("late")
 	}))
 	rec := httptest.NewRecorder()
-	slotGet(h, rec)
+	assert.PanicsWithValue(t, http.ErrAbortHandler, func() { slotGet(h, rec) })
 
 	assert.Equal(t, http.StatusAccepted, rec.Code)
 	assert.Equal(t, "partial", rec.Body.String())

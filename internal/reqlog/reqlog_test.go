@@ -94,6 +94,23 @@ func TestClientID(t *testing.T) {
 			want: strings.Repeat("a", reqlog.MaxIDLen-1),
 		},
 		{name: "invalid bytes", id: strings.Repeat("\xff", 1000), want: strings.Repeat("\xff", reqlog.MaxIDLen)},
+		{name: "stray continuation bytes", id: strings.Repeat("\x80", 1000), want: strings.Repeat("\x80", reqlog.MaxIDLen)},
+		{
+			name: "three byte character over the bound",
+			id:   strings.Repeat("a", reqlog.MaxIDLen-1) + "日" + "tail",
+			want: strings.Repeat("a", reqlog.MaxIDLen-1),
+		},
+		{
+			name: "four byte character over the bound",
+			id:   strings.Repeat("a", reqlog.MaxIDLen-2) + "😀" + "tail",
+			want: strings.Repeat("a", reqlog.MaxIDLen-2),
+		},
+		{
+			name: "character ends at the bound",
+			id:   strings.Repeat("a", reqlog.MaxIDLen-2) + "é" + "tail",
+			want: strings.Repeat("a", reqlog.MaxIDLen-2) + "é",
+		},
+		{name: "only spaces", id: strings.Repeat(" ", 300), want: strings.Repeat(" ", reqlog.MaxIDLen)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

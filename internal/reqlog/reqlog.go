@@ -61,14 +61,19 @@ const MaxIDLen = 256
 
 // ClientID returns the request ID the client sent as the logs keep it: cut to [MaxIDLen] bytes at a character
 // boundary. A shorter ID is returned as it is, without a copy. The record handlers escape control characters and
-// invalid UTF-8, so only the length needs a bound here.
+// invalid UTF-8, so only the length needs a bound here. The cut moves back at most [utf8.UTFMax]-1 bytes, to the
+// start of a character; where the bytes are not valid UTF-8 (no start within that distance) the cut stays at
+// [MaxIDLen], so a long run of stray continuation bytes does not empty the ID.
 func ClientID(id string) string {
 	if len(id) <= MaxIDLen {
 		return id
 	}
 	n := MaxIDLen
-	for n > 0 && !utf8.RuneStart(id[n]) {
+	for back := 0; back < utf8.UTFMax-1 && !utf8.RuneStart(id[n]); back++ {
 		n--
+	}
+	if !utf8.RuneStart(id[n]) {
+		n = MaxIDLen
 	}
 
 	return id[:n]

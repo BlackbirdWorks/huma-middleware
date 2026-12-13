@@ -109,7 +109,12 @@ func FuzzHandler(f *testing.F) {
 
 			return
 		}
-		require.NotPanics(t, run)
+		if partial {
+			// a started response is aborted after the record and the hook: the client sees the cut
+			require.PanicsWithValue(t, http.ErrAbortHandler, run, "a started response is aborted")
+		} else {
+			require.NotPanics(t, run)
+		}
 		assert.Equal(t, 1, hooks)
 		lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
 		require.Len(t, lines, 1, "one record per panic: %q", buf.String())
