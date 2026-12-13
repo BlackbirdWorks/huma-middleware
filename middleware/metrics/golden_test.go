@@ -10,27 +10,39 @@ import (
 	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
 )
 
-// goldenRows is the output of a known consumer configuration: the subsystem "service" with native histograms. For
+// goldenRows is the output of two configurations, both the subsystem "service" with native histograms: the defaults,
+// and the one of a consumer that labels the requests no route served by their path ([metrics.WithUnmatchedPaths]). For
 // the fixed requests of [goldenRequests] it must produce the names, help, types, label sets, counts, bucket bounds and
 // size sums of the fixture file, which was made by a metrics middleware that this package replaces, run unchanged on
 // the same scenario. Only what does not depend on the clock is in it: the sums of the durations are left out.
 func goldenRows() []row {
-	return []row{{
-		name:     "prefixed native histograms output",
-		ownClock: true,
-		opts: []metrics.Option{
-			metrics.WithSubsystem("service"),
-			metrics.WithHistogramOpts(func(opts prometheus.HistogramOpts) prometheus.HistogramOpts {
-				opts.NativeHistogramBucketFactor = 1.1
-				opts.NativeHistogramMaxBucketNumber = 160
+	native := metrics.WithHistogramOpts(func(opts prometheus.HistogramOpts) prometheus.HistogramOpts {
+		opts.NativeHistogramBucketFactor = 1.1
+		opts.NativeHistogramMaxBucketNumber = 160
 
-				return opts
-			}),
+		return opts
+	})
+
+	return []row{
+		{
+			name:     "prefixed native histograms output",
+			ownClock: true,
+			opts:     []metrics.Option{metrics.WithSubsystem("service"), native},
+			requests: goldenRequests(),
+			fixture:  "metrics/prefixed_native_histograms.txt",
+			want:     outcome{built: true, exposition: "set from the fixture"},
 		},
-		requests: goldenRequests(),
-		fixture:  "metrics/prefixed_native_histograms.txt",
-		want:     outcome{built: true, exposition: "set from the fixture"},
-	}}
+		{
+			// the compatibility configuration: the requests that no route served are labelled by their path, as the
+			// middleware that this package replaces does
+			name:     "prefixed native histograms output, unmatched paths",
+			ownClock: true,
+			opts:     []metrics.Option{metrics.WithSubsystem("service"), native, metrics.WithUnmatchedPaths()},
+			requests: goldenRequests(),
+			fixture:  "metrics/prefixed_native_histograms_unmatched_paths.txt",
+			want:     outcome{built: true, exposition: "set from the fixture"},
+		},
+	}
 }
 
 const goldenHost = "example.com"
@@ -57,7 +69,7 @@ func goldenRequests() []request {
 		{host: goldenHost, path: "/served/two"},
 		{host: goldenHost, path: "/missing"},
 		{host: "host-x.example", path: "/missing/else"},
-		{method: "BREW", host: goldenHost, path: "/items/4"},
+		{method: brewMethod, host: goldenHost, path: "/items/4"},
 		{method: http.MethodHead, host: goldenHost, path: "/items/5"},
 	}
 

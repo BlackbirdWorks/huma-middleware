@@ -2,11 +2,27 @@
 // big the requests and the responses are, by status code, method, host and route.
 //
 // The route is the pattern of the [http.ServeMux] that served the request, not its path, so the number of series stays
-// bounded: the parameters of a pattern are written ":name" and a rest-of-path parameter "*" (see [RoutePattern]).
-// The values that the client chooses are bounded too: the host, and the path of a request that no route served, get
-// a series each for the first 64 values (of at most 256 bytes, repaired to UTF-8) that come with a served request (a
-// status below 400) and are "other" past that, the method is "other" unless it is a standard one, and a refused request
-// (a status of 400 and above) takes no new slot.
+// bounded: the parameters of a pattern are written ":name" and a rest-of-path parameter "*" (see [RoutePattern]). A
+// request that no route served has the one `url` value [UnmatchedLabel], whatever its path ([WithUnmatchedPaths] labels
+// it by its path instead).
+//
+// # Internet-facing defaults
+//
+// Every value that a client can choose is bounded, and the defaults are the safe ones for a server on the public
+// internet; the looser behaviour is an option. The `method` is one of the nine standard methods or "other". The `code`
+// is the status that the server sent: 100 to 999, any other number is "other". The `url` of a routed request is its
+// pattern; of any other request [UnmatchedLabel]. The `host` is folded before it takes a slot (lower case in ASCII, one
+// trailing dot dropped, the port kept, so "Example.COM", "example.com" and "example.com." are one host), repaired to
+// UTF-8, and over 256 bytes it is "other"; the first 64 distinct hosts of served requests take a slot each (a status
+// below 400, a refused request takes none) and the rest are "other". Pass [WithHosts] on an internet-facing server:
+// then only the hosts you name get a value, no host that a client sends takes a slot, and the 64 slots can not be
+// filled before your real hosts arrive. [WithUnmatchedPaths] gives a request that no route served its path as `url`
+// (the first 64 distinct paths of served requests, then "other"): its cost is hosts times paths times methods series.
+//
+// The series of each of the four metrics are at most: the codes that the server sends, times the methods (10, the nine
+// standard ones and "other"), times the hosts (65 by default, 64 and "other"; the number of [WithHosts] plus one),
+// times the urls (the registered patterns plus one for [UnmatchedLabel]; with [WithUnmatchedPaths] the patterns plus
+// 65). A histogram has the series of its buckets for each of them.
 //
 // The metrics are registered with the [prometheus.Registerer] that is passed in, never with the default registry. The
 // names are `requests_total`, `request_duration_seconds`, `response_size_bytes` and `request_size_bytes`, with the
@@ -15,7 +31,9 @@
 //
 // A request that ends by a panic is counted when its response had started (the status that was sent, the bytes
 // written), because the client saw an answer, cut short; a panic that sent nothing is not counted. The panic is not
-// recovered here: it goes on to the recovery middleware or to the server.
+// recovered here: it goes on to the recovery middleware or to the server. A panic after the connection was hijacked
+// (a websocket upgrade) is not counted either: no status was sent to the client, and the middleware does not invent
+// one; a hijacked connection that ends normally is counted with the status 200.
 //
 // # Cost
 //
@@ -45,6 +63,10 @@ type Middleware = func(http.Handler) http.Handler
 // the default registry unless the caller passes it.
 var ErrNoRegisterer = errors.New("metrics: no prometheus registerer")
 
+// ErrHosts is returned by [Handler] for the hosts of [WithHosts] when the list is empty, or a host is empty or longer
+// than 256 bytes.
+var ErrHosts = errors.New("metrics: invalid hosts")
+
 // ErrHistogramOpts is returned by [Handler] when the histogram options that [WithHistogramOpts] makes are refused by
 // the Prometheus client (buckets that do not increase, for one).
 var ErrHistogramOpts = errors.New("metrics: invalid histogram options")
@@ -67,10 +89,14 @@ type request struct {
 
 // Handler returns the metrics middleware for a plain [http.Handler] and registers its collectors with reg. It fails
 // for a nil registerer and when a collector is already registered (the metrics are registered once: share the
-// returned middleware between the servers of a process). The label values that the client chooses are bounded: 64 for
-// the host and for the path of an unrouted request, then "other"; see the package documentation.
+// returned middleware between the servers of a process), or an option is invalid ([ErrHosts]). The label values that
+// the client chooses are bounded, with the defaults that are safe on the internet; see the package documentation.
 func Handler(reg prometheus.Registerer, opts ...Option) (Middleware, error) {
-	cfg := newConfig(opts)
+	cfg, err := newConfig(opts)
+	if err != nil {
+		return nil, err
+	}
+
 	if reg == nil {
 		return nil, ErrNoRegisterer
 	}
@@ -85,12 +111,22 @@ func Handler(reg prometheus.Registerer, opts ...Option) (Middleware, error) {
 	}
 
 	vecs.series = newSeriesCache()
+	// the host (and with WithUnmatchedPaths the path of a request that no route serves) comes from the client: the
+	// number of values of these labels is bounded, the others are counted as "other".
+	hosts := newLabelGuard(maxClientLabelValues, true)
+	if cfg.hosts != nil {
+		hosts = newFixedGuard(cfg.hosts)
+	}
+
+	var paths *labelGuard
+	if cfg.paths {
+		paths = newLabelGuard(maxClientLabelValues, false)
+	}
+
 	c := &collector{
-		vecs: vecs,
-		// the host and the path of a request that no route serves come from the client: the number of values of these
-		// labels is bounded, the others are counted as "other".
-		hosts:  newLabelGuard(maxClientLabelValues),
-		paths:  newLabelGuard(maxClientLabelValues),
+		vecs:   vecs,
+		hosts:  hosts,
+		paths:  paths,
 		routes: newRouteLabels(),
 		series: vecs.series,
 		clock:  cfg.clock,

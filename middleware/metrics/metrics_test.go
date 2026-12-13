@@ -77,6 +77,7 @@ type request struct {
 	status   int
 	times    int
 	panics   bool
+	lenient  bool
 }
 
 // wireRequest is a request that a real server gets: handle is the handler behind the middleware, flushed gets what
@@ -131,13 +132,18 @@ func seriesRow(name string, rq request, series map[string]int) row {
 	return row{name: name, requests: []request{rq}, want: outcome{built: true, series: series}}
 }
 
+// seriesRowOpts is [seriesRow] for a middleware that is given options.
+func seriesRowOpts(name string, rq request, series map[string]int, opts ...metrics.Option) row {
+	return row{name: name, opts: opts, requests: []request{rq}, want: outcome{built: true, series: series}}
+}
+
 // oneSeries is the series of a served request of GET on the route.
 func oneSeries(code, route string) map[string]int {
 	return map[string]int{"code=" + code + ",host=example.com,method=GET,url=" + route: 1}
 }
 
-// refusedSeries is the series of a refused request: its host is "other".
-func refusedSeries(code string) map[string]int {
+// otherHostURLeries is the series of a refused request: its host is "other".
+func otherHostURLeries(code string) map[string]int {
 	return map[string]int{"code=" + code + ",host=other,method=GET,url=/s": 1}
 }
 
@@ -155,32 +161,49 @@ func seriesRows() []row {
 		seriesRow("a refused status without a label of its own",
 			request{handler: routed("GET /items/{id}", http.StatusTeapot, tea), path: items42},
 			map[string]int{"code=418,host=other,method=GET,url=/items/:id": 1}),
-		seriesRow("no route, a served path", request{handler: routed("/", http.StatusOK, tea), path: "/nowhere"},
-			map[string]int{"code=200,host=example.com,method=GET,url=/nowhere": 1}),
-		seriesRow("no route, a refused path is other",
-			request{handler: routed("/", http.StatusNotFound, ""), path: "/nowhere"},
-			map[string]int{"code=404,host=other,method=GET,url=other": 1}),
+		seriesRow(
+			"no route, a served path is unmatched",
+			request{handler: routed("/", http.StatusOK, tea), path: nowhere},
+			map[string]int{"code=200,host=example.com,method=GET,url=" + metrics.UnmatchedLabel: 1},
+		),
+		seriesRow("no route, a refused path is unmatched",
+			request{handler: routed("/", http.StatusNotFound, ""), path: nowhere},
+			map[string]int{"code=404,host=other,method=GET,url=" + metrics.UnmatchedLabel: 1}),
+		seriesRowOpts("no route, a served path, labelled by path",
+			request{handler: routed("/", http.StatusOK, tea), path: nowhere},
+			map[string]int{"code=200,host=example.com,method=GET,url=/nowhere": 1}, metrics.WithUnmatchedPaths()),
+		seriesRowOpts("no route, a refused path is other, labelled by path",
+			request{handler: routed("/", http.StatusNotFound, ""), path: nowhere},
+			map[string]int{"code=404,host=other,method=GET,url=other": 1}, metrics.WithUnmatchedPaths()),
+		seriesRowOpts("a path that is not utf-8 is repaired, labelled by path",
+			request{handler: routed("/", http.StatusOK, ""), path: "/%ff"},
+			map[string]int{"code=200,host=example.com,method=GET,url=/\uFFFD": 1}, metrics.WithUnmatchedPaths()),
+		seriesRowOpts("a path too long is other, labelled by path",
+			request{handler: routed("/", http.StatusOK, ""), path: "/" + strings.Repeat("p", 256)},
+			map[string]int{"code=200,host=example.com,method=GET,url=other": 1}, metrics.WithUnmatchedPaths()),
+		seriesRow("a path too long is unmatched",
+			request{handler: routed("/", http.StatusOK, ""), path: "/" + strings.Repeat("p", 256)},
+			map[string]int{"code=200,host=example.com,method=GET,url=" + metrics.UnmatchedLabel: 1}),
+		seriesRow(
+			"a pattern that names no route is unmatched",
+			request{handler: routed("", http.StatusOK, ""), path: "/a"},
+			map[string]int{"code=200,host=example.com,method=GET,url=" + metrics.UnmatchedLabel: 1},
+		),
 		seriesRow("a method the client made up",
-			request{handler: routed("/", http.StatusOK, ""), method: "BREW", path: "/x"},
-			map[string]int{"code=200,host=example.com,method=other,url=/x": 1}),
+			request{handler: routed("/", http.StatusOK, ""), method: brewMethod, path: "/x"},
+			map[string]int{"code=200,host=example.com,method=other,url=" + metrics.UnmatchedLabel: 1}),
 		seriesRow("an invalid host is repaired",
 			request{handler: routed("GET /items/{id}", http.StatusOK, ""), path: item1, host: "\xff.example"},
 			map[string]int{"code=200,host=\uFFFD.example,method=GET,url=/items/:id": 1}),
 		seriesRow("a host too long is other",
 			request{handler: routed("GET /items/{id}", http.StatusOK, ""), path: item1, host: strings.Repeat("h", 257)},
 			map[string]int{"code=200,host=other,method=GET,url=/items/:id": 1}),
-		seriesRow("a path too long is other",
-			request{handler: routed("/", http.StatusOK, ""), path: "/" + strings.Repeat("p", 256)},
-			map[string]int{"code=200,host=example.com,method=GET,url=other": 1}),
 		seriesRow("a tab after the method",
 			request{handler: routed("GET\t/items/{id}", http.StatusOK, tea), path: items42},
 			map[string]int{items200: 1}),
 		seriesRow("several spaces after the method",
 			request{handler: routed("GET  /items/{id}", http.StatusOK, tea), path: items42},
 			map[string]int{items200: 1}),
-		seriesRow("a path that is not utf-8 is repaired",
-			request{handler: routed("/", http.StatusOK, ""), path: "/%ff"},
-			map[string]int{"code=200,host=example.com,method=GET,url=/\uFFFD": 1}),
 		seriesRow("a panic before the response started is not counted",
 			request{handler: abort(func(http.ResponseWriter) {}), path: abortURL, panics: true}, map[string]int{}),
 		seriesRow("a panic after the status is counted with it",
@@ -201,14 +224,103 @@ func seriesRows() []row {
 				panics: true,
 			},
 			map[string]int{}),
+		seriesRow("a code of 999 has its label", request{handler: routed("GET /s", 999, ""), path: "/s", lenient: true},
+			map[string]int{"code=999,host=other,method=GET,url=/s": 1}),
+		seriesRow("a code above 999 is other", request{handler: routed("GET /s", 1000, ""), path: "/s", lenient: true},
+			map[string]int{"code=other,host=other,method=GET,url=/s": 1}),
+		seriesRow("a code below 100 is other", request{handler: routed("GET /s", 99, ""), path: "/s", lenient: true},
+			map[string]int{"code=other,host=example.com,method=GET,url=/s": 1}),
 		seriesRow("204", status(http.StatusNoContent), oneSeries("204", "/s")),
 		seriesRow("304", status(http.StatusNotModified), oneSeries("304", "/s")),
-		seriesRow("400", status(http.StatusBadRequest), refusedSeries("400")),
-		seriesRow("401", status(http.StatusUnauthorized), refusedSeries("401")),
-		seriesRow("403", status(http.StatusForbidden), refusedSeries("403")),
-		seriesRow("404", status(http.StatusNotFound), refusedSeries("404")),
-		seriesRow("413", status(http.StatusRequestEntityTooLarge), refusedSeries("413")),
-		seriesRow("500", status(http.StatusInternalServerError), refusedSeries("500")),
+		seriesRow("400", status(http.StatusBadRequest), otherHostURLeries("400")),
+		seriesRow("401", status(http.StatusUnauthorized), otherHostURLeries("401")),
+		seriesRow("403", status(http.StatusForbidden), otherHostURLeries("403")),
+		seriesRow("404", status(http.StatusNotFound), otherHostURLeries("404")),
+		seriesRow("413", status(http.StatusRequestEntityTooLarge), otherHostURLeries("413")),
+		seriesRow("500", status(http.StatusInternalServerError), otherHostURLeries("500")),
+	}
+}
+
+// hostRows check the host label: spellings of one host are one series, the port is kept, and with [metrics.WithHosts]
+// only the named hosts have a label of their own.
+func hostRows() []row {
+	at := func(host string) request {
+		return request{handler: routed("GET /s", http.StatusOK, ""), path: "/s", host: host}
+	}
+	one := func(host string) map[string]int {
+		return map[string]int{"code=200,host=" + host + ",method=GET,url=/s": 1}
+	}
+	hosts := metrics.WithHosts(aExample, "B.Example.:8080")
+
+	return []row{
+		{
+			name:     "spellings of one host are one series",
+			requests: []request{at("Example.COM"), at("example.com"), at("example.com."), at("EXAMPLE.com")},
+			want:     outcome{built: true, series: map[string]int{"code=200,host=example.com,method=GET,url=/s": 4}},
+		},
+		{
+			name: "a spelling that is seen again comes from the cache",
+			requests: []request{
+				{handler: routed("GET /s", http.StatusOK, ""), path: "/s", host: "Example.COM", times: 3},
+			},
+			want: outcome{built: true, series: map[string]int{"code=200,host=example.com,method=GET,url=/s": 3}},
+		},
+		seriesRow("the port stays", at("Example.COM.:8080"), one("example.com:8080")),
+		seriesRow("another port is another host", at("example.com:9090"), one("example.com:9090")),
+		seriesRow(
+			"an ipv6 literal is lower-cased in its brackets",
+			at("[2001:DB8::A]:8080"),
+			one("[2001:db8::a]:8080"),
+		),
+		seriesRow("an ipv6 literal without a port", at("[::FFFF:1.2.3.4]"), one("[::ffff:1.2.3.4]")),
+		seriesRow("only one trailing dot is dropped", at("example.com.."), one("example.com.")),
+		seriesRow("an invalid host is folded and repaired", at("\xffABC.Example."), one("\uFFFDabc.example")),
+		seriesRowOpts("a named host", at("A.Example"), one(aExample), hosts),
+		seriesRowOpts(
+			"a named host with a port and a trailing dot",
+			at("b.example.:8080"),
+			one("b.example:8080"),
+			hosts,
+		),
+		seriesRowOpts("another port of a named host is no named host", at("b.example:9090"),
+			map[string]int{otherHostURL: 1}, hosts),
+		seriesRowOpts("a host that is not named is other", at("evil.example"),
+			map[string]int{otherHostURL: 1}, hosts),
+		seriesRowOpts("a host that is too long is other", at(strings.Repeat("h", 257)),
+			map[string]int{otherHostURL: 1}, hosts),
+		seriesRowOpts("a refused request of a named host keeps its label",
+			request{handler: routed("GET /s", http.StatusNotFound, ""), path: "/s", host: aExample},
+			map[string]int{"code=404,host=a.example,method=GET,url=/s": 1}, hosts),
+		{
+			name: "no host that is not named takes a slot",
+			opts: []metrics.Option{metrics.WithHosts(aExample)},
+			requests: []request{
+				{
+					status: http.StatusOK,
+					times:  200,
+					vary:   func(req *http.Request, i int) { req.Host = "h" + strconv.Itoa(i) },
+				},
+				{status: http.StatusOK, host: aExample},
+			},
+			want: outcome{built: true, series: map[string]int{
+				"code=200,host=other,method=GET,url=unmatched":     200,
+				"code=200,host=a.example,method=GET,url=unmatched": 1,
+			}},
+		},
+		{
+			name: "no hosts",
+			opts: []metrics.Option{metrics.WithHosts()},
+			want: outcome{err: metrics.ErrHosts.Error() + ": empty list"},
+		},
+		{
+			name: "an empty host",
+			opts: []metrics.Option{metrics.WithHosts(aExample, "")},
+			want: outcome{err: metrics.ErrHosts.Error() + ": \"\""},
+		},
+		{
+			name: "a host over the cap", opts: []metrics.Option{metrics.WithHosts(strings.Repeat("h", 257))},
+			want: outcome{err: metrics.ErrHosts.Error() + ": \"" + strings.Repeat("h", 257) + "\""},
+		},
 	}
 }
 
@@ -276,12 +388,63 @@ func varyHostPath(req *http.Request, i int) {
 	req.URL.Path = "/p" + strconv.Itoa(i)
 }
 
+// floodMethods are the nine methods of the flood: eight standard ones and one that the client made up.
+func floodMethods() []string {
+	return []string{
+		http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
+		http.MethodOptions, http.MethodTrace, brewMethod,
+	}
+}
+
+const (
+	// floodMethodBound is the number of method label values the flood can make: the eight standard methods and "other".
+	floodMethodBound = 9
+	boundHosts       = 100
+	boundMethods     = 9
+	boundURLs        = 4
+)
+
+// boundMux has three routes and a catch-all, all answering 200.
+func boundMux() http.Handler {
+	mux := http.NewServeMux()
+	ok := func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") }
+
+	for _, pattern := range []string{"/a", "/b", "/c", "/"} {
+		mux.HandleFunc(pattern, ok)
+	}
+
+	return mux
+}
+
+// floodMatrix is a row: 100 hosts x 100 paths x 9 methods against a catch-all handler that answers 200, which makes
+// exactly distinct series.
+func floodMatrix(name string, distinct int, opts ...metrics.Option) row {
+	const hosts, paths = 100, 100
+
+	return row{
+		name: name, opts: opts,
+		requests: []request{{
+			handler: boundMux(), times: hosts * paths * floodMethodBound,
+			vary: func(req *http.Request, i int) {
+				req.Host = "h" + strconv.Itoa(i%hosts)
+				if i%hosts == 0 {
+					req.Host = "A.Example."
+				}
+
+				req.URL.Path = "/p" + strconv.Itoa((i/hosts)%paths)
+				req.Method = floodMethods()[(i/(hosts*paths))%floodMethodBound]
+			},
+		}},
+		want: outcome{built: true, distinct: distinct, total: hosts * paths * floodMethodBound},
+	}
+}
+
 // cardinalityRows check that the series that the client can make are bounded: the hosts and the paths of requests
 // no route serves, the methods, the patterns and the combinations that are cached.
 func cardinalityRows() []row {
-	flood := func(name string, rq request, distinct, total int) row {
+	flood := func(name string, rq request, distinct, total int, opts ...metrics.Option) row {
 		return row{
-			name: name, requests: []request{rq},
+			name: name, opts: opts, requests: []request{rq},
 			want: outcome{built: true, distinct: distinct, total: total},
 		}
 	}
@@ -289,6 +452,30 @@ func cardinalityRows() []row {
 	return []row{
 		flood("100000 hosts, methods and paths of served requests",
 			request{status: http.StatusOK, times: 100_000, vary: varyHostPath}, maxHost+1, 100_000),
+		flood(
+			"100000 hosts and paths of served requests, labelled by path",
+			request{
+				status: http.StatusOK,
+				times:  100_000,
+				vary:   varyHostPath,
+			},
+			maxHost+1,
+			100_000,
+			metrics.WithUnmatchedPaths(),
+		),
+		flood("more spellings of one host than are remembered", request{
+			status: http.StatusOK, times: 1000,
+			vary: func(req *http.Request, i int) {
+				name := []byte("abcdefghij.example")
+				for bit := range 10 {
+					if i&(1<<bit) != 0 {
+						name[bit] -= 'a' - 'A'
+					}
+				}
+
+				req.Host = string(name)
+			},
+		}, 1, 1000),
 		flood("100000 methods", request{
 			status: http.StatusOK,
 			times:  100_000,
@@ -307,6 +494,30 @@ func cardinalityRows() []row {
 			status: http.StatusOK, times: 1500,
 			pattern: func(i int) string { return "GET /r" + strconv.Itoa(i) + "/{id}" },
 		}, 1500, 1500),
+		floodMatrix("flood: 100 hosts x 100 paths x 9 methods, defaults", floodMethodBound*(maxHost+1)),
+		floodMatrix("flood: 100 hosts x 100 paths x 9 methods, one named host", floodMethodBound*2,
+			metrics.WithHosts(aExample)),
+		floodMatrix("flood: 100 hosts x 100 paths x 9 methods, labelled by path",
+			floodMethodBound*(maxHost+1)*(maxHost+1), metrics.WithUnmatchedPaths()),
+		{
+			// the series bound of the package documentation: codes x methods x hosts x urls
+			name: "series bound",
+			requests: []request{{
+				handler: boundMux(), times: boundHosts * boundMethods * boundURLs,
+				vary: func(req *http.Request, i int) {
+					req.Host = "h" + strconv.Itoa(i%boundHosts)
+					req.Method = floodMethods()[(i/boundHosts)%boundMethods]
+					req.URL.Path = []string{"/a", "/b", "/c", nowhere}[(i/(boundHosts*boundMethods))%boundURLs]
+				},
+			}},
+			// one code (200) x 9 method values (eight standard, and BREW as "other") x 65 hosts (64 and "other") x
+			// 4 urls (three patterns and the unmatched label)
+			want: outcome{
+				built:    true,
+				distinct: 1 * 9 * (maxHost + 1) * 4,
+				total:    boundHosts * boundMethods * boundURLs,
+			},
+		},
 		{
 			// requests that come at once, over the paths that fill the guards and the caches
 			name: "concurrent requests are all counted", workers: 8,
@@ -366,6 +577,27 @@ func wireRows() []row {
 			want: served("/hijack"),
 		},
 		{
+			// no status was sent: the connection was handed over, and the panic ends the request
+			name: "panic after a hijack",
+			wire: &wireRequest{
+				path: "/hijack-panic",
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) {
+					conn, buffered, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						return
+					}
+
+					defer func() { _ = conn.Close() }()
+
+					_, _ = buffered.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nraw!")
+					_ = buffered.Flush()
+
+					panic(http.ErrAbortHandler)
+				},
+			},
+			want: outcome{built: true, series: map[string]int{}},
+		},
+		{
 			name: "panic after the headers",
 			wire: &wireRequest{
 				path: "/cut",
@@ -411,7 +643,7 @@ func TestHandler(t *testing.T) {
 	t.Parallel()
 
 	tests := slices.Concat(
-		seriesRows(), sizeRows(), registrationRows(), cardinalityRows(), wireRows(), goldenRows(),
+		seriesRows(), hostRows(), sizeRows(), registrationRows(), cardinalityRows(), wireRows(), goldenRows(),
 	)
 
 	for _, tt := range tests {
@@ -641,6 +873,13 @@ func send(t *testing.T, mw metrics.Middleware, rq request, i int) {
 
 	if rq.panics {
 		require.PanicsWithValue(t, http.ErrAbortHandler, func() { serve(mw(handler), req) })
+
+		return
+	}
+
+	if rq.lenient {
+		// a writer that takes any status: the recorder of net/http refuses a code outside 100 to 999
+		mw(handler).ServeHTTP(&nullWriter{h: http.Header{}}, req)
 
 		return
 	}

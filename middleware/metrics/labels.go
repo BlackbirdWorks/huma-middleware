@@ -145,14 +145,22 @@ func (c *seriesCache) put(key metricKey, series children) {
 	c.snap.Store(&next)
 }
 
-// routeValue is the url label of a request: its route, or its path when no route serves it (a guarded value: the path
-// is the client's).
+// UnmatchedLabel is the value of the url label of a request that no route served, unless [WithUnmatchedPaths] labels it
+// by its path. It can not be the label of a route: the label of a route is a pattern of the mux, which holds a slash.
+const UnmatchedLabel = "unmatched"
+
+// routeValue is the url label of a request: its route, or when no route serves it [UnmatchedLabel] (or, with
+// [WithUnmatchedPaths], its path through a guard: the path is the client's).
 func routeValue(r *http.Request, routes *routeLabels, paths *labelGuard, admit bool) string {
 	if route, ok := routes.cached(r.Pattern); ok {
 		return route
 	}
 
 	if namesPath(r.Pattern) {
+		if paths == nil {
+			return UnmatchedLabel
+		}
+
 		return paths.value(r.URL.Path, admit)
 	}
 
@@ -181,9 +189,20 @@ func statusValue(status int) string {
 	case http.StatusInternalServerError:
 		return "500"
 	default:
+		if status < minStatus || status > maxStatus {
+			return otherLabel
+		}
+
 		return strconv.Itoa(status)
 	}
 }
+
+// minStatus and maxStatus are the bounds of an HTTP status code (RFC 9110 section 15): a code outside them is not
+// a status the server could have sent, and takes no label of its own.
+const (
+	minStatus = 100
+	maxStatus = 999
+)
 
 // maxRouteLabels is the number of route labels that are kept. The mux sets the pattern of a request from the
 // patterns it was given, so there are as many as there are routes; the limit only guards against a mux that
@@ -243,55 +262,178 @@ func methodValue(method string) string {
 	}
 }
 
-// labelGuard limits the values of a label that the client chooses: the first limit values (of at most
-// maxClientLabelLen bytes, repaired to UTF-8) that come with a served request are kept, every other value is "other".
-// Its memory is bounded by the limit, and steady-state reads are lock-free via a copy-on-write snapshot.
-type labelGuard struct {
-	snap  atomic.Pointer[map[string]struct{}]
-	limit int
-	mu    sync.Mutex
+// maxAliases is how many spellings of a label value (a raw host that is folded or repaired) are remembered, so that a
+// value that needs folding is resolved from the cache after its first sight, without an allocation.
+const maxAliases = 4 * maxClientLabelValues
+
+// guardState is one snapshot of a [labelGuard]: the labels that hold a slot, and the raw values already resolved.
+type guardState struct {
+	labels  map[string]struct{}
+	resolve map[string]string
 }
 
-func newLabelGuard(limit int) *labelGuard {
-	g := &labelGuard{limit: limit}
-	m := make(map[string]struct{}, limit)
-	g.snap.Store(&m)
+// labelGuard limits the values of a label that the client chooses: the first limit values (of at most
+// maxClientLabelLen bytes, repaired to UTF-8, and folded when fold is set) that come with a served request are kept,
+// every other value is "other". With a fixed list nothing the client sends takes a slot: only the values of the list
+// are kept. Its memory is bounded by the limit, and steady-state reads are lock-free via a copy-on-write snapshot.
+type labelGuard struct {
+	snap  atomic.Pointer[guardState]
+	limit int
+	mu    sync.Mutex
+	fold  bool
+	fixed bool
+}
+
+// newLabelGuard is a guard of the first limit values; fold normalises a host before it takes a slot.
+func newLabelGuard(limit int, fold bool) *labelGuard {
+	g := &labelGuard{limit: limit, fold: fold}
+	g.snap.Store(&guardState{labels: map[string]struct{}{}, resolve: map[string]string{}})
 
 	return g
 }
 
-func (g *labelGuard) value(label string, admit bool) string {
-	if len(label) > maxClientLabelLen {
-		return otherLabel
+// newFixedGuard is a guard that keeps exactly the values of the list (already normalised), and no other.
+func newFixedGuard(values []string) *labelGuard {
+	g := &labelGuard{fold: true, fixed: true}
+	st := &guardState{labels: make(map[string]struct{}, len(values)), resolve: map[string]string{}}
+
+	for _, v := range values {
+		st.labels[v] = struct{}{}
+		st.resolve[v] = v
+	}
+
+	g.snap.Store(st)
+
+	return g
+}
+
+// normalize is the label a raw value would take: folded when the guard folds, repaired to UTF-8.
+func (g *labelGuard) normalize(raw string) string {
+	if g.fold {
+		raw = foldHost(raw)
 	}
 
 	// a value that is not UTF-8 is repaired before it is kept, as Prometheus refuses such a label value
-	label = strings.ToValidUTF8(label, "\uFFFD")
+	return strings.ToValidUTF8(raw, "\uFFFD")
+}
 
-	if _, ok := (*g.snap.Load())[label]; ok {
+func (g *labelGuard) value(raw string, admit bool) string {
+	if label, ok := g.snap.Load().resolve[raw]; ok {
 		return label
 	}
 
-	if !admit {
+	if len(raw) > maxClientLabelLen {
+		return otherLabel
+	}
+
+	label := g.normalize(raw)
+	st := g.snap.Load()
+
+	if _, ok := st.labels[label]; ok {
+		g.remember(raw, label)
+
+		return label
+	}
+
+	if !admit || g.fixed {
 		return otherLabel
 	}
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	cur := *g.snap.Load()
-	_, held := cur[label]
-
-	if !held && len(cur) >= g.limit {
+	cur := g.snap.Load()
+	if _, held := cur.labels[label]; !held && len(cur.labels) >= g.limit {
 		return otherLabel
 	}
 
-	if !held {
-		next := make(map[string]struct{}, len(cur)+1)
-		maps.Copy(next, cur)
-		next[strings.Clone(label)] = struct{}{}
-		g.snap.Store(&next)
-	}
+	g.publish(cur, raw, label)
 
 	return label
+}
+
+// remember keeps raw as a spelling of a label that holds a slot.
+func (g *labelGuard) remember(raw, label string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	g.publish(g.snap.Load(), raw, label)
+}
+
+// publish stores a new snapshot with the label (a slot) and the spelling raw of it, when there is room for them. The
+// caller holds the lock.
+func (g *labelGuard) publish(cur *guardState, raw, label string) {
+	_, held := cur.labels[label]
+
+	_, known := cur.resolve[raw]
+	if held && (known || len(cur.resolve) >= maxAliases) {
+		return
+	}
+
+	next := &guardState{labels: cur.labels, resolve: cur.resolve}
+
+	if !held {
+		next.labels = make(map[string]struct{}, len(cur.labels)+1)
+		maps.Copy(next.labels, cur.labels)
+		next.labels[strings.Clone(label)] = struct{}{}
+	}
+
+	if !known && len(cur.resolve) < maxAliases {
+		next.resolve = make(map[string]string, len(cur.resolve)+1)
+		maps.Copy(next.resolve, cur.resolve)
+		next.resolve[strings.Clone(raw)] = label
+	}
+
+	g.snap.Store(next)
+}
+
+// foldHost is the host as one series: lower case (ASCII), one trailing dot of the name dropped, the port as it is. An
+// IPv6 literal is lower-cased inside its brackets. A host that is already in this form is returned as it is, with no
+// allocation.
+func foldHost(host string) string {
+	end := len(host)
+
+	switch {
+	case strings.HasPrefix(host, "["):
+		if i := strings.IndexByte(host, ']'); i >= 0 {
+			end = i + 1
+		}
+	case strings.Count(host, ":") == 1:
+		end = strings.IndexByte(host, ':')
+	}
+
+	name := host[:end]
+	dot := !strings.HasPrefix(host, "[") && strings.HasSuffix(name, ".")
+
+	if !dot && !hasUpper(name) {
+		return host
+	}
+
+	if dot {
+		name = name[:len(name)-1]
+	}
+
+	b := make([]byte, 0, len(host))
+
+	for i := range len(name) {
+		c := name[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+
+		b = append(b, c)
+	}
+
+	return string(append(b, host[end:]...))
+}
+
+// hasUpper says whether s holds an ASCII capital.
+func hasUpper(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return true
+		}
+	}
+
+	return false
 }

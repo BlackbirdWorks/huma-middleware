@@ -14,6 +14,11 @@ const (
 	items42  = "/items/42"
 	abortURL = "/abort"
 	item1    = "/items/1"
+	// brewMethod is a method that no standard names.
+	brewMethod   = "BREW"
+	nowhere      = "/nowhere"
+	aExample     = "a.example"
+	otherHostURL = "code=200,host=other,method=GET,url=/s"
 )
 
 // stepClock is a clock that moves one second each time it is read.

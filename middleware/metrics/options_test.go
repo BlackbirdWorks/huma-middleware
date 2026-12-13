@@ -175,3 +175,81 @@ func TestWithClock(t *testing.T) {
 		})
 	}
 }
+
+func TestWithHosts(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		host    string
+		wantErr string
+		want    string
+		hosts   []string
+	}{
+		{name: "a named host", hosts: []string{aExample}, host: aExample, want: aExample},
+		{name: "a named host in capitals", hosts: []string{"A.Example."}, host: aExample, want: aExample},
+		{
+			name:  "a client spelling of a named host",
+			hosts: []string{aExample},
+			host:  "A.EXAMPLE.",
+			want:  aExample,
+		},
+		{name: "another host", hosts: []string{aExample}, host: "b.example", want: other},
+		{name: "no list", wantErr: "metrics: invalid hosts: empty list"},
+		{name: "an empty host", hosts: []string{""}, wantErr: `metrics: invalid hosts: ""`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			reg := prometheus.NewRegistry()
+			mw, err := metrics.Handler(reg, metrics.WithClock(stepClock()), metrics.WithHosts(tt.hosts...))
+
+			if tt.wantErr != "" {
+				require.ErrorIs(t, err, metrics.ErrHosts)
+				assert.EqualError(t, err, tt.wantErr)
+
+				return
+			}
+
+			require.NoError(t, err)
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody)
+			req.Host = tt.host
+			serve(mw(routed("GET /x", http.StatusOK, "ok")), req)
+
+			assert.Equal(t, map[string]int{tt.want: 1}, promtest.CountsByLabel(t, reg, reqTotal, "host"))
+		})
+	}
+}
+
+func TestWithUnmatchedPaths(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		want string
+		opts []metrics.Option
+	}{
+		{name: "default", want: metrics.UnmatchedLabel},
+		{name: "by path", opts: []metrics.Option{metrics.WithUnmatchedPaths()}, want: "/x"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			reg := prometheus.NewRegistry()
+			mw, err := metrics.Handler(reg, append([]metrics.Option{metrics.WithClock(stepClock())}, tt.opts...)...)
+			require.NoError(t, err)
+
+			serve(
+				mw(routed("/", http.StatusOK, "ok")),
+				httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody),
+			)
+
+			assert.Equal(t, map[string]int{tt.want: 1}, promtest.CountsByLabel(t, reg, reqTotal, "url"))
+		})
+	}
+}

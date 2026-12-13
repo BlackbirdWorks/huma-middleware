@@ -595,10 +595,23 @@ Series: `requests_total`, `request_duration_seconds`, `response_size_bytes` and 
 `WithHistogramOpts` changes the histograms, for the buckets or native histograms (`Handler` returns `ErrHistogramOpts` for options the client refuses); `WithClock` is for tests).
 
 - The `url` label is the route of the mux, not the path: parameters are written `:name`, a rest-of-path parameter `*`
-  (`metrics.RoutePattern` gives it for a request). A request that no route served is labelled by its path, and
-  the series that the client can choose are bounded: the first 64 hosts and paths (of at most 256 bytes, invalid UTF-8 repaired) of served requests (status below 400)
-  get a label, the others are `other`, a refused request takes no new slot, and a method that is not a standard one is
-  `other`.
+  (`metrics.RoutePattern` gives it for a request). A request that no route served has the one value
+  `metrics.UnmatchedLabel` (`unmatched`), whatever its path.
+- **Internet-facing defaults.** Everything a client chooses is bounded, and the defaults are the ones that are safe on
+  the public internet; the looser behaviour is an option. `method` is one of the nine standard methods or `other`;
+  `code` is the status the server sent, 100 to 999, any other number is `other`; `url` is the route pattern or
+  `unmatched`; `host` is folded before it takes a slot (ASCII lower case, one trailing dot dropped, the port kept: `Example.COM`,
+  `example.com` and `example.com.` are one host, `example.com:8080` another), repaired to UTF-8, at most 256 bytes
+  (`other` past that), and the first 64 distinct hosts of served requests (status below 400; a refused request takes
+  no slot) get a value, the rest are `other`. The series of each metric are at most codes x 10 methods x 65 hosts x
+  (patterns + 1) urls. Pass `metrics.WithHosts("api.example.com", ...)` on a server on the internet: only the named hosts
+  get a value, every other host is `other`, and no host a client sends takes a slot, so the 64 slots can not be filled
+  before your real hosts arrive (then hosts x methods x urls with the number of named hosts plus one).
+  `metrics.WithUnmatchedPaths()` labels a request that no route served by its path instead (the first 64 distinct paths of
+  served requests, then `other`; the cost is hosts x paths x methods series, and the slots go to whoever comes first), to
+  keep the output of a consumer that has always labelled by path.
+- A panic after the connection was hijacked (a websocket upgrade) is not counted: no status was sent. A hijack that
+  ends normally is counted as a 200.
 - A request that ends by a panic is counted when the response had started (with the status that was sent), not when it
   had sent nothing; the panic goes on.
 - The response writer is wrapped so that `Flush`, `Hijack`, `ReadFrom`, `WriteString` and the write deadline keep working
@@ -644,12 +657,18 @@ func ExampleBodyTag() {
 }
 ```
 
-For a huma operation whose handler knows the tag before it builds the answer, add `etag.Validator()` and call
-`etag.Revalidate(ctx, tag)` in the handler: it reports whether the request holds the tag (for every method, because an operation can read through a POST; pass
-`etag.WithSafeMethodsOnly()` to `Validator` or `Serve` and only a GET or HEAD request can hold it, RFC 9110 section
-13.1.2), and the middleware sends the
-`ETag` header with a 200 or a 304 only and drops any body written to a 304. `etag.Serve` is the same for a middleware that
-has already derived the context of the request.
+For a huma operation whose handler knows the tag before it builds the answer, add `etag.Validator()` (it returns the
+middleware and an error for invalid options) and call `etag.Revalidate(ctx, tag)` in the handler: it reports whether the
+request holds the tag, and the middleware sends the `ETag` header with a 200 or a 304 only and drops any body written to
+a 304. `etag.NewPolicy(opts...)` gives a `Policy` whose `Serve` method is the same for a middleware that has already
+derived the context of the request.
+
+**Internet-facing defaults.** Only a GET or a HEAD request can hold a tag (RFC 9110 section 13.1.2: for any other method
+`If-None-Match` is a precondition on a change of state, not a cache validator, and a 304 could make a PUT skip its work):
+for any other method `Revalidate` names the tag and reports false. A server that serves read-style POST routes with
+an ETag (a query with a body) names the methods itself:
+`etag.Validator(etag.WithMethods(http.MethodGet, http.MethodHead, http.MethodPost))`. The list is exactly the methods that
+can take a 304; an empty list or a token that is not a standard upper case method is `etag.ErrMethods` at construction.
 
 <!-- example: etag ExampleValidator -->
 ```go
@@ -665,9 +684,15 @@ func ExampleValidator() {
 	mux := http.NewServeMux()
 	api := humago.New(mux, huma.DefaultConfig("example", "1.0.0"))
 
+	// the validator lets GET and HEAD take a 304; etag.WithMethods names others (see the package documentation)
+	validator, err := etag.Validator()
+	if err != nil {
+		panic(err)
+	}
+
 	huma.Register(api, huma.Operation{
 		OperationID: "get-doc", Method: http.MethodGet, Path: "/doc",
-		Middlewares: huma.Middlewares{etag.Validator()},
+		Middlewares: huma.Middlewares{validator},
 	}, func(ctx context.Context, _ *struct{}) (*document, error) {
 		if etag.Revalidate(ctx, `"v1"`) {
 			return &document{Status: http.StatusNotModified}, nil

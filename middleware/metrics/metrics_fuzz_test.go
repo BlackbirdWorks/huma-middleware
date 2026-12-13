@@ -67,12 +67,15 @@ func FuzzRoutePattern(f *testing.F) {
 	})
 }
 
-// FuzzHandler checks that a request of any method, host, path and pattern is counted at most once and with no more than
-// one series: the labels the client chooses never make a second series for the same request.
+// FuzzHandler checks that requests of any method, host, path and pattern are each counted once and with one series,
+// and that with the default options the url label has at most the registered patterns and the unmatched label as
+// values: the labels the client chooses never make a second series for the same request, and its path never reaches
+// the url of a request that no route served.
 func FuzzHandler(f *testing.F) {
 	f.Add("GET", "example.com", "/x", "GET /x", uint16(200))
 	f.Add("BREW", "h\xff", "/\xff", "/", uint16(404))
 	f.Add("POST", "", "", "", uint16(0))
+	f.Add("GET", "Example.COM.", "/a/b", "/", uint16(1))
 
 	f.Fuzz(func(t *testing.T, method, host, path, pattern string, status uint16) {
 		reg := prometheus.NewRegistry()
@@ -84,11 +87,20 @@ func FuzzHandler(f *testing.F) {
 
 		code := int(status)%400 + 200
 
+		// the request that the fuzzed pattern serves, and one that no route serves
 		serve(mw(routed(pattern, code, "")), req)
+		serve(mw(routed("/", code, "")), req)
 
-		// the gather of the whole registry holds for any label value the client chose, and the request is one series
+		// the gather of the whole registry holds for any label value the client chose
 		got := promtest.CountsByLabel(t, reg, reqTotal, "code")
-		require.Equal(t, map[string]int{strconv.Itoa(code): 1}, got, "counted once, in one series")
-		require.Len(t, promtest.Counts(t, reg, reqTotal), 1)
+		require.Equal(t, map[string]int{strconv.Itoa(code): 2}, got, "counted once each")
+
+		urls := promtest.CountsByLabel(t, reg, reqTotal, "url")
+		require.LessOrEqual(t, len(urls), 2, "at most the one registered pattern and the unmatched label")
+		require.Contains(t, urls, metrics.UnmatchedLabel)
+
+		if !matchedPattern(pattern) {
+			require.Equal(t, map[string]int{metrics.UnmatchedLabel: 2}, urls, "the path never reaches the url")
+		}
 	})
 }
