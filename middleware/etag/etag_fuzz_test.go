@@ -132,7 +132,7 @@ type validatorScript struct {
 }
 
 // newScriptAPI serves the script on every method, with the validator or without.
-func newScriptAPI(script *validatorScript, withValidator bool) http.Handler {
+func newScriptAPI(script *validatorScript, withValidator bool, opts ...etag.Option) http.Handler {
 	mux := http.NewServeMux()
 	cfg := huma.DefaultConfig("fuzz", "1.0.0")
 	cfg.OpenAPIPath, cfg.DocsPath, cfg.SchemasPath = "", "", ""
@@ -140,7 +140,7 @@ func newScriptAPI(script *validatorScript, withValidator bool) http.Handler {
 
 	var mws huma.Middlewares
 	if withValidator {
-		mws = huma.Middlewares{etag.Validator()}
+		mws = huma.Middlewares{etag.Validator(opts...)}
 	}
 
 	for _, method := range fuzzMethods() {
@@ -171,17 +171,18 @@ func newScriptAPI(script *validatorScript, withValidator bool) http.Handler {
 // FuzzValidator checks the validator for any method, header and handler script: a 304 never has a body, a 200 has the
 // body of the same handler without the middleware byte for byte, and the tag goes with a 200 and a 304 only.
 func FuzzValidator(f *testing.F) {
-	f.Add(uint8(0), `"v1"`, `"v1"`, `"v1"`, "body", false)
-	f.Add(uint8(1), "*", `"v1"`, "", "x", true)
-	f.Add(uint8(2), `W/"v1"`, `"v1"`, `"v1"`, "", true)
-	f.Add(uint8(3), `"a", "v1"`, `"v1"`, `"v1"`, "payload", false)
-	f.Add(uint8(4), "", `"v1"`, `"v1"`, "payload", true)
-	f.Add(uint8(5), "*", `"v1"`, `"v1"`, "payload", true)
-	f.Add(uint8(0), `"v0"`, `"v1"`, "", "payload", true)
+	f.Add(uint8(0), `"v1"`, `"v1"`, `"v1"`, "body", false, false)
+	f.Add(uint8(1), "*", `"v1"`, "", "x", true, true)
+	f.Add(uint8(2), `W/"v1"`, `"v1"`, `"v1"`, "", true, false)
+	f.Add(uint8(3), `"a", "v1"`, `"v1"`, `"v1"`, "payload", false, true)
+	f.Add(uint8(4), "", `"v1"`, `"v1"`, "payload", true, false)
+	f.Add(uint8(5), "*", `"v1"`, `"v1"`, "payload", true, false)
+	f.Add(uint8(5), "*", `"v1"`, `"v1"`, "payload", true, true)
+	f.Add(uint8(0), `"v0"`, `"v1"`, "", "payload", true, false)
 
 	methods := fuzzMethods()
 
-	f.Fuzz(func(t *testing.T, which uint8, header, tag, second, body string, leak bool) {
+	f.Fuzz(func(t *testing.T, which uint8, header, tag, second, body string, leak, safeOnly bool) {
 		script := &validatorScript{tag: tag, body: []byte(body), leak: leak}
 		method := methods[int(which)%len(methods)]
 
@@ -201,9 +202,14 @@ func FuzzValidator(f *testing.F) {
 		plain := serve(newScriptAPI(script, false), true)
 		require.Equal(t, http.StatusOK, plain.Code, "without the middleware the handler never matches")
 
-		got := serve(newScriptAPI(script, true), true)
-		// only a GET or a HEAD takes a 304: for any other method a held tag is no reason to skip the handler
-		wantHeld := tag != "" && (method == http.MethodGet || method == http.MethodHead) &&
+		var opts []etag.Option
+		if safeOnly {
+			opts = append(opts, etag.WithSafeMethodsOnly())
+		}
+
+		got := serve(newScriptAPI(script, true, opts...), true)
+		// with WithSafeMethodsOnly only a GET or a HEAD takes a 304
+		wantHeld := tag != "" && (!safeOnly || method == http.MethodGet || method == http.MethodHead) &&
 			etag.MatchesAny([]string{header, second}, tag)
 
 		if wantHeld {

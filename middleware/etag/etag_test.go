@@ -171,6 +171,7 @@ type validatorCase struct {
 	wantBuilt   int
 	failing     bool
 	probe       bool
+	safeOnly    bool
 }
 
 // validatorCases are the rows of [TestValidator].
@@ -219,12 +220,28 @@ func validatorCases() []validatorCase {
 			wantBuilt: 1,
 		},
 		{
-			name: "a put that holds the tag is no 304", method: http.MethodPut, tag: tagV1,
+			name: "a post that holds the tag is a 304", method: http.MethodPost, tag: tagV1,
+			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1,
+		},
+		{
+			name: "a put that holds the tag is a 304", method: http.MethodPut, tag: tagV1,
+			ifNoneMatch: []string{"*"}, wantStatus: 304, wantETag: tagV1,
+		},
+		{
+			name: "safe methods only: a put is no 304", method: http.MethodPut, tag: tagV1, safeOnly: true,
 			ifNoneMatch: []string{"*"}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
 		},
 		{
-			name: "a post that holds the tag is no 304", method: http.MethodPost, tag: tagV1,
+			name: "safe methods only: a post is no 304", method: http.MethodPost, tag: tagV1, safeOnly: true,
 			ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
+		},
+		{
+			name: "safe methods only: a get is a 304", tag: tagV1, safeOnly: true,
+			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1,
+		},
+		{
+			name: "safe methods only: a head is a 304", method: http.MethodHead, tag: tagV1, safeOnly: true,
+			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1,
 		},
 		{
 			name: "a head that holds the tag", method: http.MethodHead, tag: tagV1, ifNoneMatch: []string{tagV1},
@@ -238,8 +255,8 @@ func validatorCases() []validatorCase {
 }
 
 // TestValidator checks the middleware of an operation whose handler names the tag of its answer, under two adapters:
-// the tag goes with a 200 and a 304 only, a 304 has no body, the handler builds nothing for a GET that holds the tag,
-// and a request of another method never takes a 304.
+// the tag goes with a 200 and a 304 only, a 304 has no body, the handler builds nothing for a request that holds the
+// tag, and with WithSafeMethodsOnly only a GET or a HEAD request takes a 304.
 func TestValidator(t *testing.T) {
 	t.Parallel()
 
@@ -250,7 +267,7 @@ func TestValidator(t *testing.T) {
 			t.Run(adapter+" "+tt.name, func(t *testing.T) {
 				t.Parallel()
 
-				run := script{method: tt.method, tag: tt.tag, status: tt.status, failing: tt.failing}
+				run := script{method: tt.method, tag: tt.tag, status: tt.status, failing: tt.failing, safeOnly: tt.safeOnly}
 				if tt.probe {
 					run.seen = new(int)
 				}
@@ -309,8 +326,9 @@ type script struct {
 	method  string
 	tag     string
 	status  int
-	built   int
-	failing bool
+	built    int
+	failing  bool
+	safeOnly bool
 }
 
 // scriptedAPI serves a handler that names the tag, answers 304 when the request holds it, and else builds its answer
@@ -321,7 +339,12 @@ func scriptedAPI(adapter string, sc *script) http.Handler {
 		method = http.MethodGet
 	}
 
-	mws := []etag.Middleware{etag.Validator()}
+	var opts []etag.Option
+	if sc.safeOnly {
+		opts = append(opts, etag.WithSafeMethodsOnly())
+	}
+
+	mws := []etag.Middleware{etag.Validator(opts...)}
 	if sc.seen != nil {
 		mws = append(mws, func(ctx huma.Context, next func(huma.Context)) {
 			early := ctx.BodyWriter()

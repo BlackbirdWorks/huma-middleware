@@ -645,8 +645,9 @@ func ExampleBodyTag() {
 ```
 
 For a huma operation whose handler knows the tag before it builds the answer, add `etag.Validator()` and call
-`etag.Revalidate(ctx, tag)` in the handler: it reports whether a GET or HEAD request holds the tag (any other method never
-does: a held tag is not a reason to skip its work), and the middleware sends the
+`etag.Revalidate(ctx, tag)` in the handler: it reports whether the request holds the tag (for every method, because an operation can read through a POST; pass
+`etag.WithSafeMethodsOnly()` to `Validator` or `Serve` and only a GET or HEAD request can hold it, RFC 9110 section
+13.1.2), and the middleware sends the
 `ETag` header with a 200 or a 304 only and drops any body written to a 304. `etag.Serve` is the same for a middleware that
 has already derived the context of the request.
 

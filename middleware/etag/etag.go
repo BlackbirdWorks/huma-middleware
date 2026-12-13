@@ -148,11 +148,21 @@ type validatorKey struct{}
 // validatorSlot is what the handler of an operation tells [Validator]: the tag of the answer it is about to send, and
 // the status that was set (one value for every context derived from the one of the request).
 type validatorSlot struct {
-	request huma.Context
-	tag     string
-	status  int
-	matched bool
+	request  huma.Context
+	tag      string
+	status   int
+	matched  bool
+	safeOnly bool
 }
+
+// Option configures [Validator] and [Serve].
+type Option func(*validatorSlot)
+
+// WithSafeMethodsOnly makes [Revalidate] report a held tag for a GET or a HEAD request only (RFC 9110 section 13.1.2:
+// for any other method a held tag is a failed precondition, not a 304 that skips the work of the handler: a PUT with
+// `If-None-Match: *` must not be answered 304). The default reports it for every method, because an operation that
+// reads through a POST (a query with a body) answers a held tag with 304 as well.
+func WithSafeMethodsOnly() Option { return func(s *validatorSlot) { s.safeOnly = true } }
 
 // hctx lets validatorContext embed the huma context without the field shadowing its Context method.
 type hctx = huma.Context
@@ -203,17 +213,21 @@ func (c *validatorContext) WithContext(ctx context.Context) huma.Context {
 // Validator is the middleware of an operation whose handler knows the tag of its answer before it builds it (see
 // [Revalidate]): the answer is not buffered nor hashed, and the tag is sent with a 200 or a 304 only. It looks at no
 // method and no header of the request itself: the handler decides through [Revalidate] (which reads If-None-Match),
-// the middleware only decides what the answer carries (the ETag header for a 200 or a 304, no body for a 304).
-func Validator() Middleware {
-	return func(ctx huma.Context, next func(huma.Context)) { Serve(ctx.Context(), ctx, next) }
+// the middleware only decides what the answer carries (the ETag header for a 200 or a 304, no body for a 304). The
+// method is no condition unless [WithSafeMethodsOnly] is given.
+func Validator(opts ...Option) Middleware {
+	return func(ctx huma.Context, next func(huma.Context)) { Serve(ctx.Context(), ctx, next, opts...) }
 }
 
 // Serve is [Validator] for a middleware that has already derived the context of the request (an authentication that
 // put its result there): ctx is the context of the request that the handler sees, and the validator is a value of it,
 // so the context of the operation is derived once and not once more by a second middleware (every derived context of
 // a huma operation copies the request).
-func Serve(ctx context.Context, hctx huma.Context, next func(huma.Context)) {
+func Serve(ctx context.Context, hctx huma.Context, next func(huma.Context), opts ...Option) {
 	slot := &validatorSlot{request: hctx}
+	for _, opt := range opts {
+		opt(slot)
+	}
 
 	next(&validatorContext{hctx: huma.WithContext(hctx, context.WithValue(ctx, validatorKey{}, slot)), slot: slot})
 }
@@ -222,9 +236,8 @@ func Serve(ctx context.Context, hctx huma.Context, next func(huma.Context)) {
 // request holds it in If-None-Match: the handler then answers 304 (the status the middleware sends the tag with) and
 // builds nothing. The handler calls it after every check that can refuse the request, and only with the tag of the
 // answer it would send now. Without [Validator] in the operation (or with an empty tag) it names nothing and reports
-// false. Only a GET or a HEAD request can hold the tag (RFC 9110 section 13.1.2: for any other method a held tag is a
-// failed precondition, not a 304 that skips the work of the handler): for another method it names the tag and reports
-// false.
+// false. With [WithSafeMethodsOnly] only a GET or a HEAD request can hold the tag: for another method it names the
+// tag and reports false.
 func Revalidate(ctx context.Context, tag string) bool {
 	slot, ok := ctx.Value(validatorKey{}).(*validatorSlot)
 	if !ok || tag == "" {
@@ -234,7 +247,7 @@ func Revalidate(ctx context.Context, tag string) bool {
 	slot.tag = tag
 	slot.matched = false
 
-	if method := slot.request.Method(); method != http.MethodGet && method != http.MethodHead {
+	if method := slot.request.Method(); slot.safeOnly && method != http.MethodGet && method != http.MethodHead {
 		return false
 	}
 
