@@ -4,6 +4,7 @@ package respwriter
 
 import (
 	"bufio"
+	"io"
 	"net"
 	"net/http"
 
@@ -17,11 +18,19 @@ type Slot struct {
 }
 
 // Wrap makes the slot the recording wrapper of rw, and returns the writer to hand on: an [http.Hijacker] exactly when
-// rw is, so that a direct assertion on it gives the same answer as on rw. It is called once for a slot.
+// rw is, and an [io.ReaderFrom] exactly when rw is (so that [io.Copy] and [http.ServeContent] keep the sendfile path),
+// so that a direct assertion on it gives the same answer as on rw. It is called once for a slot.
 func (s *Slot) Wrap(rw http.ResponseWriter) http.ResponseWriter {
 	s.w.ResponseWriter = rw
-	if _, ok := rw.(http.Hijacker); ok {
+	_, hij := rw.(http.Hijacker)
+	_, rf := rw.(io.ReaderFrom)
+	switch {
+	case hij && rf:
+		return hijackReaderFrom{&s.w}
+	case hij:
 		return hijackWriter{&s.w}
+	case rf:
+		return readerFrom{&s.w}
 	}
 
 	return &s.w
@@ -73,6 +82,25 @@ func (w *writer) FlushError() error {
 	return err //nolint:wrapcheck // the writer's own error
 }
 
+// hijack hands the connection over.
+func (w *writer) hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(w.ResponseWriter).Hijack() //nolint:wrapcheck // the writer's own error
+}
+
+// readFrom copies src through the underlying [io.ReaderFrom], recording what the response says about itself: the
+// implicit 200 when nothing was sent before, and the bytes the copy reports, also when it fails midway.
+func (w *writer) readFrom(src io.Reader) (int64, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	// Wrap only hands this out when the underlying writer is an io.ReaderFrom.
+	rf, _ := w.ResponseWriter.(io.ReaderFrom)
+	n, err := rf.ReadFrom(src)
+	w.n += n
+
+	return n, err //nolint:wrapcheck // the writer's own error
+}
+
 // hijackWriter is the writer given to handlers when the underlying writer is an [http.Hijacker], so that a direct
 // w.(http.Hijacker) assertion succeeds exactly when it would have on the underlying writer.
 type hijackWriter struct {
@@ -80,9 +108,26 @@ type hijackWriter struct {
 }
 
 // Hijack lets handlers take over the connection (upgrades).
-func (w hijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return http.NewResponseController(w.ResponseWriter).Hijack() //nolint:wrapcheck // the writer's own error
+func (w hijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) { return w.hijack() }
+
+// readerFrom is the writer given out when the underlying writer is an [io.ReaderFrom].
+type readerFrom struct {
+	*writer
 }
+
+// ReadFrom keeps the sendfile path of [io.Copy] and [http.ServeContent].
+func (w readerFrom) ReadFrom(src io.Reader) (int64, error) { return w.readFrom(src) }
+
+// hijackReaderFrom is the writer given out when the underlying writer is both.
+type hijackReaderFrom struct {
+	*writer
+}
+
+// Hijack lets handlers take over the connection (upgrades).
+func (w hijackReaderFrom) Hijack() (net.Conn, *bufio.ReadWriter, error) { return w.hijack() }
+
+// ReadFrom keeps the sendfile path of [io.Copy] and [http.ServeContent].
+func (w hijackReaderFrom) ReadFrom(src io.Reader) (int64, error) { return w.readFrom(src) }
 
 // Unwrap exposes the underlying writer to [http.ResponseController].
 func (w *writer) Unwrap() http.ResponseWriter { return w.ResponseWriter }

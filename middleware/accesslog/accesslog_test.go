@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -485,6 +486,7 @@ func TestHandler(t *testing.T) {
 		{name: "hijack by capability", run: runHandlerOnlyAdvertisesHijackWhenItCan},
 		{name: "status and hijack", run: runHandlerStatusAndHijack},
 		{name: "panic", run: runHandlerPanicIsRecorded},
+		{name: "read from", run: runHandlerReadFrom},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -988,6 +990,105 @@ func runEarlyHintsAreNotTheStatus(t *testing.T) {
 			mw(humatest.NewContext(&huma.Operation{OperationID: "x", Path: "/x"}, req, rec), tt.send)
 			require.Len(t, got, 1)
 			assert.Equal(t, tt.wantStatus, got[0].Status)
+		})
+	}
+}
+
+// errCopy is what the source of a copy fails with midway.
+var errCopy = errors.New("source failed")
+
+// failingReader gives n bytes, then errCopy. It has no WriterTo, so [io.Copy] goes to the ReadFrom of the writer.
+type failingReader struct{ n int }
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	if r.n == 0 {
+		return 0, errCopy
+	}
+	k := min(len(p), r.n)
+	r.n -= k
+
+	return k, nil
+}
+
+// runHandlerReadFrom serves a body copied with [io.Copy] from a source without WriterTo (so the ReadFrom of the writer
+// is used, the sendfile path) from a real server, and checks the access record: the writer of the access log must stay
+// an [io.ReaderFrom] and still record the status and the bytes.
+func runHandlerReadFrom(t *testing.T) {
+	t.Helper()
+
+	const size = 4096
+	tests := []struct {
+		serve      func(w http.ResponseWriter) (int64, error)
+		wantErr    error
+		name       string
+		method     string
+		wantSize   int64
+		wantStatus int
+	}{
+		{
+			name: "only write", method: http.MethodGet, wantStatus: http.StatusOK, wantSize: size,
+			serve: func(w http.ResponseWriter) (int64, error) {
+				return io.Copy(w, struct{ io.Reader }{bytes.NewReader(make([]byte, size))})
+			},
+		},
+		{
+			name: "after a status", method: http.MethodGet, wantStatus: http.StatusPartialContent, wantSize: size,
+			serve: func(w http.ResponseWriter) (int64, error) {
+				w.WriteHeader(http.StatusPartialContent)
+
+				return io.Copy(w, struct{ io.Reader }{bytes.NewReader(make([]byte, size))})
+			},
+		},
+		{
+			name: "fails midway", method: http.MethodGet, wantStatus: http.StatusOK, wantSize: 1000, wantErr: errCopy,
+			serve: func(w http.ResponseWriter) (int64, error) { return io.Copy(w, &failingReader{n: 1000}) },
+		},
+		{
+			name: "head", method: http.MethodHead, wantStatus: http.StatusOK, wantSize: size,
+			serve: func(w http.ResponseWriter) (int64, error) {
+				return io.Copy(w, struct{ io.Reader }{bytes.NewReader(make([]byte, size))})
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var mu sync.Mutex
+			var recs []accesslog.Record
+			type result struct {
+				err error
+				n   int64
+			}
+			done := make(chan result, 1)
+			h := accesslog.Handler(
+				accesslog.WithLogger(slog.New(slog.DiscardHandler)),
+				accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+					mu.Lock()
+					defer mu.Unlock()
+					recs = append(recs, *r)
+				}),
+			)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				n, err := tt.serve(w)
+				done <- result{n: n, err: err}
+			}))
+			srv := httptest.NewServer(h)
+			req, err := http.NewRequestWithContext(context.Background(), tt.method, srv.URL, http.NoBody)
+			require.NoError(t, err)
+			res, err := srv.Client().Do(req)
+			require.NoError(t, err)
+			_, _ = io.Copy(io.Discard, res.Body)
+			require.NoError(t, res.Body.Close())
+			srv.Close() // waits for the handler and so for the record
+
+			got := <-done
+			require.ErrorIs(t, got.err, tt.wantErr)
+			assert.Equal(t, tt.wantSize, got.n, "the copy reports what it copied")
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, recs, 1)
+			assert.Equal(t, tt.wantStatus, recs[0].Status)
+			assert.Equal(t, tt.wantSize, recs[0].Size, "the record keeps the bytes actually copied")
 		})
 	}
 }

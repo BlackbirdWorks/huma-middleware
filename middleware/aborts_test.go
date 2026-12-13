@@ -53,6 +53,7 @@ func TestAborts(t *testing.T) {
 	}{
 		{name: "panic after hijack", run: runAbortsPanicAfterHijack},
 		{name: "client gone", run: runAbortsClientGone},
+		{name: "panic in read from", run: runAbortsPanicInReadFrom},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -139,6 +140,48 @@ func runAbortsPanicAfterHijack(t *testing.T) {
 			assert.Equal(t, 1, strings.Count(logs.String(), "panic recovered"), "the panic is logged once")
 		})
 	}
+}
+
+// panicReader gives n bytes, then panics. It has no WriterTo, so [io.Copy] goes to the ReadFrom of the writer.
+type panicReader struct{ n int }
+
+func (r *panicReader) Read(p []byte) (int, error) {
+	if r.n == 0 {
+		panic("in the source of the copy")
+	}
+	k := min(len(p), r.n)
+	r.n -= k
+
+	return k, nil
+}
+
+// runAbortsPanicInReadFrom checks that a panic of the source of an [io.Copy], which runs inside the ReadFrom of the
+// writer, still ends as a panic in the handler chain: the response had started, so the connection is aborted (the
+// client sees a truncated body, not a second response), the panic is logged once and there is one access record.
+func runAbortsPanicInReadFrom(t *testing.T) {
+	t.Helper()
+
+	var logs syncBytes
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	sink := &recordSink{}
+	h := accesslog.Handler(accesslog.WithLogger(logger), sink.option())(
+		recovery.Handler(recovery.WithLogger(logger))(
+			http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.Copy(w, &panicReader{n: 4096})
+			})))
+	srv := httptest.NewServer(h)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, http.NoBody)
+	require.NoError(t, err)
+	res, err := srv.Client().Do(req)
+	if err == nil {
+		_, err = io.ReadAll(res.Body)
+		_ = res.Body.Close()
+	}
+	require.Error(t, err, "the client sees the aborted connection")
+	srv.Close() // waits for the handler and so for the record
+
+	assert.Len(t, sink.all(), 1, "one access record")
+	assert.Equal(t, 1, strings.Count(logs.String(), "panic recovered"), "the panic is logged once")
 }
 
 // syncBytes is a buffer safe for the server goroutines and the test.
