@@ -685,8 +685,8 @@ How to read it, per middleware (allocations on top of `bare`):
 - `compression` adds 0 when the request is skipped, 2 when the response is not compressible (the response wrapper and
   its header callback), 3 when the client accepts nothing (and `Vary` is added), 5 for a body below the minimum size
   (the buffer too) and 4 for a compressed response (the wrapper and its callback, `Vary` and `Content-Encoding`; the
-  encoder comes from the store of free encoders, so a compressed 10 kB response costs about 25 µs and 14 kB in all with gzip (`BenchmarkGzip`), not the 1 to
-  2 MB of a new encoder).
+  encoder comes from the store of free encoders, so a compressed response costs about 27 µs and 10 kB with gzip on one CPU (`BenchmarkGzip -cpu 1`; a little more when a
+  garbage collection has emptied the pool), not the 1 to 2 MB of a new encoder).
 - `cleanpath` adds 0 on a clean path, including an encoded one, and 2 on a rewrite (the request copy and the new path).
 - `tracing` adds 0 when disabled or filtered. An enabled middleware adds 38 in all: 10 of its own, which its
   design needs (the view of the request with its header maps, the context value, the request copy handed to otelhttp and huma's two context wrappers), and the rest
