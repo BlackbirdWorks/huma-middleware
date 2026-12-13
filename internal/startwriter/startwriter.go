@@ -57,10 +57,14 @@ func (s *Slot) Wrap(w http.ResponseWriter) http.ResponseWriter {
 // Started reports whether the response has started.
 func (s *Slot) Started() bool { return s.w.wrote }
 
+// Hijacked returns the connection the handler took over through the wrapper, or nil when it did not (or could not).
+func (s *Slot) Hijacked() net.Conn { return s.w.conn }
+
 // writer remembers whether the response was started.
 type writer struct {
 	http.ResponseWriter
 
+	conn  net.Conn // the connection after a successful hijack
 	wrote bool
 }
 
@@ -93,8 +97,12 @@ func (w *writer) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 // hijack hands the connection over, noting that the response started.
 func (w *writer) hijack() (net.Conn, *bufio.ReadWriter, error) {
 	w.wrote = true
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		w.conn = conn
+	}
 
-	return http.NewResponseController(w.ResponseWriter).Hijack() //nolint:wrapcheck // the writer's own error
+	return conn, rw, err //nolint:wrapcheck // the writer's own error
 }
 
 // readFrom copies src through the underlying [io.ReaderFrom], noting that the response started.

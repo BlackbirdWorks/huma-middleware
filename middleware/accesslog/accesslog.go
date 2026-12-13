@@ -75,7 +75,10 @@ type Record struct {
 	Path        string
 	Duration    time.Duration
 	// Size is the number of response body bytes written.
-	Size   int64
+	Size int64
+	// Status is the status the handler set. A handler that took the connection over (a hijack, an upgrade) answered
+	// on its own: the status is the one set through the writer before, else 0 in the net/http form and 200 in the huma
+	// form, where a handler that set none is a 200. The log cannot know a status written on the raw connection.
 	Status int
 }
 
