@@ -27,7 +27,9 @@ const (
 	items200 = "code=200,host=example.com,method=GET,url=/items/:id"
 	tea      = "tea"
 	maxHost  = 64
-	hostMark = "{host}"
+	// maxRoutes is how many route labels are kept; a pattern past it is "other".
+	maxRoutes = 1024
+	hostMark  = "{host}"
 
 	durationFamily = "request_duration_seconds"
 )
@@ -416,6 +418,14 @@ func boundMux() http.Handler {
 	return mux
 }
 
+// redirectMux is a mux with one route that ends with a slash: a request for the path without it is redirected.
+func redirectMux() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/a/{x}/", func(http.ResponseWriter, *http.Request) {})
+
+	return mux
+}
+
 // floodMatrix is a row: 100 hosts x 100 paths x 9 methods against a catch-all handler that answers 200, which makes
 // exactly distinct series.
 func floodMatrix(name string, distinct int, opts ...metrics.Option) row {
@@ -493,7 +503,19 @@ func cardinalityRows() []row {
 		flood("more patterns than are kept", request{
 			status: http.StatusOK, times: 1500,
 			pattern: func(i int) string { return "GET /r" + strconv.Itoa(i) + "/{id}" },
-		}, 1500, 1500),
+		}, maxRoutes+1, 1500),
+		{
+			// the redirect of a mux to a path with a slash sets, for a CONNECT request, a pattern made of the client's path
+			name: "redirect patterns of a connect request",
+			requests: []request{{
+				handler: redirectMux(), times: 1500,
+				vary: func(req *http.Request, i int) {
+					req.Method = http.MethodConnect
+					req.URL.Path = "/a/c" + strconv.Itoa(i)
+				},
+			}},
+			want: outcome{built: true, distinct: maxRoutes + 1, total: 1500},
+		},
 		floodMatrix("flood: 100 hosts x 100 paths x 9 methods, defaults", floodMethodBound*(maxHost+1)),
 		floodMatrix("flood: 100 hosts x 100 paths x 9 methods, one named host", floodMethodBound*2,
 			metrics.WithHosts(aExample)),

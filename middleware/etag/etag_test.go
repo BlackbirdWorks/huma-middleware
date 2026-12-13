@@ -2,6 +2,7 @@ package etag_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -181,6 +182,7 @@ type validatorCase struct {
 	wantBuilt   int
 	failing     bool
 	probe       bool
+	stream      bool
 }
 
 // validatorCases are the rows of [TestValidator].
@@ -247,6 +249,14 @@ func validatorCases() []validatorCase {
 		{
 			name: "a head that holds the tag", method: http.MethodHead, tag: tagV1, ifNoneMatch: []string{tagV1},
 			wantStatus: 304, wantETag: tagV1,
+		},
+		{
+			name: "a stream that writes before any status carries the tag and flushes", tag: tagV1, stream: true,
+			wantStatus: 200, wantBody: "event", wantETag: tagV1, wantBuilt: 1,
+		},
+		{
+			name: "a stream that writes before any status, no tag", stream: true,
+			wantStatus: 200, wantBody: "event", wantBuilt: 1,
 		},
 		{
 			name: "a context derived before the status, and a body writer taken before it", tag: tagV1,
@@ -367,6 +377,13 @@ func TestWithMethods(t *testing.T) {
 // checkValidatorCase serves one row under one adapter and compares the whole answer.
 func checkValidatorCase(t *testing.T, adapter string, tt validatorCase) {
 	t.Helper()
+
+	if tt.stream {
+		checkStreamCase(t, tt)
+
+		return
+	}
+
 	run := script{method: tt.method, tag: tt.tag, status: tt.status, failing: tt.failing, methods: tt.methods}
 	if tt.probe {
 		run.seen = new(int)
@@ -534,6 +551,70 @@ func TestPolicy_Serve(t *testing.T) {
 			)
 		})
 	}
+
+	checkFlushRows(t)
+}
+
+// plainWriter is a response writer that can not flush.
+type plainWriter struct{ header http.Header }
+
+func (w plainWriter) Header() http.Header       { return w.header }
+func (plainWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (plainWriter) WriteHeader(int)             {}
+
+// errFlushWriter is a response writer whose flush reports an error, as a connection that is gone does.
+type errFlushWriter struct{ plainWriter }
+
+var errFlush = errors.New("flush refused")
+
+func (errFlushWriter) FlushError() error { return errFlush }
+
+// checkFlushRows checks, for TestPolicy_Serve, that the body writer behind the validator flushes what the writer
+// behind it can, and reports it when it can not.
+func checkFlushRows(t *testing.T) {
+	t.Helper()
+
+	tests := []struct {
+		name    string
+		writer  func() http.ResponseWriter
+		wantErr string
+	}{
+		{name: "a flusher", writer: func() http.ResponseWriter { return httptest.NewRecorder() }},
+		{
+			name:    "a flush that fails",
+			writer:  func() http.ResponseWriter { return errFlushWriter{plainWriter{http.Header{}}} },
+			wantErr: "flush refused",
+		},
+		{
+			name:    "no flush",
+			writer:  func() http.ResponseWriter { return plainWriter{http.Header{}} },
+			wantErr: "etag: flush: feature not supported",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, docPath, http.NoBody)
+			hctx := humatest.NewContext(&huma.Operation{OperationID: opID, Path: docPath}, req, tt.writer())
+			policy, err := etag.NewPolicy()
+			require.NoError(t, err)
+
+			got := ""
+
+			policy.Serve(hctx.Context(), hctx, func(c huma.Context) {
+				flusher, ok := c.BodyWriter().(interface{ FlushError() error })
+				require.True(t, ok)
+
+				if flushErr := flusher.FlushError(); flushErr != nil {
+					got = flushErr.Error()
+				}
+			})
+
+			assert.Equal(t, tt.wantErr, got)
+		})
+	}
 }
 
 // TestRevalidate checks the answer of a handler that runs without the middleware: it names nothing and never matches.
@@ -597,4 +678,46 @@ func TestNewPolicy(t *testing.T) {
 			assert.EqualError(t, err, tt.wantErr)
 		})
 	}
+}
+
+// checkStreamCase serves a stream whose callback writes and flushes before it sets a status, as server-sent events do:
+// the answer is a 200 that carries the tag and the flush reaches the client.
+func checkStreamCase(t *testing.T, tt validatorCase) {
+	t.Helper()
+
+	validator, err := etag.Validator()
+	require.NoError(t, err)
+
+	cfg := huma.DefaultConfig("test", "1.0.0")
+	cfg.OpenAPIPath, cfg.DocsPath, cfg.SchemasPath = "", "", ""
+
+	mux := http.NewServeMux()
+	flushed := make(chan bool, 1)
+
+	huma.Register(humago.New(mux, cfg), huma.Operation{
+		OperationID: opID, Method: http.MethodGet, Path: docPath, Middlewares: huma.Middlewares{validator},
+	}, func(ctx context.Context, _ *struct{}) (*huma.StreamResponse, error) {
+		etag.Revalidate(ctx, tt.tag)
+
+		return &huma.StreamResponse{Body: func(hc huma.Context) {
+			_, _ = io.WriteString(hc.BodyWriter(), "event")
+
+			flusher, ok := hc.BodyWriter().(http.Flusher)
+			if ok {
+				flusher.Flush()
+			}
+
+			flushed <- ok
+		}}, nil
+	})
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, docPath, http.NoBody))
+
+	assert.Equal(t,
+		answer{status: tt.wantStatus, body: tt.wantBody, etag: tt.wantETag, built: 1},
+		answer{status: rec.Code, body: rec.Body.String(), etag: rec.Header().Get("ETag"), built: 1},
+	)
+	assert.True(t, <-flushed, "the body writer can flush")
+	assert.True(t, rec.Flushed)
 }

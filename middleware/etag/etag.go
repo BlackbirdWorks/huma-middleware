@@ -315,7 +315,29 @@ func (c *validatorContext) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 
+	if c.slot.status == 0 {
+		// a body written before any status commits the implicit 200: it carries the tag the handler named
+		c.SetStatus(http.StatusOK)
+	}
+
 	return c.hctx.BodyWriter().Write(p)
+}
+
+// Flush sends what the body writer holds, so that a stream (server-sent events) behind the validator keeps flushing.
+func (c *validatorContext) Flush() { _ = c.FlushError() }
+
+// FlushError flushes the writer behind and returns what it reports ([http.ErrNotSupported] when it can not flush).
+func (c *validatorContext) FlushError() error {
+	switch w := c.hctx.BodyWriter().(type) {
+	case interface{ FlushError() error }:
+		return w.FlushError() //nolint:wrapcheck // the writer's own error
+	case http.Flusher:
+		w.Flush()
+
+		return nil
+	default:
+		return fmt.Errorf("etag: flush: %w", http.ErrNotSupported)
+	}
 }
 
 // WithContext keeps the validator for the contexts derived from this one.

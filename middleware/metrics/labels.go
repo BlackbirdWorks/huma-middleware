@@ -205,8 +205,8 @@ const (
 )
 
 // maxRouteLabels is the number of route labels that are kept. The mux sets the pattern of a request from the
-// patterns it was given, so there are as many as there are routes; the limit only guards against a mux that
-// does otherwise.
+// patterns it was given, so there are as many as there are routes; the limit guards against a mux that does
+// otherwise: past it a new pattern is "other".
 const maxRouteLabels = 1024
 
 // routeLabels keeps the sanitized label of each pattern of the mux via copy-on-write snapshots so a steady-state
@@ -239,7 +239,9 @@ func (l *routeLabels) store(r *http.Request) string {
 
 	cur := *l.snap.Load()
 	if len(cur) >= maxRouteLabels {
-		return label
+		// a pattern that the mux was not registered with (the mux redirect of a CONNECT request names a path of the
+		// client) can not make a series past the bound
+		return otherLabel
 	}
 
 	next := make(map[string]string, len(cur)+1)

@@ -604,7 +604,7 @@ Series: `requests_total`, `request_duration_seconds`, `response_size_bytes` and 
   `example.com` and `example.com.` are one host, `example.com:8080` another), repaired to UTF-8, at most 256 bytes
   (`other` past that), and the first 64 distinct hosts of served requests (status below 400; a refused request takes
   no slot) get a value, the rest are `other`. The series of each metric are at most codes x 10 methods x 65 hosts x
-  (patterns + 1) urls. Pass `metrics.WithHosts("api.example.com", ...)` on a server on the internet: only the named hosts
+  (patterns + 1) urls (at most 1024 patterns are kept, a pattern past that is `other`). Pass `metrics.WithHosts("api.example.com", ...)` on a server on the internet: only the named hosts
   get a value, every other host is `other`, and no host a client sends takes a slot, so the 64 slots can not be filled
   before your real hosts arrive (then hosts x methods x urls with the number of named hosts plus one).
   `metrics.WithUnmatchedPaths()` labels a request that no route served by its path instead (the first 64 distinct paths of

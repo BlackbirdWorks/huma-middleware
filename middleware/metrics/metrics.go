@@ -21,8 +21,9 @@
 //
 // The series of each of the four metrics are at most: the codes that the server sends, times the methods (10, the nine
 // standard ones and "other"), times the hosts (65 by default, 64 and "other"; the number of [WithHosts] plus one),
-// times the urls (the registered patterns plus one for [UnmatchedLabel]; with [WithUnmatchedPaths] the patterns plus
-// 65). A histogram has the series of its buckets for each of them.
+// times the urls (the registered patterns, at most 1024 (a pattern past that is "other"), plus one for
+// [UnmatchedLabel]; with [WithUnmatchedPaths] the patterns plus 65). A histogram has the series of its buckets for each
+// of them.
 //
 // The metrics are registered with the [prometheus.Registerer] that is passed in, never with the default registry. The
 // names are `requests_total`, `request_duration_seconds`, `response_size_bytes` and `request_size_bytes`, with the
