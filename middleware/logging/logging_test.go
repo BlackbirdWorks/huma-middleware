@@ -405,15 +405,15 @@ func runHandlerStateOutlivesHandler(t *testing.T) {
 	l, buf := newLogger(slog.LevelDebug)
 	release := make(chan struct{})
 	var wg sync.WaitGroup
+	msgLate := map[string]string{"first": "late first", "second": "late second"}
 	h := logging.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		logging.AddAttrs(ctx, slog.String("user", "u-"+r.Header.Get("X-Request-ID")))
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		id := r.Header.Get("X-Request-ID")
+		wg.Go(func() {
 			<-release
-			logging.FromContext(ctx).InfoContext(ctx, "late "+r.Header.Get("X-Request-ID"))
-		}()
+			logging.FromContext(ctx).InfoContext(ctx, msgLate[id])
+		})
 		w.WriteHeader(http.StatusNoContent)
 	}), logging.WithLogger(l))
 	serve(h, "/a", "X-Request-ID", "first")

@@ -446,7 +446,12 @@ func BenchmarkPerfPlain(b *testing.B) {
 	h = cleanpath.Handler()(h)
 	h = accesslog.Handler(accesslog.WithLogger(quietLogger()))(h)
 	h = logging.Handler(h, logging.WithLogger(quietLogger()))
-	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/ofrep/v1/evaluate/flags/x", http.NoBody)
+	req := httptest.NewRequestWithContext(
+		context.Background(),
+		http.MethodPost,
+		"/ofrep/v1/evaluate/flags/x",
+		http.NoBody,
+	)
 	req.Header.Set("User-Agent", "bench")
 	w := nullWriter{h: http.Header{}}
 	b.ReportAllocs()

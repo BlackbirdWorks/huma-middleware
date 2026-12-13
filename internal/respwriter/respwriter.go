@@ -13,8 +13,8 @@ import (
 // Slot is the storage of one recording writer, for one request: it is never reused, because the handler can keep the
 // writer it was given.
 type Slot struct {
-	w  writer
 	hj hijackWriter
+	w  writer
 }
 
 // Wrap makes the slot the recording wrapper of rw, and returns the writer to hand on: an [http.Hijacker] exactly when

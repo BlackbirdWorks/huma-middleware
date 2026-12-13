@@ -35,8 +35,8 @@ func TestWrapStart(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name       string
 		ctx        func(*slots) context.Context
+		name       string
 		wantShared bool
 		second     bool
 	}{

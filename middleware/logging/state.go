@@ -19,30 +19,27 @@ import (
 // so no value wrapper is allocated), the lazy log handler and the late attributes. The request logger is built the
 // first time it is asked for. It is the [reqlog.Source] of the access log.
 type state struct {
+	wrap wrapper
 	context.Context
-
-	wrap     wrapper
-	logger   *slog.Logger
-	built    slog.Logger // the request logger itself, so that building it allocates nothing
-	handler  lazyHandler
-	quiet    lazyHandler
-	reqID    string
-	method   string
-	opID     string
-	route    string
-	traceHex string
-	spanHex  string
-	late     []slog.Attr
-	mu       sync.Mutex
-	// writer and start are the storage of the response writers of the access log and of recovery or tracing for
-	// this request, handed out once each (see [reqlog.Source]).
-	writer      respwriter.Slot
+	built       slog.Logger
+	logger      *slog.Logger
+	handler     lazyHandler
+	quiet       lazyHandler
 	start       startwriter.Slot
+	reqID       string
+	opID        string
+	route       string
+	traceHex    string
+	spanHex     string
+	method      string
+	writer      respwriter.Slot
+	late        []slog.Attr
+	mu          sync.Mutex
 	writerTaken atomic.Bool
 	startTaken  atomic.Bool
-	traceID  trace.TraceID
-	spanID   trace.SpanID
-	hasTrace bool
+	traceID     trace.TraceID
+	spanID      trace.SpanID
+	hasTrace    bool
 }
 
 // Value returns the state for the key of the package, and the parent context's values for the others.

@@ -50,7 +50,7 @@ func TestInterim(t *testing.T) {
 		want bool
 	}{
 		{name: "continue", code: http.StatusContinue, want: true},
-		{name: "early hints", code: http.StatusEarlyHints, want: true},
+		{name: nameEarlyHints, code: http.StatusEarlyHints, want: true},
 		{name: "switching protocols", code: http.StatusSwitchingProtocols},
 		{name: "ok", code: http.StatusOK},
 		{name: "server error", code: http.StatusInternalServerError},
@@ -73,7 +73,7 @@ func TestWrap(t *testing.T) {
 		wantStarted bool
 	}{
 		{name: "nothing", use: func(http.ResponseWriter) {}},
-		{name: "early hints", use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusEarlyHints) }},
+		{name: nameEarlyHints, use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusEarlyHints) }},
 		{name: "status", use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusAccepted) }, wantStarted: true},
 		{name: "body", use: func(w http.ResponseWriter) { _, _ = w.Write([]byte("x")) }, wantStarted: true},
 		{name: "flush", use: func(w http.ResponseWriter) { f, _ := w.(http.Flusher); f.Flush() }, wantStarted: true},
@@ -147,8 +147,8 @@ func TestSlot_Wrap(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name         string
 		rw           http.ResponseWriter
+		name         string
 		wantHijacker bool
 	}{
 		{name: "plain writer", rw: httptest.NewRecorder()},
@@ -174,12 +174,12 @@ func TestSlot_Started(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name string
 		use  func(http.ResponseWriter)
+		name string
 		want bool
 	}{
 		{name: "nothing", use: func(http.ResponseWriter) {}},
-		{name: "early hints", use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusEarlyHints) }},
+		{name: nameEarlyHints, use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusEarlyHints) }},
 		{name: "final status", use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusOK) }, want: true},
 	}
 	for _, tt := range tests {
@@ -192,3 +192,5 @@ func TestSlot_Started(t *testing.T) {
 		})
 	}
 }
+
+const nameEarlyHints = "early hints"
