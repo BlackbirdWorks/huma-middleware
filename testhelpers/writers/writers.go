@@ -10,21 +10,23 @@ import (
 	"net/http/httptest"
 )
 
-// Hijacker is a recorder that can be hijacked: Hijack records the call and returns Err (and no connection).
+// Hijacker is a recorder that can be hijacked: Hijack records the call and returns Conn (nil by default) and Err.
 type Hijacker struct {
 	*httptest.ResponseRecorder
 
+	// Conn is the connection Hijack returns.
+	Conn net.Conn
 	// Err is what Hijack returns.
 	Err error
 	// Hijacked is set by Hijack.
 	Hijacked bool
 }
 
-// Hijack records the call and returns Err.
+// Hijack records the call and returns Conn and Err.
 func (h *Hijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	h.Hijacked = true
 
-	return nil, nil, h.Err
+	return h.Conn, nil, h.Err
 }
 
 // ReaderFrom is a recorder with ReadFrom, like the writer of net/http: it copies src into the recorder.

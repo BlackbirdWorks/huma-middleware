@@ -2,6 +2,7 @@ package startwriter_test
 
 import (
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -171,16 +172,6 @@ func TestSlot_Started(t *testing.T) {
 
 const nameEarlyHints = "early hints"
 
-// connRecorder is a response writer whose hijack gives a fixed connection, or fails.
-type connRecorder struct {
-	*httptest.ResponseRecorder
-
-	conn net.Conn
-	err  error
-}
-
-func (r connRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) { return r.conn, nil, r.err }
-
 func TestSlot_Hijacked(t *testing.T) {
 	t.Parallel()
 
@@ -200,9 +191,9 @@ func TestSlot_Hijacked(t *testing.T) {
 
 			conn, other := net.Pipe()
 			t.Cleanup(func() { assert.NoError(t, other.Close()) })
-			rec := connRecorder{ResponseRecorder: httptest.NewRecorder(), conn: conn}
+			rec := &writers.Hijacker{ResponseRecorder: httptest.NewRecorder(), Conn: conn}
 			if tt.fail {
-				rec.err = http.ErrNotSupported
+				rec.Err = http.ErrNotSupported
 			}
 			var s startwriter.Slot
 			w := s.Wrap(rec)

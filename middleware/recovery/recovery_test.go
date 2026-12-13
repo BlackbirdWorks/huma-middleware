@@ -1,7 +1,6 @@
 package recovery_test
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -37,6 +36,7 @@ import (
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/writers"
 )
 
 const (
@@ -198,13 +198,6 @@ func get2(h http.Handler, w http.ResponseWriter) (http.ResponseWriter, any) {
 
 	return w, panicValue
 }
-
-// hijackRecorder is a response writer that can be hijacked.
-type hijackRecorder struct {
-	*statusRecorder
-}
-
-func (hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) { return nil, nil, nil }
 
 // TestNew covers the middleware: recovered responses, options, skips, tracing, streams and the guards.
 func TestNew(t *testing.T) {
@@ -821,7 +814,7 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 			rec := &statusRecorder{ResponseRecorder: httptest.NewRecorder()}
 			var w http.ResponseWriter = rec
 			if tt.hijackable {
-				w = hijackRecorder{rec}
+				w = &writers.Hijacker{ResponseRecorder: rec.ResponseRecorder}
 			}
 			_, p := get2(h, w)
 			if tt.wantAbort {
