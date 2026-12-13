@@ -24,20 +24,38 @@ func Interim(code int) bool {
 // that a direct assertion on it gives the same answer as on w; flushing and the other optional capabilities are
 // reachable through [http.ResponseController] (Unwrap).
 func Wrap(w http.ResponseWriter) (http.ResponseWriter, func() bool) {
-	tw := &writer{ResponseWriter: w}
+	s := &Slot{}
+
+	return s.Wrap(w), s.Started
+}
+
+// Slot is the storage of one wrapper. Wrap allocates one; a request state that is allocated anyway can hold one by
+// value and hand it out once with [Slot.Wrap], so that the wrapper costs no allocation of its own. A slot is for one
+// request and one wrapper: it is never reused, because the handler can keep the writer it was given.
+type Slot struct {
+	w writer
+}
+
+// Wrap makes the slot the wrapper of w, and returns the writer to hand on. It is called once for a slot.
+func (s *Slot) Wrap(w http.ResponseWriter) http.ResponseWriter {
+	tw := &s.w
+	tw.ResponseWriter = w
 	_, hij := w.(http.Hijacker)
 	_, rf := w.(io.ReaderFrom)
 	switch {
 	case hij && rf:
-		return hijackReaderFrom{tw}, tw.started
+		return hijackReaderFrom{tw}
 	case hij:
-		return hijacker{tw}, tw.started
+		return hijacker{tw}
 	case rf:
-		return readerFrom{tw}, tw.started
+		return readerFrom{tw}
 	}
 
-	return tw, tw.started
+	return tw
 }
+
+// Started reports whether the response has started.
+func (s *Slot) Started() bool { return s.w.wrote }
 
 // writer remembers whether the response was started.
 type writer struct {
@@ -45,8 +63,6 @@ type writer struct {
 
 	wrote bool
 }
-
-func (w *writer) started() bool { return w.wrote }
 
 func (w *writer) WriteHeader(code int) {
 	// An informational status (103 Early Hints) does not start the final response.

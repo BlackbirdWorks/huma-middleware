@@ -68,7 +68,7 @@ func runAddedAllocations(t *testing.T) {
 		added float64
 	}{
 		{name: "request state", next: next, added: 1},
-		{name: "request logger asked for", next: asked, added: 2},
+		{name: "request logger asked for", next: asked, added: 1},
 	}
 	bare := testing.AllocsPerRun(50, func() {
 		next(humatest.NewContext(op, req, &nullWriter{h: http.Header{}}))

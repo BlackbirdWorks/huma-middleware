@@ -433,3 +433,25 @@ func BenchmarkPerfParallel(b *testing.B) {
 		b.Run(c.name, func(b *testing.B) { runPerfParallel(b, c.build(b), c.target, c.ae) })
 	}
 }
+
+// BenchmarkPerfPlain is the chain of the net/http forms (logging, access log, clean path, recovery), the way a server
+// that bypasses huma composes it.
+func BenchmarkPerfPlain(b *testing.B) {
+	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = logging.FromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	h = recovery.Handler(recovery.WithLogger(slog.New(slog.DiscardHandler)))(h)
+	h = cleanpath.Handler()(h)
+	h = accesslog.Handler(accesslog.WithLogger(quietLogger()))(h)
+	h = logging.Handler(h, logging.WithLogger(quietLogger()))
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/ofrep/v1/evaluate/flags/x", http.NoBody)
+	req.Header.Set("User-Agent", "bench")
+	w := nullWriter{h: http.Header{}}
+	b.ReportAllocs()
+	for b.Loop() {
+		clear(w.h)
+		h.ServeHTTP(w, req)
+	}
+}

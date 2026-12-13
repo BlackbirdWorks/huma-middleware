@@ -1,28 +1,19 @@
 package accesslog
 
 import (
-	"bufio"
-	"net"
 	"net/http"
 	"strings"
 
 	"github.com/blackbirdworks/huma-middleware/internal/reqlog"
+	"github.com/blackbirdworks/huma-middleware/internal/respwriter"
 )
 
 // plain is the state of one request of the net/http form: the response writers handed to the handler (with and
 // without Hijack) and the Record. It is allocated for each request and never reused: the handler can keep the
 // writer after it returns.
 type plain struct {
-	w      respWriter
-	hj     hijackWriter
+	w      respwriter.Slot
 	record Record
-}
-
-func newPlain() *plain {
-	p := &plain{}
-	p.hj = hijackWriter{&p.w}
-
-	return p
 }
 
 // Handler returns the access log for a plain [http.Handler], for routes that bypass huma. The route is the
@@ -44,25 +35,31 @@ func (a *accessLog) servePlain(w http.ResponseWriter, r *http.Request, next http
 	cfg := a.cfg
 	ctx := r.Context()
 	src, _ := ctx.Value(reqlog.Key{}).(reqlog.Source)
-	p := newPlain()
-	p.w.ResponseWriter = w
+	// The state of the logging middleware holds the writer and the record of this request when it is installed outside
+	// this one: then they cost no allocation of their own.
+	var slot *respwriter.Slot
+	var rec *Record
+	if slots, ok := src.(reqlog.Slots); ok {
+		slot = slots.WriterSlot()
+	}
+	if slot != nil {
+		rec = new(Record)
+	} else {
+		p := &plain{}
+		slot, rec = &p.w, &p.record
+	}
 	reqID, respID := requestIDs(cfg, r, w)
 	if respID != "" && src != nil {
 		src.SetRequestID(respID)
 	}
 	start := cfg.clock()
-	var out http.ResponseWriter = &p.w
-	if _, ok := w.(http.Hijacker); ok {
-		out = p.hj
-	}
 
-	next.ServeHTTP(out, r)
+	next.ServeHTTP(slot.Wrap(w), r)
 
 	if cfg.reqSkip == nil || !cfg.reqSkip(r) {
 		if reqID == "" && cfg.requestID != "" {
 			reqID = w.Header().Get(cfg.idKey)
 		}
-		rec := &p.record
 		*rec = Record{
 			req:        r,
 			Method:     r.Method,
@@ -73,8 +70,8 @@ func (a *accessLog) servePlain(w http.ResponseWriter, r *http.Request, next http
 			UserAgent:  r.UserAgent(),
 			RequestID:  reqID,
 			Duration:   max(0, cfg.clock().Sub(start)), // a clock that went backwards gives zero, not a negative time
-			Size:       p.w.n,
-			Status:     statusOf(p.w.status),
+			Size:       slot.Size(),
+			Status:     statusOf(slot.Status()),
 		}
 		a.write(ctx, src, rec)
 	}
@@ -107,63 +104,3 @@ func routePart(pattern string) string {
 
 	return ""
 }
-
-// interim reports whether the status is informational (103 Early Hints): not the final one. 101 Switching Protocols
-// ends the exchange and is final.
-func interim(code int) bool {
-	return code >= http.StatusContinue && code < http.StatusOK && code != http.StatusSwitchingProtocols
-}
-
-// respWriter records the status and size of a plain handler response.
-type respWriter struct {
-	http.ResponseWriter
-
-	n      int64
-	status int
-}
-
-func (w *respWriter) WriteHeader(code int) {
-	// Informational statuses (103 Early Hints) are not the final one.
-	if w.status == 0 && !interim(code) {
-		w.status = code
-	}
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *respWriter) Write(p []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
-	}
-	n, err := w.ResponseWriter.Write(p)
-	w.n += int64(n)
-
-	return n, err //nolint:wrapcheck // transparent pass-through of the response writer error
-}
-
-// Flush keeps streaming responses working.
-func (w *respWriter) Flush() { _ = w.FlushError() }
-
-// FlushError flushes the underlying writer and returns what it reports, so [http.ResponseController] sees the real
-// result (including "not supported").
-func (w *respWriter) FlushError() error {
-	err := http.NewResponseController(w.ResponseWriter).Flush()
-	if err == nil && w.status == 0 {
-		w.status = http.StatusOK // a flush commits the headers with the implicit 200
-	}
-
-	return err //nolint:wrapcheck // the writer's own error
-}
-
-// hijackWriter is the writer given to handlers when the underlying writer is an [http.Hijacker], so that a direct
-// w.(http.Hijacker) assertion succeeds exactly when it would have on the underlying writer.
-type hijackWriter struct {
-	*respWriter
-}
-
-// Hijack lets handlers take over the connection (upgrades).
-func (w hijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return http.NewResponseController(w.ResponseWriter).Hijack() //nolint:wrapcheck // the writer's own error
-}
-
-// Unwrap exposes the underlying writer to [http.ResponseController].
-func (w *respWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }

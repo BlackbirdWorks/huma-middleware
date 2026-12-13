@@ -142,3 +142,53 @@ func TestWrap(t *testing.T) {
 		assert.False(t, ok, "not a ReaderFrom when the writer is not")
 	})
 }
+
+func TestSlot_Wrap(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		rw           http.ResponseWriter
+		wantHijacker bool
+	}{
+		{name: "plain writer", rw: httptest.NewRecorder()},
+		{name: "hijacker", rw: hijackRecorder{httptest.NewRecorder()}, wantHijacker: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var s startwriter.Slot
+			w := s.Wrap(tt.rw)
+			_, ok := w.(http.Hijacker)
+			assert.Equal(t, tt.wantHijacker, ok)
+			assert.False(t, s.Started())
+			_, err := w.Write([]byte("x"))
+			require.NoError(t, err)
+			assert.True(t, s.Started())
+		})
+	}
+}
+
+func TestSlot_Started(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		use  func(http.ResponseWriter)
+		want bool
+	}{
+		{name: "nothing", use: func(http.ResponseWriter) {}},
+		{name: "early hints", use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusEarlyHints) }},
+		{name: "final status", use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusOK) }, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var s startwriter.Slot
+			tt.use(s.Wrap(httptest.NewRecorder()))
+			assert.Equal(t, tt.want, s.Started())
+		})
+	}
+}

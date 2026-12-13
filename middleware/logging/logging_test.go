@@ -356,6 +356,7 @@ func TestHandler(t *testing.T) {
 	}{
 		{name: "records", run: runHandler},
 		{name: "multipart and pattern", run: runHandlerGivesBackWhatItsCopyLearned},
+		{name: "state outlives the handler", run: runHandlerStateOutlivesHandler},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -394,6 +395,39 @@ func runHandler(t *testing.T) {
 	after := find(lines, "after")
 	require.NotNil(t, after)
 	assert.Equal(t, "u-1", after["user"])
+}
+
+// runHandlerStateOutlivesHandler checks that the state of a request stays valid for a goroutine that keeps the context
+// after the handler returned: nothing of it is reset or reused, so another request that runs meanwhile does not show.
+func runHandlerStateOutlivesHandler(t *testing.T) {
+	t.Helper()
+
+	l, buf := newLogger(slog.LevelDebug)
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	h := logging.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		logging.AddAttrs(ctx, slog.String("user", "u-"+r.Header.Get("X-Request-ID")))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-release
+			logging.FromContext(ctx).InfoContext(ctx, "late "+r.Header.Get("X-Request-ID"))
+		}()
+		w.WriteHeader(http.StatusNoContent)
+	}), logging.WithLogger(l))
+	serve(h, "/a", "X-Request-ID", "first")
+	serve(h, "/b", "X-Request-ID", "second")
+	close(release)
+	wg.Wait()
+
+	lines := buf.lines(t)
+	for _, id := range []string{"first", "second"} {
+		line := find(lines, "late "+id)
+		require.NotNil(t, line, id)
+		assert.Equal(t, id, line["request_id"])
+		assert.Equal(t, "u-"+id, line["user"])
+	}
 }
 
 // runHandlerGivesBackWhatItsCopyLearned checks the multipart form (whose temporary files net/http removes through

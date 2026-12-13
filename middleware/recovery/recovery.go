@@ -55,6 +55,7 @@ import (
 
 	"github.com/blackbirdworks/huma-middleware/internal/bodywriter"
 	"github.com/blackbirdworks/huma-middleware/internal/panictext"
+	"github.com/blackbirdworks/huma-middleware/internal/reqlog"
 	"github.com/blackbirdworks/huma-middleware/internal/startwriter"
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 )
@@ -368,7 +369,7 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 
 				return
 			}
-			out, wasStarted := startwriter.Wrap(w)
+			out, slot := reqlog.WrapStart(r.Context(), w)
 			defer func() {
 				v := recover()
 				if v == nil {
@@ -377,7 +378,7 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 				if isAbort(v) {
 					panic(v)
 				}
-				started := wasStarted()
+				started := slot.Started()
 				cfg.report(r.Context(), v, started)
 				defer cfg.notify(r.Context(), v, started)
 				switch {

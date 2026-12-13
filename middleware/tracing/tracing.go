@@ -65,6 +65,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/blackbirdworks/huma-middleware/internal/panictext"
+	"github.com/blackbirdworks/huma-middleware/internal/reqlog"
 	"github.com/blackbirdworks/huma-middleware/internal/startwriter"
 )
 
@@ -308,7 +309,7 @@ func setRoute(span trace.Span, r *http.Request, formatter func(method, route str
 // recordingHandler records a panic of next on the active span and raises it again.
 func recordingHandler(next http.Handler, formatter func(method, route string) string) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		w, started := startwriter.Wrap(rw)
+		w, slot := reqlog.WrapStart(r.Context(), rw)
 		// The mux sets r.Pattern on this request while routing, after the span started: put the
 		// route on the span too (otelhttp only uses it for the span name and the metrics).
 		defer setRoute(trace.SpanFromContext(r.Context()), r, formatter)
@@ -320,7 +321,7 @@ func recordingHandler(next http.Handler, formatter func(method, route string) st
 		defer func() {
 			if v := recover(); v != nil {
 				if !isAbort(v) {
-					recordPanic(trace.SpanFromContext(r.Context()), v, started())
+					recordPanic(trace.SpanFromContext(r.Context()), v, slot.Started())
 				}
 				panic(v)
 			}
