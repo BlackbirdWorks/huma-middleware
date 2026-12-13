@@ -12,10 +12,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"weak"
 
 	"github.com/andybalholm/brotli"
 	"github.com/danielgtaylor/huma/v2"
@@ -269,6 +271,7 @@ func TestNewMiddleware(t *testing.T) {
 		{name: "a stream gives its encoder back", run: runStreamGivesTheEncoderBack},
 		{name: "many requests through one slot", run: runManyRequestsOneSlot},
 		{name: "the real store reuses and keys by level", run: runRealStore},
+		{name: "a free encoder keeps no writer", run: runFreeEncoderKeepsNoWriter},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -599,5 +602,48 @@ func runRealStore(t *testing.T) {
 			_, _ = ctx.BodyWriter().Write(data)
 		})
 		assert.Equal(t, data, decodeBody(t, Gzip, rec.Body.Bytes()))
+	}
+}
+
+// keptWriter is the body writer of a request that the test follows with a weak pointer.
+type keptWriter struct{ io.Writer }
+
+// keptContext is a context whose body writer is a [keptWriter].
+type keptContext struct {
+	base
+
+	w *keptWriter
+}
+
+func (k keptContext) BodyWriter() io.Writer { return k.w }
+
+// runFreeEncoderKeepsNoWriter serves a response, drops every reference to it but the store's, and checks that the
+// response writer can be collected: an encoder that is given back and still pointed at the writer of its last
+// response would keep that response alive until the encoder is reused. A weak pointer is cleared by the collection
+// itself, so the check does not wait for anything.
+func runFreeEncoderKeepsNoWriter(t *testing.T) {
+	t.Helper()
+
+	data := body("kept writer;", 20_000)
+	for _, c := range threeCodecs() {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			store := &testStore{}
+			mw := newTestMiddleware(t, store, c)
+			serve := func() weak.Pointer[keptWriter] {
+				rec := httptest.NewRecorder()
+				w := &keptWriter{rec}
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, testPath, http.NoBody)
+				req.Header.Set("Accept-Encoding", string(c.enc))
+				mw(keptContext{humatest.NewContext(&huma.Operation{Path: testPath}, req, rec), w}, writeBody(data))
+
+				return weak.Make(w)
+			}
+			last := serve()
+			require.NotNil(t, store.slot, "the encoder was given back")
+			runtime.GC()
+			assert.Nil(t, last.Value(), "the free encoder still points at the body writer of its last response")
+			runtime.KeepAlive(store) // the free encoder must be alive during the collection above
+		})
 	}
 }
