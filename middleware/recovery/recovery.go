@@ -314,8 +314,8 @@ type guard struct {
 
 // closeHijacked closes the connection the handler took over and gave to [Hijacked]: nobody else is left to end it.
 func (g *guard) closeHijacked() {
-	if c := g.conn.Load(); c != nil && *c != nil {
-		_ = (*c).Close()
+	if c := g.conn.Load(); c != nil {
+		closeConn(*c)
 	}
 }
 
@@ -325,6 +325,13 @@ type hijackedMarker interface{ markHijacked(conn net.Conn) }
 func (g *guard) markHijacked(conn net.Conn) {
 	g.conn.Store(&conn)
 	g.wrote.Store(true)
+}
+
+// closeConn closes a connection a handler took over, if there is one.
+func closeConn(c net.Conn) {
+	if c != nil {
+		_ = c.Close()
+	}
 }
 
 // Hijacked tells the middleware of [New] that the handler took the connection over (an upgrade, after
@@ -436,9 +443,7 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 				if started {
 					// See [New]: abort the connection so that the client sees the truncation. A hijacked connection
 					// is no longer net/http's: nobody else ends it.
-					if c := slot.Hijacked(); c != nil {
-						_ = c.Close()
-					}
+					closeConn(slot.Hijacked())
 					cfg.notify(r.Context(), v, started)
 					panic(http.ErrAbortHandler)
 				}

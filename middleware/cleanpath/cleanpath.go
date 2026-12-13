@@ -244,8 +244,9 @@ func sameOrigin(target string) bool {
 }
 
 // rawBackslash reports whether the request target, as the client wrote it, holds a backslash before its query. The
-// escaped path of the URL always spells a backslash "%5C", so the parsed URL alone cannot tell "/\host" from "/%5Chost":
-// the raw one is read by a browser as "//host" wherever a later layer copies the request target into a Location.
+// escaped path of the URL always spells a backslash "%5C", so the parsed URL alone cannot tell "/\host" from
+// "/%5Chost": the raw one is read by a browser as "//host" wherever a later layer copies the request target into a
+// Location.
 func rawBackslash(requestURI string) bool {
 	pathPart, _, _ := strings.Cut(requestURI, "?")
 

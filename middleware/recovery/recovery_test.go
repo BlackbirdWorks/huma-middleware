@@ -1126,7 +1126,13 @@ type hijackRequest struct {
 	compress bool // the huma chain has the compression middleware, and the client accepts gzip
 	closeIt  bool // the handler closes the connection itself
 	panics   bool // the handler panics after it wrote the upgrade
+	bare     bool // the handler also tells a context that does not carry the middleware
 }
+
+// bareContext is a huma context that wraps nothing: it has no Unwrap and does not carry the recovery guard.
+type bareContext struct{ bareBase }
+
+type bareBase huma.Context
 
 // plainChain is the net/http form: the access log outside recovery.
 func (q hijackRequest) plainChain(emit accesslog.Option, logger *slog.Logger) http.Handler {
@@ -1147,10 +1153,16 @@ func (q hijackRequest) humaChain(t *testing.T, emit accesslog.Option, logger *sl
 	}
 	api.UseMiddleware(func(ctx huma.Context, _ func(huma.Context)) {
 		_, w := humago.Unwrap(ctx)
-		takeOver(w, q.closeIt, q.panics, func(c net.Conn) { recovery.Hijacked(ctx, c) })
+		takeOver(w, q.closeIt, q.panics, func(c net.Conn) {
+			if q.bare {
+				recovery.Hijacked(nil, c)
+				recovery.Hijacked(bareContext{ctx}, c)
+			}
+			recovery.Hijacked(ctx, c)
+		})
 	})
 	huma.Register(api, huma.Operation{OperationID: "x", Method: http.MethodGet, Path: "/x"},
-		func(context.Context, *empty) (*empty, error) { return nil, nil })
+		func(context.Context, *empty) (*empty, error) { return &empty{}, nil })
 
 	return mux
 }
@@ -1202,8 +1214,8 @@ func runHandlerHijackOnARealServer(t *testing.T) {
 	want := hijackResult{read: upgradeReply, panics: 1, ended: true}
 	tests := []struct {
 		name string
-		req  hijackRequest
 		want hijackResult
+		req  hijackRequest
 	}{
 		{name: "the handler closes", req: hijackRequest{closeIt: true, panics: true}, want: want},
 		{name: "nobody closes", req: hijackRequest{panics: true}, want: want},
@@ -1223,8 +1235,8 @@ func TestHijacked(t *testing.T) {
 	panicked := hijackResult{read: upgradeReply, panics: 1, ended: true}
 	tests := []struct {
 		name string
-		req  hijackRequest
 		want hijackResult
+		req  hijackRequest
 	}{
 		{name: "the handler closes", req: hijackRequest{closeIt: true, panics: true}, want: panicked},
 		{name: "nobody closes", req: hijackRequest{panics: true}, want: panicked},
@@ -1234,6 +1246,7 @@ func TestHijacked(t *testing.T) {
 			// the hijack there, and the 101 was written by hand.
 			want: hijackResult{read: upgradeReply, status: http.StatusOK, ended: true},
 		},
+		{name: "a bare context is skipped", req: hijackRequest{panics: true, bare: true}, want: panicked},
 		{name: "compression and a panic", req: hijackRequest{compress: true, panics: true}, want: panicked},
 	}
 	for _, tt := range tests {
