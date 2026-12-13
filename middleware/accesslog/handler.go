@@ -18,6 +18,13 @@ type plain struct {
 	record Record
 }
 
+// emission is the record and the log record of a request of the net/http form that the request state holds the writer
+// of: one allocation made when the request ends. It is never reused.
+type emission struct {
+	out    output
+	record Record
+}
+
 // Handler returns the access log for a plain [http.Handler], for routes that bypass huma. The route is the
 // [http.Request] Pattern set by [http.ServeMux] after routing, so it is only known when the mux is called directly
 // by the handler this one wraps or through wrappers that give the pattern back (the logging middleware does); the
@@ -40,13 +47,11 @@ func (a *accessLog) servePlain(w http.ResponseWriter, r *http.Request, next http
 	// The state of the logging middleware holds the writer and the record of this request when it is installed outside
 	// this one: then they cost no allocation of their own.
 	var slot *respwriter.Slot
-	var rec *Record
+	var rec *Record // nil: the record is made when the request ends, and only if it is written (see finishPlain)
 	if slots, ok := src.(reqlog.Slots); ok {
 		slot = slots.WriterSlot()
 	}
-	if slot != nil {
-		rec = new(Record)
-	} else {
+	if slot == nil {
 		p := &plain{}
 		slot, rec = &p.w, &p.record
 	}
@@ -80,6 +85,17 @@ func (a *accessLog) finishPlain(
 	if reqID == "" && cfg.requestID != "" {
 		reqID = w.Header().Get(cfg.idKey)
 	}
+	status := statusOf(slot.Status(), aborted && slot.Size() == 0)
+	var out *output
+	if rec == nil {
+		// The request state of the logging middleware holds the writer, so the record is made here, in one piece
+		// with the log record that is built from it, and not at all when the log level is off for this status.
+		if !a.wanted(ctx, src, status) {
+			return
+		}
+		e := &emission{}
+		rec, out = &e.record, &e.out
+	}
 	*rec = Record{
 		req:        r,
 		Method:     r.Method,
@@ -91,9 +107,9 @@ func (a *accessLog) finishPlain(
 		RequestID:  reqID,
 		Duration:   max(0, cfg.clock().Sub(start)), // a clock that went backwards gives zero, not a negative time
 		Size:       slot.Size(),
-		Status:     statusOf(slot.Status(), aborted && slot.Size() == 0),
+		Status:     status,
 	}
-	a.write(ctx, src, rec)
+	a.write(ctx, src, rec, out)
 }
 
 // requestIDs resolves the request ID of a plain handler: the request header; failing that the response header (an ID

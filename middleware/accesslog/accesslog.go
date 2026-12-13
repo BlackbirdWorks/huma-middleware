@@ -289,7 +289,7 @@ func (a *accessLog) finish(hctx huma.Context, c *call, src reqlog.Source, reqID 
 	if op := hctx.Operation(); op != nil {
 		r.Route, r.OperationID = op.Path, op.OperationID
 	}
-	a.write(hctx.Context(), src, r)
+	a.write(hctx.Context(), src, r, nil)
 }
 
 // statusOf is the status of a record: 200 when the handler set none, as net/http sends. A request that ended by a
@@ -302,16 +302,27 @@ func statusOf(s int, unsent bool) int {
 	return s
 }
 
-// write writes the record of a finished request: to the handler of the logging middleware when it is there, else to
-// the root logger.
-func (a *accessLog) write(ctx context.Context, src reqlog.Source, r *Record) {
-	cfg := a.cfg
-	var h slog.Handler
+// handlerOf is the handler the record of a request goes to: the one of the logging middleware when it is there, else
+// the root logger's.
+func (a *accessLog) handlerOf(src reqlog.Source) slog.Handler {
 	if src != nil {
-		h = src.Handler()
-	} else {
-		h = cfg.root().Handler()
+		return src.Handler()
 	}
+
+	return a.cfg.root().Handler()
+}
+
+// wanted reports whether the record of a request that ended with the status is written at all: a record function takes
+// every one, else the handler must have the level of that status on.
+func (a *accessLog) wanted(ctx context.Context, src reqlog.Source, status int) bool {
+	return a.cfg.emit != nil || a.handlerOf(src).Enabled(ctx, a.cfg.levels.of(status))
+}
+
+// write writes the record of a finished request: to the handler of the logging middleware when it is there, else to
+// the root logger. o is the storage of the log record when the caller made it together with r, else nil.
+func (a *accessLog) write(ctx context.Context, src reqlog.Source, r *Record, o *output) {
+	cfg := a.cfg
+	h := a.handlerOf(src)
 	if cfg.emit != nil {
 		cfg.emit(ctx, slog.New(h), r)
 
@@ -322,7 +333,9 @@ func (a *accessLog) write(ctx context.Context, src reqlog.Source, r *Record) {
 		return
 	}
 	f := &cfg.fields
-	o := &output{}
+	if o == nil {
+		o = &output{}
+	}
 	o.rec = slog.NewRecord(cfg.clock().UTC(), level, cfg.message, 0)
 	attrs := o.attrs[:]
 	core := attrs[:0:coreEnd]

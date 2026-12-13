@@ -285,10 +285,7 @@ func globMatch(pattern, name string) bool {
 // acquire returns a new response for the request. It is never reused: the handler, a stream callback or a goroutine
 // of the handler can keep it after the request ends, and a late write then finds the finished state.
 func (c *compressor) acquire(ctx huma.Context) *response {
-	r := &response{c: c, base: ctx, sink: ctx.BodyWriter(), method: ctx.Method()}
-	r.collect = r.collectAccept
-
-	return r
+	return &response{c: c, base: ctx, sink: ctx.BodyWriter(), method: ctx.Method()}
 }
 
 // acceptEncoding returns the Accept-Encoding of the request, read when it is needed: most responses that are
@@ -296,7 +293,7 @@ func (c *compressor) acquire(ctx huma.Context) *response {
 func (r *response) acceptEncoding() string {
 	r.accept = r.base.Header("Accept-Encoding")
 	if r.accept != "" {
-		r.base.EachHeader(r.collect)
+		r.base.EachHeader(r.collectAccept)
 	}
 
 	return r.accept
@@ -354,11 +351,8 @@ type response struct {
 	sink io.Writer
 	// mu (below) guards the encoder and the state, so that a write by a handler that kept the response cannot
 	// reach the encoder while finish gives it back, nor after: see encoderStore.
-	enc encoder
-	// collect is collectAccept as a value, made once so that reading the header lines does not allocate.
-	collect         func(name, value string)
+	enc             encoder
 	c               *compressor
-	bufp            *[]byte
 	set             *settings
 	coding          Encoding
 	contentEncoding string
@@ -368,6 +362,7 @@ type response struct {
 	method          string
 	cacheControl    string
 	etag            string
+	buf             []byte
 	acceptLines     int
 	mu              sync.Mutex
 	status          int
@@ -573,19 +568,14 @@ func (r *response) resolve() *settings {
 }
 
 func (r *response) buffered() int {
-	if r.bufp == nil {
-		return 0
-	}
-
-	return len(*r.bufp)
+	return len(r.buf)
 }
 
 func (r *response) buffer(p []byte) {
-	if r.bufp == nil {
-		b := make([]byte, 0, r.resolve().minSize)
-		r.bufp = &b
+	if r.buf == nil {
+		r.buf = make([]byte, 0, r.resolve().minSize)
 	}
-	*r.bufp = append(*r.bufp, p...)
+	r.buf = append(r.buf, p...)
 }
 
 // knownSize returns the body size from a Content-Length the handler set.
@@ -645,9 +635,9 @@ func (r *response) decide(size int) {
 		r.enc = r.c.store.get(r.key(), r.sink)
 		r.state = compressing
 	}
-	if r.bufp != nil {
+	if r.buf != nil {
 		// Errors reach the handler on its next Write to the same writer.
-		_, _ = r.write(*r.bufp)
+		_, _ = r.write(r.buf)
 		r.releaseBuffer()
 	}
 }
@@ -683,7 +673,7 @@ func (r *response) plan(size int) (Encoding, bool, bool) {
 func (r *response) key() poolKey { return poolKey{r.coding, r.set.levels.of(r.coding)} }
 
 // releaseBuffer drops the buffer of the response.
-func (r *response) releaseBuffer() { r.bufp = nil }
+func (r *response) releaseBuffer() { r.buf = nil }
 
 // finish ends the response: it decides on what was buffered, closes the encoder and gives it back to the store when
 // nothing went wrong. It takes the lock, so it waits for a write in progress; once it has the lock the response is

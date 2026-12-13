@@ -54,6 +54,21 @@ func WrapStart(ctx context.Context, w http.ResponseWriter) (http.ResponseWriter,
 	return s.Wrap(w), s
 }
 
+// WrapStartIn is [WrapStart] with storage the caller has already: spare is used when the request state of the logging
+// middleware has no free slot (it is outside this middleware), so that the wrapper costs no allocation of its own.
+// spare belongs to one request and is never used twice.
+func WrapStartIn(
+	ctx context.Context, w http.ResponseWriter, spare *startwriter.Slot,
+) (http.ResponseWriter, *startwriter.Slot) {
+	if src, ok := ctx.Value(Key{}).(Slots); ok {
+		if s := src.StartSlot(); s != nil {
+			return s.Wrap(w), s
+		}
+	}
+
+	return spare.Wrap(w), spare
+}
+
 // MaxIDLen is the most bytes of a request ID that the client sent which the logs keep. A request ID is a correlation
 // handle (a UUID is 36 bytes, an AWS trace header about 80); the client chooses it, so without a bound one request
 // could put kilobytes into every record that carries it.
