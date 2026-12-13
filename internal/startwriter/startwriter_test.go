@@ -170,3 +170,54 @@ func TestSlot_Started(t *testing.T) {
 }
 
 const nameEarlyHints = "early hints"
+
+// connRecorder is a response writer whose hijack gives a fixed connection, or fails.
+type connRecorder struct {
+	*httptest.ResponseRecorder
+
+	conn net.Conn
+	err  error
+}
+
+func (r connRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) { return r.conn, nil, r.err }
+
+func TestSlot_Hijacked(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		hijack  bool
+		fail    bool
+		wantNil bool
+	}{
+		{name: "not hijacked", wantNil: true},
+		{name: "hijacked", hijack: true},
+		{name: "hijack failed", hijack: true, fail: true, wantNil: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			conn, other := net.Pipe()
+			t.Cleanup(func() { assert.NoError(t, other.Close()) })
+			rec := connRecorder{ResponseRecorder: httptest.NewRecorder(), conn: conn}
+			if tt.fail {
+				rec.err = http.ErrNotSupported
+			}
+			var s startwriter.Slot
+			w := s.Wrap(rec)
+			if tt.hijack {
+				h, ok := w.(http.Hijacker)
+				require.True(t, ok)
+				_, _, err := h.Hijack()
+				assert.Equal(t, tt.fail, err != nil)
+			}
+			if tt.wantNil {
+				assert.Nil(t, s.Hijacked())
+
+				return
+			}
+			assert.Same(t, conn, s.Hijacked())
+		})
+	}
+}

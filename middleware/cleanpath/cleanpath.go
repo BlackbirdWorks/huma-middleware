@@ -23,6 +23,11 @@
 // router or a decoding proxy resolves it to "/admin", is bypassed by exactly
 // that difference. Resolving encoded dots here makes every layer agree.
 //
+// A backslash written raw in the request target ("/\host") is not clean, in every mode: a browser reads it as "//host",
+// so a later layer that copies the request target into a Location would send the client to another host. The cleaned
+// form spells it "%5C", as [url.URL.EscapedPath] does; an escape the client wrote ("%5C", "%5c") is data and stays as
+// written. A Location this package writes is always a path of the same origin.
+//
 // # Modes
 //
 // [Rewrite] (the default, also used for an unknown mode) serves the request with the cleaned path. The
@@ -132,7 +137,7 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 				return
 			}
 			escaped := escapedPath(r.URL)
-			if isClean(escaped, cfg.trailing) {
+			if isClean(escaped, cfg.trailing) && !rawBackslash(r.RequestURI) {
 				next.ServeHTTP(w, r)
 
 				return
@@ -211,8 +216,7 @@ func redirect(w http.ResponseWriter, r *http.Request, cleaned string, reject htt
 	if r.URL.RawQuery != "" || r.URL.ForceQuery {
 		target += "?" + r.URL.RawQuery
 	}
-	if len(target) < 1 || target[0] != '/' || (len(target) > 1 && (target[1] == '/' || target[1] == '\\')) ||
-		hasControl(cleaned) {
+	if !sameOrigin(target) {
 		reject.ServeHTTP(w, r)
 
 		return
@@ -222,6 +226,31 @@ func redirect(w http.ResponseWriter, r *http.Request, cleaned string, reject htt
 		code = http.StatusMovedPermanently
 	}
 	http.Redirect(w, r, target, code) //nolint:gosec // G710: the target was checked above, a single-slash absolute path
+}
+
+// sameOrigin reports whether target, as written into Location, can only be read as a path of the same origin: it starts
+// with a slash that is followed by neither a slash nor a backslash, and holds no control character, no DEL and no
+// backslash before its query.
+func sameOrigin(target string) bool {
+	if len(target) < 1 || target[0] != '/' || hasControl(target) {
+		return false
+	}
+	if len(target) > 1 && (target[1] == '/' || target[1] == '\\') {
+		return false
+	}
+	pathPart, _, _ := strings.Cut(target, "?")
+
+	return strings.IndexByte(pathPart, '\\') < 0
+}
+
+// rawBackslash reports whether the request target, as the client wrote it, holds a backslash before its query. The
+// escaped path of the URL always spells a backslash "%5C", so the parsed URL alone cannot tell "/\host" from
+// "/%5Chost": the raw one is read by a browser as "//host" wherever a later layer copies the request target into a
+// Location.
+func rawBackslash(requestURI string) bool {
+	pathPart, _, _ := strings.Cut(requestURI, "?")
+
+	return strings.IndexByte(pathPart, '\\') >= 0
 }
 
 // hasControl reports whether s holds a control character or a DEL.
@@ -350,7 +379,7 @@ func isClean(p string, ts TrailingSlash) bool {
 	if p == "/" {
 		return true
 	}
-	if p[1] == '/' { // "//" is scheme-relative: never a clean path
+	if p[1] == '/' || p[1] == '\\' { // "//" and "/\" are scheme-relative: never a clean path
 		return false
 	}
 	trailing := p[len(p)-1] == '/'

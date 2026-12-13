@@ -48,6 +48,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"runtime"
 	"sync/atomic"
@@ -264,11 +265,13 @@ func New(api huma.API, opts ...Option) Middleware {
 				return
 			}
 			if isAbort(v) {
+				g.closeHijacked() // an abort ends the connection, also one that net/http no longer owns
 				panic(v)
 			}
 			started := g.wrote.Load()
 			cfg.report(ctx.Context(), v, started)
 			if started {
+				g.closeHijacked()
 				// The response is on its way and cannot be changed: abort the connection, as net/http does for a
 				// panic, so that the client sees the truncation. The panic was logged above.
 				cfg.notify(ctx.Context(), v, started)
@@ -306,7 +309,61 @@ type guard struct {
 	ctxBase
 
 	body  tracker
+	conn  atomic.Pointer[net.Conn] // the connection given to [Hijacked]
 	wrote atomic.Bool
+}
+
+// closeHijacked closes the connection the handler took over and gave to [Hijacked]: nobody else is left to end it.
+func (g *guard) closeHijacked() {
+	if c := g.conn.Load(); c != nil {
+		closeConn(*c)
+	}
+}
+
+// hijackedMarker is implemented by the guard: it is told that the connection was taken over.
+type hijackedMarker interface{ markHijacked(conn net.Conn) }
+
+func (g *guard) markHijacked(conn net.Conn) {
+	g.conn.Store(&conn)
+	g.wrote.Store(true)
+}
+
+// closeConn closes a connection a handler took over, if there is one.
+func closeConn(c net.Conn) {
+	if c != nil {
+		_ = c.Close()
+	}
+}
+
+// Hijacked tells the middleware of [New] that the handler took the connection over (an upgrade, after
+// [http.ResponseController.Hijack] on the writer that an adapter's Unwrap helper returns), and passes the connection.
+// The huma context offers no hijack of its own, so this is the only way the middleware can learn of it: ctx is the
+// context the handler was given (or a context that wraps it), and conn may be nil.
+//
+// From then on the response counts as started: a panic writes no 500 onto the connection (net/http would log
+// "response.WriteHeader on hijacked connection", and the connection does not carry HTTP any more), it is logged
+// once, the hook of [WithOnPanic] gets responseStarted true, and the request ends as [http.ErrAbortHandler] ends a
+// started one. net/http no longer owns a hijacked connection and will not close it, so the middleware closes conn:
+// the client sees the connection end, and does not wait for a handler that is gone. A handler that closes the
+// connection itself is not hurt by the second close. The request without this middleware, or a ctx that does not
+// carry it, is left as it is. [Handler] needs no such call: it sees the hijack on its own writer.
+//
+// The connection is closed for a recovered panic and also for an [http.ErrAbortHandler] that the handler raises after
+// the hijack. Whoever else holds the connection (a hub that took it from the handler) sees its next read or write fail.
+// A TLS connection sends its close notification first, which crypto/tls bounds to 5 seconds.
+func Hijacked(ctx huma.Context, conn net.Conn) {
+	for ctx != nil {
+		if m, ok := ctx.(hijackedMarker); ok {
+			m.markHijacked(conn)
+
+			return
+		}
+		u, ok := ctx.(interface{ Unwrap() huma.Context })
+		if !ok {
+			return
+		}
+		ctx = u.Unwrap()
+	}
 }
 
 // tracker is the body writer of a guard.
@@ -384,12 +441,15 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 					return
 				}
 				if isAbort(v) {
+					closeConn(slot.Hijacked()) // an abort ends the connection, also one that net/http no longer owns
 					panic(v)
 				}
 				started := slot.Started()
 				cfg.report(r.Context(), v, started)
 				if started {
-					// See [New]: abort the connection so that the client sees the truncation.
+					// See [New]: abort the connection so that the client sees the truncation. A hijacked connection
+					// is no longer net/http's: nobody else ends it.
+					closeConn(slot.Hijacked())
 					cfg.notify(r.Context(), v, started)
 					panic(http.ErrAbortHandler)
 				}
