@@ -64,7 +64,7 @@ func TestInterfaces(t *testing.T) {
 			return err
 		}},
 		{name: "write deadline", use: func(w http.ResponseWriter) error {
-			err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Minute))
+			err := http.NewResponseController(w).SetWriteDeadline(time.Time{})
 			_, _ = io.WriteString(w, body)
 
 			return err

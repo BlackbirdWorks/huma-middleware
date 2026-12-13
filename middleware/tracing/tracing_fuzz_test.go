@@ -79,11 +79,6 @@ func FuzzHandler(f *testing.F) {
 		} else {
 			assert.False(t, span.Parent.IsValid(), "an invalid parent starts a new root trace")
 		}
-		assert.LessOrEqual(
-			t,
-			len(span.SpanContext.TraceState().String()),
-			512,
-			"tracestate is bounded by the W3C limit",
-		)
+		assert.LessOrEqual(t, span.SpanContext.TraceState().Len(), 32, "tracestate has at most 32 members (W3C)")
 	})
 }

@@ -84,8 +84,8 @@ func decodeScript(b []byte) script {
 		case 6:
 			s.headers = append(s.headers, [2]string{hdrETag, strongETag})
 		case 7:
-			s.noTrans = arg%4 == 0
-			if s.noTrans {
+			if arg%4 == 0 {
+				s.noTrans = true
 				s.headers = append(s.headers, [2]string{"Cache-Control", "public, no-transform"})
 			}
 		case 8:
@@ -246,7 +246,7 @@ func checkScript(t *testing.T, mw compression.Middleware, s script, method, ae s
 		assert.True(t, handlerCE == "" || strings.EqualFold(handlerCE, encIdent), "already encoded")
 		assert.True(t, hasToken(got.Header, hdrVary, hdrAE), "Vary")
 		assert.Empty(t, got.Header.Get(hdrCL), "no length for a compressed body")
-		assert.Equal(t, string(plain.Raw), decodeNoFail(ce, got.Raw), "decoded body")
+		assert.Equal(t, string(plain.Raw), decode(t, ce, got.Raw), "decoded body")
 		if len(s.flushAt) == 0 {
 			assert.GreaterOrEqual(t, s.total, 1024, "below the minimum")
 		}
@@ -258,14 +258,6 @@ func checkScript(t *testing.T, mw compression.Middleware, s script, method, ae s
 		assert.Equal(t, strconv.Itoa(len(got.Raw)), cl, "length")
 	}
 	assert.Equal(t, plain.Header.Get(hdrCL), got.Header.Get(hdrCL))
-}
-
-func decodeNoFail(enc string, raw []byte) string {
-	if len(raw) == 0 {
-		return ""
-	}
-
-	return decodeNoRequire(enc, raw)
 }
 
 func FuzzMiddleware(f *testing.F) {

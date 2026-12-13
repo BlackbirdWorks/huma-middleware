@@ -163,7 +163,8 @@ func checkLogs(t *testing.T, out string, header http.Header, jsonOut bool, path,
 	access := 0
 	for _, l := range lines {
 		if !jsonOut {
-			if strings.Contains(l, "msg=request") {
+			// time, level and message come first: a request ID cannot pose as the message field
+			if fields := strings.SplitN(l, " ", 4); len(fields) > 2 && fields[2] == "msg=request" {
 				access++
 			}
 
