@@ -357,6 +357,7 @@ func TestHandler(t *testing.T) {
 		{name: "records", run: runHandler},
 		{name: "multipart and pattern", run: runHandlerGivesBackWhatItsCopyLearned},
 		{name: "state outlives the handler", run: runHandlerStateOutlivesHandler},
+		{name: "slots handed out once", run: runHandlerSlotsOnce},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -395,6 +396,24 @@ func runHandler(t *testing.T) {
 	after := find(lines, "after")
 	require.NotNil(t, after)
 	assert.Equal(t, "u-1", after["user"])
+}
+
+// runHandlerSlotsOnce checks that the storage of the response writers of the other middleware is handed out once.
+func runHandlerSlotsOnce(t *testing.T) {
+	t.Helper()
+
+	l, _ := newLogger(slog.LevelDebug)
+	h := logging.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		slots, ok := r.Context().Value(reqlog.Key{}).(reqlog.Slots)
+		if !assert.True(t, ok) {
+			return
+		}
+		assert.NotNil(t, slots.WriterSlot())
+		assert.Nil(t, slots.WriterSlot())
+		assert.NotNil(t, slots.StartSlot())
+		assert.Nil(t, slots.StartSlot())
+	}), logging.WithLogger(l))
+	serve(h, "/a")
 }
 
 // runHandlerStateOutlivesHandler checks that the state of a request stays valid for a goroutine that keeps the context
