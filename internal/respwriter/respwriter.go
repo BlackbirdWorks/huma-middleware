@@ -13,8 +13,7 @@ import (
 // Slot is the storage of one recording writer, for one request: it is never reused, because the handler can keep the
 // writer it was given.
 type Slot struct {
-	hj hijackWriter
-	w  writer
+	w writer
 }
 
 // Wrap makes the slot the recording wrapper of rw, and returns the writer to hand on: an [http.Hijacker] exactly when
@@ -22,9 +21,7 @@ type Slot struct {
 func (s *Slot) Wrap(rw http.ResponseWriter) http.ResponseWriter {
 	s.w.ResponseWriter = rw
 	if _, ok := rw.(http.Hijacker); ok {
-		s.hj = hijackWriter{&s.w}
-
-		return s.hj
+		return hijackWriter{&s.w}
 	}
 
 	return &s.w

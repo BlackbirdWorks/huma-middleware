@@ -51,6 +51,7 @@ func repoRules() testrules.Rules {
 		"middleware:TestStack":    "cross-package: the handlers stacked in front of one router",
 		"middleware:TestLogs":     "cross-package: the request logger and the access log together, in both orders",
 		"middleware:TestCombined": "cross-package: every middleware in one chain",
+		"middleware:TestSlots":    "cross-package: the slots of the request state of logging, one user each",
 		"middleware:TestReadme":   "cross-package: the README snippets mirror the compiled examples",
 	}
 	for _, pkg := range []string{"accesslog", "cleanpath", "compression", "logging", "recovery", "tracing"} {
