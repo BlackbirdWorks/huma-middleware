@@ -139,8 +139,14 @@ func newScriptAPI(script *validatorScript, withValidator bool, opts ...etag.Opti
 	api := humago.New(mux, cfg)
 
 	var mws huma.Middlewares
+
 	if withValidator {
-		mws = huma.Middlewares{etag.Validator(opts...)}
+		validator, err := etag.Validator(opts...)
+		if err != nil {
+			panic(err)
+		}
+
+		mws = huma.Middlewares{validator}
 	}
 
 	for _, method := range fuzzMethods() {
@@ -171,18 +177,19 @@ func newScriptAPI(script *validatorScript, withValidator bool, opts ...etag.Opti
 // FuzzValidator checks the validator for any method, header and handler script: a 304 never has a body, a 200 has the
 // body of the same handler without the middleware byte for byte, and the tag goes with a 200 and a 304 only.
 func FuzzValidator(f *testing.F) {
-	f.Add(uint8(0), `"v1"`, `"v1"`, `"v1"`, "body", false, false)
-	f.Add(uint8(1), "*", `"v1"`, "", "x", true, true)
-	f.Add(uint8(2), `W/"v1"`, `"v1"`, `"v1"`, "", true, false)
-	f.Add(uint8(3), `"a", "v1"`, `"v1"`, `"v1"`, "payload", false, true)
-	f.Add(uint8(4), "", `"v1"`, `"v1"`, "payload", true, false)
-	f.Add(uint8(5), "*", `"v1"`, `"v1"`, "payload", true, false)
-	f.Add(uint8(5), "*", `"v1"`, `"v1"`, "payload", true, true)
-	f.Add(uint8(0), `"v0"`, `"v1"`, "", "payload", true, false)
+	f.Add(uint8(0), `"v1"`, `"v1"`, `"v1"`, "body", false, uint8(0))
+	f.Add(uint8(1), "*", `"v1"`, "", "x", true, uint8(1))
+	f.Add(uint8(2), `W/"v1"`, `"v1"`, `"v1"`, "", true, uint8(0))
+	f.Add(uint8(3), `"a", "v1"`, `"v1"`, `"v1"`, "payload", false, uint8(1))
+	f.Add(uint8(4), "", `"v1"`, `"v1"`, "payload", true, uint8(0))
+	f.Add(uint8(5), "*", `"v1"`, `"v1"`, "payload", true, uint8(0))
+	f.Add(uint8(2), "*", `"v1"`, `"v1"`, "payload", true, uint8(0b100))
+	f.Add(uint8(3), "*", `"v1"`, `"v1"`, "payload", true, uint8(0b100))
+	f.Add(uint8(0), `"v0"`, `"v1"`, "", "payload", true, uint8(0))
 
 	methods := fuzzMethods()
 
-	f.Fuzz(func(t *testing.T, which uint8, header, tag, second, body string, leak, safeOnly bool) {
+	f.Fuzz(func(t *testing.T, which uint8, header, tag, second, body string, leak bool, named uint8) {
 		script := &validatorScript{tag: tag, body: []byte(body), leak: leak}
 		method := methods[int(which)%len(methods)]
 
@@ -202,15 +209,31 @@ func FuzzValidator(f *testing.F) {
 		plain := serve(newScriptAPI(script, false), true)
 		require.Equal(t, http.StatusOK, plain.Code, "without the middleware the handler never matches")
 
-		var opts []etag.Option
-		if safeOnly {
-			opts = append(opts, etag.WithSafeMethodsOnly())
+		// named is a bit set of the methods the consumer opts in: none is the default, GET and HEAD only
+		var (
+			opts    []etag.Option
+			optedIn []string
+			allowed = map[string]bool{http.MethodGet: true, http.MethodHead: true}
+		)
+
+		named &= 1<<len(methods) - 1 // only the bits of methods name one
+
+		if named != 0 {
+			allowed = map[string]bool{}
+
+			for i, name := range methods {
+				if named&(1<<i) != 0 {
+					optedIn = append(optedIn, name)
+					allowed[name] = true
+				}
+			}
+
+			opts = append(opts, etag.WithMethods(optedIn...))
 		}
 
 		got := serve(newScriptAPI(script, true, opts...), true)
-		// with WithSafeMethodsOnly only a GET or a HEAD takes a 304
-		wantHeld := tag != "" && (!safeOnly || method == http.MethodGet || method == http.MethodHead) &&
-			etag.MatchesAny([]string{header, second}, tag)
+		// with the default options no method but GET and HEAD takes a 304; with the opt-in exactly the named ones can
+		wantHeld := tag != "" && allowed[method] && etag.MatchesAny([]string{header, second}, tag)
 
 		if wantHeld {
 			assert.Equal(t, http.StatusNotModified, got.Code)

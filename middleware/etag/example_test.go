@@ -62,9 +62,15 @@ func ExampleValidator() {
 	mux := http.NewServeMux()
 	api := humago.New(mux, huma.DefaultConfig("example", "1.0.0"))
 
+	// the validator lets GET and HEAD take a 304; etag.WithMethods names others (see the package documentation)
+	validator, err := etag.Validator()
+	if err != nil {
+		panic(err)
+	}
+
 	huma.Register(api, huma.Operation{
 		OperationID: "get-doc", Method: http.MethodGet, Path: "/doc",
-		Middlewares: huma.Middlewares{etag.Validator()},
+		Middlewares: huma.Middlewares{validator},
 	}, func(ctx context.Context, _ *struct{}) (*document, error) {
 		if etag.Revalidate(ctx, `"v1"`) {
 			return &document{Status: http.StatusNotModified}, nil

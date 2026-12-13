@@ -10,6 +10,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/humatest"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/blackbirdworks/huma-middleware/internal/racedetect"
 	"github.com/blackbirdworks/huma-middleware/middleware/etag"
@@ -30,7 +31,7 @@ func TestAllocs(t *testing.T) { //nolint:paralleltest // AllocsPerRun panics in 
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/doc", http.NoBody)
 	req.Header.Set("If-None-Match", tag)
 
-	hctx := humatest.NewContext(&huma.Operation{OperationID: "doc", Path: "/doc"}, req, httptest.NewRecorder())
+	hctx := humatest.NewContext(&huma.Operation{OperationID: opID, Path: "/doc"}, req, httptest.NewRecorder())
 	handler := func(c huma.Context) {
 		if etag.Revalidate(c.Context(), tag) {
 			c.SetStatus(http.StatusNotModified)
@@ -42,6 +43,12 @@ func TestAllocs(t *testing.T) { //nolint:paralleltest // AllocsPerRun panics in 
 	}
 	bare := testing.AllocsPerRun(100, func() { handler(hctx) })
 
+	validator, err := etag.Validator()
+	require.NoError(t, err)
+
+	policy, err := etag.NewPolicy()
+	require.NoError(t, err)
+
 	tests := []struct {
 		run  func()
 		name string
@@ -51,12 +58,12 @@ func TestAllocs(t *testing.T) { //nolint:paralleltest // AllocsPerRun panics in 
 		// value in the context of the request, and the visitor of the headers
 		{
 			name: "validator on top of the handler",
-			run:  func() { etag.Validator()(hctx, handler) },
+			run:  func() { validator(hctx, handler) },
 			want: bare + 7,
 		},
 		{
 			name: "serve on top of the handler",
-			run:  func() { etag.Serve(hctx.Context(), hctx, handler) },
+			run:  func() { policy.Serve(hctx.Context(), hctx, handler) },
 			want: bare + 7,
 		},
 		{name: "body tag", run: func() { _ = etag.BodyTag(body) }, want: 1},

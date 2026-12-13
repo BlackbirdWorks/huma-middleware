@@ -11,8 +11,10 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humachi"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
+	"github.com/danielgtaylor/huma/v2/humatest"
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/blackbirdworks/huma-middleware/middleware/etag"
 )
@@ -26,6 +28,7 @@ const (
 	tagComma = `"a,b"`
 	docPath  = "/doc"
 	docBody  = `{"name":"x"}` + "\n"
+	opID     = "doc"
 )
 
 // document is the output of the operation the validator is tested with.
@@ -49,7 +52,7 @@ func newAPI(
 	cfg := huma.DefaultConfig("test", "1.0.0")
 	cfg.OpenAPIPath, cfg.DocsPath, cfg.SchemasPath = "", "", ""
 	cfg.CreateHooks = nil
-	op := huma.Operation{OperationID: "doc", Method: method, Path: docPath, Middlewares: mws}
+	op := huma.Operation{OperationID: opID, Method: method, Path: docPath, Middlewares: mws}
 
 	if adapter == adapterChi {
 		router := chi.NewMux()
@@ -172,12 +175,12 @@ type validatorCase struct {
 	wantBody    string
 	wantETag    string
 	ifNoneMatch []string
+	methods     []string
 	status      int
 	wantStatus  int
 	wantBuilt   int
 	failing     bool
 	probe       bool
-	safeOnly    bool
 }
 
 // validatorCases are the rows of [TestValidator].
@@ -226,12 +229,20 @@ func validatorCases() []validatorCase {
 			wantBuilt: 1,
 		},
 		{
-			name: "a post that holds the tag is a 304", method: http.MethodPost, tag: tagV1,
-			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1,
+			name: "a post that holds the tag is no 304", method: http.MethodPost, tag: tagV1,
+			ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
 		},
 		{
-			name: "a put that holds the tag is a 304", method: http.MethodPut, tag: tagV1,
-			ifNoneMatch: []string{"*"}, wantStatus: 304, wantETag: tagV1,
+			name: "a put with star is no 304", method: http.MethodPut, tag: tagV1,
+			ifNoneMatch: []string{"*"}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
+		},
+		{
+			name: "a delete is no 304", method: http.MethodDelete, tag: tagV1,
+			ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
+		},
+		{
+			name: "a patch is no 304", method: http.MethodPatch, tag: tagV1,
+			ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
 		},
 		{
 			name: "a head that holds the tag", method: http.MethodHead, tag: tagV1, ifNoneMatch: []string{tagV1},
@@ -244,31 +255,37 @@ func validatorCases() []validatorCase {
 	}
 }
 
-// safeValidatorCases are the rows of [TestWithSafeMethodsOnly].
-func safeValidatorCases() []validatorCase {
+// methodValidatorCases are the rows of [TestWithMethods]: what the methods that the consumer names change.
+func methodValidatorCases() []validatorCase {
+	read := []string{http.MethodGet, http.MethodHead, http.MethodPost}
+
 	return []validatorCase{
 		{
-			name: "a put is no 304", method: http.MethodPut, tag: tagV1, safeOnly: true,
+			name: "a named post is a 304", method: http.MethodPost, tag: tagV1, methods: read,
+			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1,
+		},
+		{
+			name: "a put that is not named is no 304", method: http.MethodPut, tag: tagV1, methods: read,
 			ifNoneMatch: []string{"*"}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
 		},
 		{
-			name: "a post is no 304", method: http.MethodPost, tag: tagV1, safeOnly: true,
+			name: "a get that is not named is no 304", tag: tagV1, methods: []string{http.MethodPost},
 			ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
 		},
 		{
-			name: "a get is a 304", tag: tagV1, safeOnly: true,
+			name: "a named get is a 304", tag: tagV1, methods: read,
 			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1,
 		},
 		{
-			name: "a head is a 304", method: http.MethodHead, tag: tagV1, safeOnly: true,
-			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1,
+			name: "a named put is a 304", method: http.MethodPut, tag: tagV1, methods: []string{http.MethodPut},
+			ifNoneMatch: []string{"*"}, wantStatus: 304, wantETag: tagV1,
 		},
 	}
 }
 
 // TestValidator checks the middleware of an operation whose handler names the tag of its answer, under two adapters:
 // the tag goes with a 200 and a 304 only, a 304 has no body, the handler builds nothing for a request that holds the
-// tag, whatever the method.
+// tag, for GET and HEAD and for no other method.
 func TestValidator(t *testing.T) {
 	t.Parallel()
 
@@ -283,12 +300,12 @@ func TestValidator(t *testing.T) {
 	}
 }
 
-// TestWithSafeMethodsOnly checks that with the option only a GET or a HEAD request takes a 304, under two adapters.
-func TestWithSafeMethodsOnly(t *testing.T) {
+// TestWithMethods checks the methods that can take a 304 under two adapters, and the options that are refused.
+func TestWithMethods(t *testing.T) {
 	t.Parallel()
 
 	for _, adapter := range []string{adapterGo, adapterChi} {
-		for _, tt := range safeValidatorCases() {
+		for _, tt := range methodValidatorCases() {
 			t.Run(adapter+" "+tt.name, func(t *testing.T) {
 				t.Parallel()
 
@@ -296,12 +313,61 @@ func TestWithSafeMethodsOnly(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("every standard method is accepted", func(t *testing.T) {
+		t.Parallel()
+
+		all := []string{
+			http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
+			http.MethodConnect, http.MethodOptions, http.MethodTrace,
+		}
+		_, err := etag.NewPolicy(etag.WithMethods(all...))
+		require.NoError(t, err)
+	})
+
+	t.Run("a method that is no standard one holds nothing", func(t *testing.T) {
+		t.Parallel()
+
+		policy, err := etag.NewPolicy(etag.WithMethods(http.MethodGet))
+		require.NoError(t, err)
+
+		req := httptest.NewRequestWithContext(t.Context(), "PROPFIND", docPath, http.NoBody)
+		req.Header.Set("If-None-Match", "*")
+
+		held := true
+		hctx := humatest.NewContext(&huma.Operation{OperationID: opID, Path: docPath}, req, httptest.NewRecorder())
+		policy.Serve(hctx.Context(), hctx, func(c huma.Context) { held = etag.Revalidate(c.Context(), tagV1) })
+		assert.False(t, held)
+	})
+
+	refused := []struct {
+		name    string
+		methods []string
+	}{
+		{name: "empty list", methods: nil},
+		{name: "lower case", methods: []string{"post"}},
+		{name: "unknown token", methods: []string{http.MethodGet, "PROPFIND"}},
+		{name: "empty token", methods: []string{""}},
+	}
+
+	for _, tt := range refused {
+		t.Run("refused "+tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			mw, err := etag.Validator(etag.WithMethods(tt.methods...))
+			require.ErrorIs(t, err, etag.ErrMethods)
+			assert.Nil(t, mw)
+
+			_, err = etag.NewPolicy(etag.WithMethods(tt.methods...))
+			require.ErrorIs(t, err, etag.ErrMethods)
+		})
+	}
 }
 
 // checkValidatorCase serves one row under one adapter and compares the whole answer.
 func checkValidatorCase(t *testing.T, adapter string, tt validatorCase) {
 	t.Helper()
-	run := script{method: tt.method, tag: tt.tag, status: tt.status, failing: tt.failing, safeOnly: tt.safeOnly}
+	run := script{method: tt.method, tag: tt.tag, status: tt.status, failing: tt.failing, methods: tt.methods}
 	if tt.probe {
 		run.seen = new(int)
 	}
@@ -353,13 +419,13 @@ type answer struct {
 // context and takes the body writer before the handler runs is added when seen is set: it records the status that
 // its own context shows after the handler, and then writes to the writer it took.
 type script struct {
-	seen     *int
-	method   string
-	tag      string
-	status   int
-	built    int
-	failing  bool
-	safeOnly bool
+	seen    *int
+	method  string
+	tag     string
+	methods []string
+	status  int
+	built   int
+	failing bool
 }
 
 // scriptedAPI serves a handler that names the tag, answers 304 when the request holds it, and else builds its answer
@@ -371,11 +437,16 @@ func scriptedAPI(adapter string, sc *script) http.Handler {
 	}
 
 	var opts []etag.Option
-	if sc.safeOnly {
-		opts = append(opts, etag.WithSafeMethodsOnly())
+	if sc.methods != nil {
+		opts = append(opts, etag.WithMethods(sc.methods...))
 	}
 
-	mws := []etag.Middleware{etag.Validator(opts...)}
+	validator, err := etag.Validator(opts...)
+	if err != nil {
+		panic(err)
+	}
+
+	mws := []etag.Middleware{validator}
 	if sc.seen != nil {
 		mws = append(mws, func(ctx huma.Context, next func(huma.Context)) {
 			early := ctx.BodyWriter()
@@ -410,9 +481,9 @@ func scriptedAPI(adapter string, sc *script) http.Handler {
 	}, mws...)
 }
 
-// TestServe checks the middleware that is given the context of the request: the handler sees the value of that
+// TestPolicy_Serve checks the middleware that is given the context of the request: the handler sees the value of that
 // context, and the validator in it.
-func TestServe(t *testing.T) {
+func TestPolicy_Serve(t *testing.T) {
 	t.Parallel()
 
 	type ctxKey struct{}
@@ -431,9 +502,12 @@ func TestServe(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
+			policy, err := etag.NewPolicy()
+			require.NoError(t, err)
+
 			seen := ""
 			auth := func(ctx huma.Context, next func(huma.Context)) {
-				etag.Serve(context.WithValue(ctx.Context(), ctxKey{}, "value"), ctx, next)
+				policy.Serve(context.WithValue(ctx.Context(), ctxKey{}, "value"), ctx, next)
 			}
 			handler := newAPI(adapterGo, http.MethodGet, func(ctx context.Context, _ *struct{}) (*document, error) {
 				seen, _ = ctx.Value(ctxKey{}).(string)
@@ -480,6 +554,47 @@ func TestRevalidate(t *testing.T) {
 			t.Parallel()
 
 			assert.Equal(t, tt.want, etag.Revalidate(t.Context(), tt.tag))
+		})
+	}
+}
+
+// TestNewPolicy checks the construction of a policy: no option is the default, a valid list is accepted, an invalid one
+// is [etag.ErrMethods].
+func TestNewPolicy(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		wantErr string
+		opts    []etag.Option
+	}{
+		{name: "default"},
+		{name: "get and post", opts: []etag.Option{etag.WithMethods(http.MethodGet, http.MethodPost)}},
+		{
+			name:    "lower case",
+			opts:    []etag.Option{etag.WithMethods("get")},
+			wantErr: `etag: methods must be a non-empty list of standard upper case methods: "get"`,
+		},
+		{
+			name:    "empty list",
+			opts:    []etag.Option{etag.WithMethods()},
+			wantErr: "etag: methods must be a non-empty list of standard upper case methods: empty list",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := etag.NewPolicy(tt.opts...)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.ErrorIs(t, err, etag.ErrMethods)
+			assert.EqualError(t, err, tt.wantErr)
 		})
 	}
 }

@@ -8,6 +8,15 @@
 // answers 304 and builds nothing, and the middleware sends the ETag header with the 200 or the 304 and drops any body
 // written to the 304 (RFC 9110 section 15.4.5).
 //
+// # Internet-facing defaults
+//
+// Only a GET or a HEAD request can hold a tag: RFC 9110 section 13.1.2 makes If-None-Match a cache validator for those
+// two, and for any other method a precondition on a change of state, so a 304 for a PUT could make it skip its work.
+// [Revalidate] names the tag and reports false for another method. A server that serves read-style POST routes with an
+// ETag (a query with a body) names the methods itself, [WithMethods] being the one option that loosens the rule:
+//
+//	etag.Validator(etag.WithMethods(http.MethodGet, http.MethodHead, http.MethodPost))
+//
 // The package imports huma only: it has no OpenTelemetry, compression or Prometheus dependency.
 package etag
 
@@ -15,6 +24,8 @@ import (
 	"context"
 	"crypto/sha1" //nolint:gosec // the ETag is a content fingerprint, not a security feature
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -148,21 +159,123 @@ type validatorKey struct{}
 // validatorSlot is what the handler of an operation tells [Validator]: the tag of the answer it is about to send, and
 // the status that was set (one value for every context derived from the one of the request).
 type validatorSlot struct {
-	request  huma.Context
-	tag      string
-	status   int
-	matched  bool
-	safeOnly bool
+	request huma.Context
+	tag     string
+	status  int
+	methods methodSet
+	matched bool
 }
 
-// Option configures [Validator] and [Serve].
-type Option func(*validatorSlot)
+// methodSet is the set of request methods that can hold a tag, one bit for each of the nine standard methods.
+type methodSet uint16
 
-// WithSafeMethodsOnly makes [Revalidate] report a held tag for a GET or a HEAD request only (RFC 9110 section 13.1.2:
-// for any other method a held tag is a failed precondition, not a 304 that skips the work of the handler: a PUT with
-// `If-None-Match: *` must not be answered 304). The default reports it for every method, because an operation that
-// reads through a POST (a query with a body) answers a held tag with 304 as well.
-func WithSafeMethodsOnly() Option { return func(s *validatorSlot) { s.safeOnly = true } }
+const (
+	bitGet methodSet = 1 << iota
+	bitHead
+	bitPost
+	bitPut
+	bitPatch
+	bitDelete
+	bitConnect
+	bitOptions
+	bitTrace
+
+	// safeMethods is the default: the methods for which RFC 9110 section 13.1.2 makes If-None-Match a cache validator.
+	safeMethods = bitGet | bitHead
+)
+
+// methodBits maps each standard method token (upper case, as the RFC writes it) to its bit.
+func methodBits(method string) methodSet {
+	switch method {
+	case http.MethodGet:
+		return bitGet
+	case http.MethodHead:
+		return bitHead
+	case http.MethodPost:
+		return bitPost
+	case http.MethodPut:
+		return bitPut
+	case http.MethodPatch:
+		return bitPatch
+	case http.MethodDelete:
+		return bitDelete
+	case http.MethodConnect:
+		return bitConnect
+	case http.MethodOptions:
+		return bitOptions
+	case http.MethodTrace:
+		return bitTrace
+	default:
+		return 0
+	}
+}
+
+// ErrMethods is the error of [WithMethods] for an empty list, or a method that is not one of the nine standard
+// methods written in upper case.
+var ErrMethods = errors.New("etag: methods must be a non-empty list of standard upper case methods")
+
+// Option configures [Validator] and [NewPolicy].
+type Option func(*Policy) error
+
+// Policy is what a [Validator] is configured with: the request methods that can hold a tag. The zero value is the
+// default, GET and HEAD only. Build one with [NewPolicy]; [Policy.Serve] is [Serve] under it.
+type Policy struct {
+	methods methodSet
+}
+
+// NewPolicy applies the options, and returns [ErrMethods] (wrapped) for an invalid [WithMethods].
+func NewPolicy(opts ...Option) (Policy, error) {
+	var p Policy
+
+	for _, opt := range opts {
+		if err := opt(&p); err != nil {
+			return Policy{}, err
+		}
+	}
+
+	return p, nil
+}
+
+// WithMethods names the request methods for which a held tag is answered 304 (and for which [Revalidate] reports it).
+// The default is GET and HEAD only: RFC 9110 section 13.1.2 makes If-None-Match a cache validator for those, and for
+// any other method a precondition on a change of state, so a 304 for a PUT could make it skip its work. A server that
+// reads through a POST (a query with a body) and revalidates it names it:
+//
+//	etag.Validator(etag.WithMethods(http.MethodGet, http.MethodHead, http.MethodPost))
+//
+// The list is exactly the methods that can take a 304 (name GET and HEAD again if they are wanted). An empty list, or
+// a method that is not one of the standard ones in upper case, is [ErrMethods] at construction.
+func WithMethods(methods ...string) Option {
+	return func(p *Policy) error {
+		var set methodSet
+
+		for _, method := range methods {
+			bits := methodBits(method)
+			if bits == 0 {
+				return fmt.Errorf("%w: %q", ErrMethods, method)
+			}
+
+			set |= bits
+		}
+
+		if set == 0 {
+			return fmt.Errorf("%w: empty list", ErrMethods)
+		}
+
+		p.methods = set
+
+		return nil
+	}
+}
+
+// allowed is the set of methods of the policy: the default for the zero value.
+func (p Policy) allowed() methodSet {
+	if p.methods == 0 {
+		return safeMethods
+	}
+
+	return p.methods
+}
 
 // hctx lets validatorContext embed the huma context without the field shadowing its Context method.
 type hctx = huma.Context
@@ -214,20 +327,23 @@ func (c *validatorContext) WithContext(ctx context.Context) huma.Context {
 // [Revalidate]): the answer is not buffered nor hashed, and the tag is sent with a 200 or a 304 only. It looks at no
 // method and no header of the request itself: the handler decides through [Revalidate] (which reads If-None-Match),
 // the middleware only decides what the answer carries (the ETag header for a 200 or a 304, no body for a 304). The
-// method is no condition unless [WithSafeMethodsOnly] is given.
-func Validator(opts ...Option) Middleware {
-	return func(ctx huma.Context, next func(huma.Context)) { Serve(ctx.Context(), ctx, next, opts...) }
+// method decides only whether [Revalidate] may report a held tag: GET and HEAD unless [WithMethods] names others. The
+// error is that of an invalid option.
+func Validator(opts ...Option) (Middleware, error) {
+	policy, err := NewPolicy(opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	return func(ctx huma.Context, next func(huma.Context)) { policy.Serve(ctx.Context(), ctx, next) }, nil
 }
 
 // Serve is [Validator] for a middleware that has already derived the context of the request (an authentication that
 // put its result there): ctx is the context of the request that the handler sees, and the validator is a value of it,
 // so the context of the operation is derived once and not once more by a second middleware (every derived context of
 // a huma operation copies the request).
-func Serve(ctx context.Context, hctx huma.Context, next func(huma.Context), opts ...Option) {
-	slot := &validatorSlot{request: hctx}
-	for _, opt := range opts {
-		opt(slot)
-	}
+func (p Policy) Serve(ctx context.Context, hctx huma.Context, next func(huma.Context)) {
+	slot := &validatorSlot{request: hctx, methods: p.allowed()}
 
 	next(&validatorContext{hctx: huma.WithContext(hctx, context.WithValue(ctx, validatorKey{}, slot)), slot: slot})
 }
@@ -236,8 +352,8 @@ func Serve(ctx context.Context, hctx huma.Context, next func(huma.Context), opts
 // request holds it in If-None-Match: the handler then answers 304 (the status the middleware sends the tag with) and
 // builds nothing. The handler calls it after every check that can refuse the request, and only with the tag of the
 // answer it would send now. Without [Validator] in the operation (or with an empty tag) it names nothing and reports
-// false. With [WithSafeMethodsOnly] only a GET or a HEAD request can hold the tag: for another method it names the
-// tag and reports false.
+// false. Only a request whose method the [Validator] was given can hold the tag, GET and HEAD unless [WithMethods]
+// says otherwise (RFC 9110 section 13.1.2): for another method it names the tag and reports false.
 func Revalidate(ctx context.Context, tag string) bool {
 	slot, ok := ctx.Value(validatorKey{}).(*validatorSlot)
 	if !ok || tag == "" {
@@ -247,7 +363,7 @@ func Revalidate(ctx context.Context, tag string) bool {
 	slot.tag = tag
 	slot.matched = false
 
-	if method := slot.request.Method(); slot.safeOnly && method != http.MethodGet && method != http.MethodHead {
+	if methodBits(slot.request.Method())&slot.methods == 0 {
 		return false
 	}
 
