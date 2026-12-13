@@ -52,24 +52,26 @@ func runSeries(t *testing.T) {
 
 	tests := []struct {
 		handler http.Handler
+		want    map[string]int
 		method  string
 		host    string
 		path    string
 		name    string
-		want    map[string]int
 		panics  bool
 	}{
 		{
-			name: "routed", handler: routed("GET /items/{id}", http.StatusOK, tea), path: "/items/42",
+			name: "routed", handler: routed("GET /items/{id}", http.StatusOK, tea), path: items42,
 			want: map[string]int{items200: 1},
 		},
 		{
-			name: "no status written is a 200", handler: routed("GET /items/{id}", 0, ""), path: "/items/42",
+			name: "no status written is a 200", handler: routed("GET /items/{id}", 0, ""), path: items42,
 			want: map[string]int{items200: 1},
 		},
 		{
-			name: "a refused status without a label of its own", handler: routed("GET /items/{id}", http.StatusTeapot, tea),
-			path: "/items/42", want: map[string]int{"code=418,host=other,method=GET,url=/items/:id": 1},
+			name:    "a refused status without a label of its own",
+			handler: routed("GET /items/{id}", http.StatusTeapot, tea),
+			path:    items42,
+			want:    map[string]int{"code=418,host=other,method=GET,url=/items/:id": 1},
 		},
 		{
 			name: "no route, a served path", handler: routed("/", http.StatusOK, tea), path: "/nowhere",
@@ -92,23 +94,23 @@ func runSeries(t *testing.T) {
 			want: map[string]int{"code=200,host=example.com,method=GET,url=/�": 1},
 		},
 		{
-			name: "a panic before the response started is not counted",
-			handler: abort(func(http.ResponseWriter) {}), path: "/abort", panics: true, want: map[string]int{},
+			name:    "a panic before the response started is not counted",
+			handler: abort(func(http.ResponseWriter) {}), path: abortURL, panics: true, want: map[string]int{},
 		},
 		{
-			name: "a panic after the status is counted with it",
-			handler: abort(func(w http.ResponseWriter) { w.WriteHeader(http.StatusAccepted) }), path: "/abort",
+			name:    "a panic after the status is counted with it",
+			handler: abort(func(w http.ResponseWriter) { w.WriteHeader(http.StatusAccepted) }), path: abortURL,
 			panics: true, want: map[string]int{"code=202,host=example.com,method=GET,url=/abort": 1},
 		},
 		{
-			name: "a panic after a body is counted as a 200",
-			handler: abort(func(w http.ResponseWriter) { _, _ = io.WriteString(w, "part") }), path: "/abort",
+			name:    "a panic after a body is counted as a 200",
+			handler: abort(func(w http.ResponseWriter) { _, _ = io.WriteString(w, "part") }), path: abortURL,
 			panics: true, want: map[string]int{"code=200,host=example.com,method=GET,url=/abort": 1},
 		},
 		{
 			name: "an early hint is not the status", handler: abort(func(w http.ResponseWriter) {
 				w.WriteHeader(http.StatusEarlyHints)
-			}), path: "/abort", panics: true, want: map[string]int{},
+			}), path: abortURL, panics: true, want: map[string]int{},
 		},
 	}
 
@@ -136,6 +138,16 @@ func runSeries(t *testing.T) {
 	}
 }
 
+// oneSeries is the series of a served request of GET on the route.
+func oneSeries(code, route string) map[string]int {
+	return map[string]int{"code=" + code + ",host=example.com,method=GET,url=" + route: 1}
+}
+
+// refusedSeries is the series of a refused request: its host is "other".
+func refusedSeries(code string) map[string]int {
+	return map[string]int{"code=" + code + ",host=other,method=GET,url=/s": 1}
+}
+
 func cmpMethod(m string) string {
 	if m == "" {
 		return http.MethodGet
@@ -150,16 +162,27 @@ func runSizes(t *testing.T) {
 	t.Helper()
 
 	tests := []struct {
+		write        func(w http.ResponseWriter, body string)
 		name         string
 		body         string
-		write        func(w http.ResponseWriter, body string)
 		wantRespSize float64
 	}{
-		{name: "write", body: "hello", write: func(w http.ResponseWriter, b string) { _, _ = w.Write([]byte(b)) }, wantRespSize: 5},
-		{name: "write string", body: "hello!", write: func(w http.ResponseWriter, b string) { _, _ = io.WriteString(w, b) }, wantRespSize: 6},
 		{
-			name: "read from", body: "hello!!",
-			write: func(w http.ResponseWriter, b string) { _, _ = io.Copy(w, struct{ io.Reader }{strings.NewReader(b)}) },
+			name:         "write",
+			body:         "hello",
+			write:        func(w http.ResponseWriter, b string) { _, _ = w.Write([]byte(b)) },
+			wantRespSize: 5,
+		},
+		{
+			name:         "write string",
+			body:         "hello!",
+			write:        func(w http.ResponseWriter, b string) { _, _ = io.WriteString(w, b) },
+			wantRespSize: 6,
+		},
+		{
+			name:         "read from",
+			body:         "hello!!",
+			write:        func(w http.ResponseWriter, b string) { _, _ = io.Copy(w, struct{ io.Reader }{strings.NewReader(b)}) },
 			wantRespSize: 7,
 		},
 	}
@@ -198,14 +221,19 @@ func runRegistration(t *testing.T) {
 	t.Helper()
 
 	tests := []struct {
-		name        string
-		reg         func() prometheus.Registerer
-		preRegister bool
 		wantErr     error
+		reg         func() prometheus.Registerer
+		name        string
+		preRegister bool
 		wantAny     bool
 	}{
 		{name: "fresh registry", reg: func() prometheus.Registerer { return prometheus.NewRegistry() }},
-		{name: "registered twice", reg: func() prometheus.Registerer { return prometheus.NewRegistry() }, preRegister: true, wantAny: true},
+		{
+			name:        "registered twice",
+			reg:         func() prometheus.Registerer { return prometheus.NewRegistry() },
+			preRegister: true,
+			wantAny:     true,
+		},
 		{name: "no registerer", reg: func() prometheus.Registerer { return nil }, wantErr: metrics.ErrNoRegisterer},
 	}
 
@@ -249,20 +277,29 @@ func runCardinality(t *testing.T) {
 	)
 
 	tests := []struct {
-		name       string
-		status     int
 		vary       func(req *http.Request, i int)
 		pattern    func(i int) string
+		name       string
+		status     int
 		wantSeries int
 		wantTotal  int
 	}{
 		{
-			name: "hosts and paths of served requests", status: http.StatusOK, wantSeries: maxHost + 1, wantTotal: flood,
-			vary: func(req *http.Request, i int) { req.Host = "h" + strconv.Itoa(i); req.URL.Path = "/p" + strconv.Itoa(i) },
+			name:       "hosts and paths of served requests",
+			status:     http.StatusOK,
+			wantSeries: maxHost + 1,
+			wantTotal:  flood,
+			vary: func(req *http.Request, i int) {
+				req.Host = "h" + strconv.Itoa(i)
+				req.URL.Path = "/p" + strconv.Itoa(i)
+			},
 		},
 		{
 			name: "hosts and paths of refused requests", status: http.StatusNotFound, wantSeries: 1, wantTotal: flood,
-			vary: func(req *http.Request, i int) { req.Host = "h" + strconv.Itoa(i); req.URL.Path = "/p" + strconv.Itoa(i) },
+			vary: func(req *http.Request, i int) {
+				req.Host = "h" + strconv.Itoa(i)
+				req.URL.Path = "/p" + strconv.Itoa(i)
+			},
 		},
 		{
 			name: "more patterns than are kept", status: http.StatusOK, wantSeries: flood, wantTotal: flood,
@@ -324,7 +361,12 @@ func runConcurrent(t *testing.T) {
 			for i := range each {
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody)
 				req.Host = "h" + strconv.Itoa((w*each+i)%100)
-				serve(mw(routed("/", http.StatusOK, "")), req)
+				pattern := "/"
+				if i%2 == 0 {
+					pattern = "GET /items/{id}" // the second request of a route finds its label kept
+				}
+
+				serve(mw(routed(pattern, http.StatusOK, "")), req)
 			}
 		})
 	}
@@ -346,12 +388,11 @@ func runServer(t *testing.T) {
 	t.Helper()
 
 	tests := []struct {
+		handle func(w http.ResponseWriter, r *http.Request, done chan<- struct{})
+		client func(t *testing.T, conn net.Conn)
 		name   string
 		path   string
-		handle func(w http.ResponseWriter, r *http.Request, done chan<- struct{})
 		want   string
-		// client reads the answer; the default reads it all.
-		client func(t *testing.T, conn net.Conn)
 	}{
 		{
 			name: "flushed stream", path: "/stream", want: "code=200,host=%s,method=GET,url=/stream",
@@ -417,7 +458,10 @@ func runServer(t *testing.T) {
 			conn, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", srv.Listener.Addr().String())
 			require.NoError(t, err)
 
-			_, err = io.WriteString(conn, "GET "+tt.path+" HTTP/1.1\r\nHost: "+srv.Listener.Addr().String()+"\r\nConnection: close\r\n\r\n")
+			_, err = io.WriteString(
+				conn,
+				"GET "+tt.path+" HTTP/1.1\r\nHost: "+srv.Listener.Addr().String()+"\r\nConnection: close\r\n\r\n",
+			)
 			require.NoError(t, err)
 			_, _ = io.ReadAll(bufio.NewReader(conn))
 			_ = conn.Close()
@@ -489,6 +533,7 @@ func TestHandler(t *testing.T) {
 		{name: "concurrent", run: runConcurrent},
 		{name: "server", run: runServer},
 		{name: "client gone", run: runClientGone},
+		{name: "relay golden", run: runGolden},
 	}
 
 	for _, tt := range tests {

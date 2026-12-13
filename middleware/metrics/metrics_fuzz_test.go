@@ -28,8 +28,16 @@ func matchedPattern(pattern string) bool {
 // which is what keeps the number of series bounded), and the label of a matched route has no parameter braces left.
 func FuzzRoutePattern(f *testing.F) {
 	for _, seed := range [][2]string{
-		{"GET /v1/feature/{flagKey}/eval", "/v1/feature/secret-1/eval"}, {"/", "/a/b"}, {"", "/a"}, {"GET /files/{path...}", "/files/x/y"},
-		{"GET /d/{$}", "/d/"}, {"/a/{x}/b/{y}", "/a/1/b/2"}, {"GET /x/{id", "/x/1"}, {"{", "/"}, {"}{", "/"}, {"GET  /x", "/x"},
+		{"GET /v1/feature/{flagKey}/eval", "/v1/feature/secret-1/eval"},
+		{"/", "/a/b"},
+		{"", "/a"},
+		{"GET /files/{path...}", "/files/x/y"},
+		{"GET /d/{$}", "/d/"},
+		{"/a/{x}/b/{y}", "/a/1/b/2"},
+		{"GET /x/{id", "/x/1"},
+		{"{", "/"},
+		{"}{", "/"},
+		{"GET  /x", "/x"},
 		{"example.com/x/{id}", "/x/777"},
 	} {
 		f.Add(seed[0], seed[1])

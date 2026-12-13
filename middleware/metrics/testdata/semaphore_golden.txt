@@ -1,0 +1,76 @@
+# semaphore_request_duration_seconds HISTOGRAM The HTTP request latencies in seconds.
+# semaphore_request_size_bytes HISTOGRAM The HTTP request sizes in bytes.
+# semaphore_requests_total COUNTER How many HTTP requests processed, partitioned by status code and HTTP method.
+# semaphore_response_size_bytes HISTOGRAM The HTTP response sizes in bytes.
+semaphore_request_duration_seconds{code="200",host="example.com",method="GET",url="/files/*"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="200",host="example.com",method="GET",url="/items/:id"} count=2 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="200",host="example.com",method="GET",url="/served/one"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="200",host="example.com",method="GET",url="/served/two"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="200",host="example.com",method="HEAD",url="/items/:id"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="200",host="example.com",method="POST",url="/v1/feature/:flagKey/eval"} count=2 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="200",host="other.example",method="GET",url="/items/:id"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="204",host="example.com",method="GET",url="/dir/"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="304",host="example.com",method="GET",url="/fresh"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="400",host="example.com",method="GET",url="/bad"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="401",host="example.com",method="GET",url="/unauthorized"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="403",host="example.com",method="GET",url="/forbidden"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="404",host="example.com",method="GET",url="other"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="404",host="example.com",method="other",url="other"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="404",host="other",method="GET",url="other"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="413",host="example.com",method="GET",url="/big"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="418",host="example.com",method="GET",url="/teapot"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_duration_seconds{code="500",host="example.com",method="GET",url="/boom"} count=1 buckets=0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10
+semaphore_request_size_bytes{code="200",host="example.com",method="GET",url="/files/*"} count=1 sum=34 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="200",host="example.com",method="GET",url="/items/:id"} count=2 sum=60 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="200",host="example.com",method="GET",url="/served/one"} count=1 sum=33 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="200",host="example.com",method="GET",url="/served/two"} count=1 sum=33 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="200",host="example.com",method="HEAD",url="/items/:id"} count=1 sum=31 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="200",host="example.com",method="POST",url="/v1/feature/:flagKey/eval"} count=2 sum=193 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="200",host="other.example",method="GET",url="/items/:id"} count=1 sum=32 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="204",host="example.com",method="GET",url="/dir/"} count=1 sum=27 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="304",host="example.com",method="GET",url="/fresh"} count=1 sum=28 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="400",host="example.com",method="GET",url="/bad"} count=1 sum=26 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="401",host="example.com",method="GET",url="/unauthorized"} count=1 sum=35 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="403",host="example.com",method="GET",url="/forbidden"} count=1 sum=32 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="404",host="example.com",method="GET",url="other"} count=1 sum=30 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="404",host="example.com",method="other",url="other"} count=1 sum=31 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="404",host="other",method="GET",url="other"} count=1 sum=38 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="413",host="example.com",method="GET",url="/big"} count=1 sum=26 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="418",host="example.com",method="GET",url="/teapot"} count=1 sum=29 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_request_size_bytes{code="500",host="example.com",method="GET",url="/boom"} count=1 sum=27 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_requests_total{code="200",host="example.com",method="GET",url="/files/*"} value=1
+semaphore_requests_total{code="200",host="example.com",method="GET",url="/items/:id"} value=2
+semaphore_requests_total{code="200",host="example.com",method="GET",url="/served/one"} value=1
+semaphore_requests_total{code="200",host="example.com",method="GET",url="/served/two"} value=1
+semaphore_requests_total{code="200",host="example.com",method="HEAD",url="/items/:id"} value=1
+semaphore_requests_total{code="200",host="example.com",method="POST",url="/v1/feature/:flagKey/eval"} value=2
+semaphore_requests_total{code="200",host="other.example",method="GET",url="/items/:id"} value=1
+semaphore_requests_total{code="204",host="example.com",method="GET",url="/dir/"} value=1
+semaphore_requests_total{code="304",host="example.com",method="GET",url="/fresh"} value=1
+semaphore_requests_total{code="400",host="example.com",method="GET",url="/bad"} value=1
+semaphore_requests_total{code="401",host="example.com",method="GET",url="/unauthorized"} value=1
+semaphore_requests_total{code="403",host="example.com",method="GET",url="/forbidden"} value=1
+semaphore_requests_total{code="404",host="example.com",method="GET",url="other"} value=1
+semaphore_requests_total{code="404",host="example.com",method="other",url="other"} value=1
+semaphore_requests_total{code="404",host="other",method="GET",url="other"} value=1
+semaphore_requests_total{code="413",host="example.com",method="GET",url="/big"} value=1
+semaphore_requests_total{code="418",host="example.com",method="GET",url="/teapot"} value=1
+semaphore_requests_total{code="500",host="example.com",method="GET",url="/boom"} value=1
+semaphore_response_size_bytes{code="200",host="example.com",method="GET",url="/files/*"} count=1 sum=6000 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="200",host="example.com",method="GET",url="/items/:id"} count=2 sum=8 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="200",host="example.com",method="GET",url="/served/one"} count=1 sum=6 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="200",host="example.com",method="GET",url="/served/two"} count=1 sum=6 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="200",host="example.com",method="HEAD",url="/items/:id"} count=1 sum=4 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="200",host="example.com",method="POST",url="/v1/feature/:flagKey/eval"} count=2 sum=6000 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="200",host="other.example",method="GET",url="/items/:id"} count=1 sum=4 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="204",host="example.com",method="GET",url="/dir/"} count=1 sum=0 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="304",host="example.com",method="GET",url="/fresh"} count=1 sum=0 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="400",host="example.com",method="GET",url="/bad"} count=1 sum=3 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="401",host="example.com",method="GET",url="/unauthorized"} count=1 sum=2 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="403",host="example.com",method="GET",url="/forbidden"} count=1 sum=2 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="404",host="example.com",method="GET",url="other"} count=1 sum=0 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="404",host="example.com",method="other",url="other"} count=1 sum=0 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="404",host="other",method="GET",url="other"} count=1 sum=0 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="413",host="example.com",method="GET",url="/big"} count=1 sum=2 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="418",host="example.com",method="GET",url="/teapot"} count=1 sum=3 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+semaphore_response_size_bytes{code="500",host="example.com",method="GET",url="/boom"} count=1 sum=4 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07

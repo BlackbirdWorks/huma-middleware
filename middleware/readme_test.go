@@ -29,7 +29,7 @@ func TestReadme(t *testing.T) {
 		"recovery":    false,
 		"compression": false,
 		"cleanpath":   false,
-		"metrics":     false,
+		nameMetrics:   false,
 		"etag":        false,
 	}
 	for _, s := range snippets {

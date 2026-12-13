@@ -21,7 +21,10 @@ func serveOne(t *testing.T, opts ...metrics.Option) *prometheus.Registry {
 	mw, err := metrics.Handler(reg, opts...)
 	require.NoError(t, err)
 
-	serve(mw(routed("GET /x", http.StatusOK, "ok")), httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody))
+	serve(
+		mw(routed("GET /x", http.StatusOK, "ok")),
+		httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody),
+	)
 
 	return reg
 }
@@ -31,14 +34,18 @@ func TestWithNamespace(t *testing.T) {
 
 	tests := []struct {
 		name string
-		opts []metrics.Option
 		want string
+		opts []metrics.Option
 	}{
 		{name: "default", want: "requests_total"},
 		{name: "namespace", opts: []metrics.Option{metrics.WithNamespace("app")}, want: "app_requests_total"},
 		{
 			name: "namespace and subsystem",
-			opts: []metrics.Option{metrics.WithNamespace("app"), metrics.WithSubsystem("http")}, want: "app_http_requests_total",
+			opts: []metrics.Option{
+				metrics.WithNamespace("app"),
+				metrics.WithSubsystem("http"),
+			},
+			want: "app_http_requests_total",
 		},
 	}
 
@@ -76,8 +83,8 @@ func TestWithHistogramOpts(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name        string
 		fn          func(prometheus.HistogramOpts) prometheus.HistogramOpts
+		name        string
 		wantBuckets int
 	}{
 		{name: "nil keeps the defaults", fn: nil, wantBuckets: len(prometheus.DefBuckets)},
@@ -115,8 +122,8 @@ func TestWithClock(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name     string
 		clock    func() time.Time
+		name     string
 		wantZero bool
 	}{
 		{name: "nil keeps the wall clock", clock: nil},

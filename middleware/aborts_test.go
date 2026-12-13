@@ -56,7 +56,7 @@ func TestAborts(t *testing.T) {
 		{name: "panic after hijack", run: runAbortsPanicAfterHijack},
 		{name: "client gone", run: runAbortsClientGone},
 		{name: "panic in read from", run: runAbortsPanicInReadFrom},
-		{name: "metrics", run: runAbortsMetrics},
+		{name: nameMetrics, run: runAbortsMetrics},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -65,6 +65,8 @@ func TestAborts(t *testing.T) {
 		})
 	}
 }
+
+const nameMetrics = "metrics"
 
 const hijackedReply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
 

@@ -13,7 +13,10 @@ import (
 func TestRoutePattern(t *testing.T) {
 	t.Parallel()
 
-	const nested = "/a/b"
+	const (
+		nested = "/a/b"
+		health = "health"
+	)
 
 	tests := []struct {
 		name    string
@@ -23,8 +26,8 @@ func TestRoutePattern(t *testing.T) {
 		{name: "no route matched", pattern: "/", want: nested},
 		{name: "no pattern", pattern: "", want: nested},
 		{name: "method only root", pattern: "GET /", want: nested},
-		{name: "static route", pattern: "GET /health", want: "/health"},
-		{name: "no method", pattern: "/health", want: "/health"},
+		{name: "static route", pattern: "GET /" + health, want: "/" + health},
+		{name: "no method", pattern: "/" + health, want: "/" + health},
 		{name: "parameter", pattern: "POST /v1/feature/{flagKey}/eval", want: "/v1/feature/:flagKey/eval"},
 		{name: "two parameters", pattern: "/a/{x}/b/{y}", want: "/a/:x/b/:y"},
 		{name: "rest of the path", pattern: "GET /files/{path...}", want: "/files/*"},

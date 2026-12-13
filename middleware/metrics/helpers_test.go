@@ -16,6 +16,8 @@ const (
 	reqTotal = "requests_total"
 	subReq   = "sub_requests_total"
 	other    = "other"
+	items42  = "/items/42"
+	abortURL = "/abort"
 )
 
 // stepClock is a clock that moves one second each time it is read.
@@ -30,11 +32,8 @@ func stepClock() func() time.Time {
 }
 
 // serve runs the request through the handler on a recorder.
-func serve(h http.Handler, req *http.Request) *httptest.ResponseRecorder {
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
-	return rec
+func serve(h http.Handler, req *http.Request) {
+	h.ServeHTTP(httptest.NewRecorder(), req)
 }
 
 // counts returns, for the family of the requests counter, the series as "code=..,host=..,method=..,url=.." with the

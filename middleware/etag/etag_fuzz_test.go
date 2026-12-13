@@ -29,7 +29,7 @@ func refOpaque(item string) string {
 func refMatches(header, tag string) bool {
 	want := strings.TrimPrefix(tag, "W/")
 
-	for _, item := range strings.Split(header, ",") {
+	for item := range strings.SplitSeq(header, ",") {
 		if got := refOpaque(item); got == "*" || got == want {
 			return true
 		}
@@ -43,8 +43,8 @@ func refMatches(header, tag string) bool {
 // [etag.MatchesAny] are one list.
 func FuzzMatches(f *testing.F) {
 	for _, seed := range [][2]string{
-		{`"a"`, `"a"`}, {`W/"a"`, `"a"`}, {`"a"`, `W/"a"`}, {"*", `"a"`}, {`"a", W/"b"`, `"b"`}, {"", `"a"`},
-		{",,", ""}, {` W/"a" ,`, `"a"`}, {`"a"`, `"b"`}, {"W/W/a", "W/a"}, {"W/", ""}, {" *", "x"},
+		{tagA, tagA}, {`W/"a"`, tagA}, {tagA, `W/"a"`}, {"*", tagA}, {`"a", W/"b"`, tagB}, {"", tagA},
+		{",,", ""}, {` W/"a" ,`, tagA}, {tagA, tagB}, {"W/W/a", "W/a"}, {"W/", ""}, {" *", "x"},
 	} {
 		f.Add(seed[0], seed[1])
 	}
@@ -57,7 +57,12 @@ func FuzzMatches(f *testing.F) {
 		got := etag.Matches(header, tag)
 
 		require.Equal(t, refMatches(header, tag), got, "the reference gives another answer")
-		require.Equal(t, got, etag.Matches(header, "W/"+strings.TrimPrefix(tag, "W/")), "the weak prefix of the tag changes the answer")
+		require.Equal(
+			t,
+			got,
+			etag.Matches(header, "W/"+strings.TrimPrefix(tag, "W/")),
+			"the weak prefix of the tag changes the answer",
+		)
 		require.True(t, etag.Matches("*", tag), "star matches any tag")
 		require.Equal(t, got, etag.MatchesAny([]string{header}, tag))
 		require.Equal(t, got, etag.MatchesAny([]string{`"zz"`, header}, tag) || etag.Matches(`"zz"`, tag))
@@ -158,7 +163,12 @@ func FuzzValidator(f *testing.F) {
 		}
 
 		assert.Equal(t, http.StatusOK, got.Code)
-		assert.Equal(t, plain.Body.Bytes(), got.Body.Bytes(), "a 200 is byte for byte the answer without the middleware")
+		assert.Equal(
+			t,
+			plain.Body.Bytes(),
+			got.Body.Bytes(),
+			"a 200 is byte for byte the answer without the middleware",
+		)
 
 		if tag != "" {
 			assert.Equal(t, tag, got.Header().Get("ETag"))

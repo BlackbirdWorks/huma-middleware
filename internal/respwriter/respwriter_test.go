@@ -125,11 +125,11 @@ func TestSlot_Size(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name   string
+		name    string
 		writes  []string
 		strings []string
 		copies  []string
-		want   int64
+		want    int64
 	}{
 		{name: "none", want: 0},
 		{name: "two writes", writes: []string{"ab", tail}, want: 5},

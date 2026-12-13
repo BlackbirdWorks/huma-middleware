@@ -28,7 +28,11 @@ func TestAllocs(t *testing.T) { //nolint:paralleltest // AllocsPerRun panics in 
 		{name: "body tag", run: func() { _ = etag.BodyTag(body) }, want: 1},
 		{name: "matches", run: func() { _ = etag.Matches(list, tag) }, want: 0},
 		{name: "matches any", run: func() { _ = etag.MatchesAny(lines, tag) }, want: 0},
-		{name: "revalidate without the middleware", run: func() { _ = etag.Revalidate(context.Background(), tag) }, want: 0},
+		{
+			name: "revalidate without the middleware",
+			run:  func() { _ = etag.Revalidate(context.Background(), tag) },
+			want: 0,
+		},
 	}
 	for _, tt := range tests { //nolint:paralleltest // AllocsPerRun panics in parallel tests
 		t.Run(tt.name, func(t *testing.T) {

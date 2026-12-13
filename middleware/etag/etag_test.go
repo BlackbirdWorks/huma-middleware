@@ -9,6 +9,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humachi"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
+	"github.com/danielgtaylor/huma/v2/humatest"
 	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -18,6 +19,8 @@ import (
 
 const (
 	tag     = `"12-abc"`
+	tagA    = `"a"`
+	tagB    = `"b"`
 	tagV1   = `"v1"`
 	docPath = "/doc"
 	docBody = `{"name":"x"}` + "\n"
@@ -120,10 +123,10 @@ func TestMatchesAny(t *testing.T) {
 		want  bool
 	}{
 		{name: "one line, the tag", lines: []string{tag}, want: true},
-		{name: "two lines, the tag on the second", lines: []string{`"a"`, tag}, want: true},
-		{name: "two lines, a list on the second", lines: []string{`"a"`, `"b", ` + tag}, want: true},
-		{name: "two lines, star on the first", lines: []string{"*", `"a"`}, want: true},
-		{name: "two lines, no match", lines: []string{`"a"`, `"b"`}, want: false},
+		{name: "two lines, the tag on the second", lines: []string{tagA, tag}, want: true},
+		{name: "two lines, a list on the second", lines: []string{tagA, `"b", ` + tag}, want: true},
+		{name: "two lines, star on the first", lines: []string{"*", tagA}, want: true},
+		{name: "two lines, no match", lines: []string{tagA, tagB}, want: false},
 		{name: "no line", lines: nil, want: false},
 	}
 
@@ -156,8 +159,20 @@ func TestValidator(t *testing.T) {
 		{name: "no condition", tag: tagV1, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1},
 		{name: "matching", tag: tagV1, ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1},
 		{name: "matching weak", tag: tagV1, ifNoneMatch: []string{"W/" + tagV1}, wantStatus: 304, wantETag: tagV1},
-		{name: "matching in a list", tag: tagV1, ifNoneMatch: []string{`"a", ` + tagV1}, wantStatus: 304, wantETag: tagV1},
-		{name: "matching on the second line", tag: tagV1, ifNoneMatch: []string{`"a"`, tagV1}, wantStatus: 304, wantETag: tagV1},
+		{
+			name:        "matching in a list",
+			tag:         tagV1,
+			ifNoneMatch: []string{`"a", ` + tagV1},
+			wantStatus:  304,
+			wantETag:    tagV1,
+		},
+		{
+			name:        "matching on the second line",
+			tag:         tagV1,
+			ifNoneMatch: []string{tagA, tagV1},
+			wantStatus:  304,
+			wantETag:    tagV1,
+		},
 		{name: "star", tag: tagV1, ifNoneMatch: []string{"*"}, wantStatus: 304, wantETag: tagV1},
 		{
 			name: "another tag", tag: tagV1, ifNoneMatch: []string{`"v0"`}, wantStatus: 200, wantBody: docBody,
@@ -174,34 +189,18 @@ func TestValidator(t *testing.T) {
 		},
 	}
 
+	t.Run("derived contexts", func(t *testing.T) {
+		t.Parallel()
+		runDerived(t)
+	})
+
 	for _, adapter := range []string{"go", "chi"} {
 		for _, tt := range tests {
 			t.Run(adapter+" "+tt.name, func(t *testing.T) {
 				t.Parallel()
 
 				built := 0
-
-				handler := newAPI(adapter, func(ctx context.Context, _ *struct{}) (*document, error) {
-					// a handler that fails after it named the tag: the error answer must not carry it
-					if etag.Revalidate(ctx, tt.tag) && !tt.failing {
-						return &document{Status: http.StatusNotModified}, nil
-					}
-
-					built++
-
-					if tt.failing {
-						return nil, huma.Error418Teapot("tea")
-					}
-
-					out := &document{Status: http.StatusOK}
-					if tt.status != 0 {
-						out.Status = tt.status
-					}
-
-					out.Body.Name = "x"
-
-					return out, nil
-				}, etag.Validator())
+				handler := scriptedAPI(adapter, tt.tag, tt.status, tt.failing, &built)
 
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, docPath, http.NoBody)
 				for _, line := range tt.ifNoneMatch {
@@ -218,6 +217,53 @@ func TestValidator(t *testing.T) {
 			})
 		}
 	}
+}
+
+// runDerived checks the contexts that a middleware in front of the handler derives: they keep the validator and the
+// status, as the access log reads the status of the context it wraps.
+func runDerived(t *testing.T) {
+	t.Helper()
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, docPath, http.NoBody)
+	rec := httptest.NewRecorder()
+	ctx := humatest.NewContext(&huma.Operation{OperationID: "x", Path: docPath}, req, rec)
+
+	var seen, derivedSeen int
+
+	etag.Validator()(ctx, func(inner huma.Context) {
+		inner.SetStatus(http.StatusNotModified)
+		seen = inner.Status()
+		derivedSeen = huma.WithContext(inner, inner.Context()).Status()
+	})
+
+	assert.Equal(t, http.StatusNotModified, seen)
+	assert.Equal(t, http.StatusNotModified, derivedSeen)
+}
+
+// scriptedAPI serves a handler that names the tag, answers 304 when the request holds it, and else builds its answer
+// (counted in built): the answer of the status, or an error when failing.
+func scriptedAPI(adapter, tag string, status int, failing bool, built *int) http.Handler {
+	return newAPI(adapter, func(ctx context.Context, _ *struct{}) (*document, error) {
+		// a handler that fails after it named the tag: the error answer must not carry it
+		if etag.Revalidate(ctx, tag) && !failing {
+			return &document{Status: http.StatusNotModified}, nil
+		}
+
+		*built++
+
+		if failing {
+			return nil, huma.Error418Teapot("tea")
+		}
+
+		out := &document{Status: http.StatusOK}
+		if status != 0 {
+			out.Status = status
+		}
+
+		out.Body.Name = "x"
+
+		return out, nil
+	}, etag.Validator())
 }
 
 // orEmpty makes an empty body a JSON value, for a comparison that is by structure.
@@ -239,8 +285,8 @@ func TestServe(t *testing.T) {
 	tests := []struct {
 		name        string
 		ifNoneMatch string
-		wantStatus  int
 		wantSeen    string
+		wantStatus  int
 	}{
 		{name: "tag not held", wantStatus: 200, wantSeen: "value"},
 		{name: "tag held", ifNoneMatch: tagV1, wantStatus: 304, wantSeen: "value"},

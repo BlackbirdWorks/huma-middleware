@@ -73,14 +73,16 @@ func interfaceWrappers() []interfaceWrapper {
 			wrap: func(h http.Handler) http.Handler { return logging.Handler(h, logging.WithLogger(quiet)) },
 		},
 		{name: "accesslog", wrap: accesslog.Handler(accesslog.WithLogger(quiet))},
-		{name: "metrics", wrap: count},
+		{name: nameMetrics, wrap: count},
 		{name: "recover", wrap: recovery.Handler(recovery.WithLogger(quiet))},
 		{name: "all", wrap: func(h http.Handler) http.Handler {
 			return tracing.Handler(logging.Handler(accesslog.Handler(accesslog.WithLogger(quiet))(
 				count(recovery.Handler(recovery.WithLogger(quiet))(h))), logging.WithLogger(quiet)))
 		}},
 		{name: "metrics outside", wrap: func(h http.Handler) http.Handler {
-			return count(accesslog.Handler(accesslog.WithLogger(quiet))(recovery.Handler(recovery.WithLogger(quiet))(h)))
+			return count(
+				accesslog.Handler(accesslog.WithLogger(quiet))(recovery.Handler(recovery.WithLogger(quiet))(h)),
+			)
 		}},
 		{name: "twice", wrap: func(h http.Handler) http.Handler {
 			once := func(h http.Handler) http.Handler {
