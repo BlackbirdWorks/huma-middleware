@@ -33,6 +33,8 @@ func TestRoutePattern(t *testing.T) {
 		{name: "rest of the path", pattern: "GET /files/{path...}", want: "/files/*"},
 		{name: "anchored path", pattern: "GET /debug/pprof/{$}", want: "/debug/pprof/"},
 		{name: "host and path", pattern: "example.com/x/{id}", want: "example.com/x/:id"},
+		{name: "tab after the method", pattern: "GET\t/items/{id}", want: "/items/:id"},
+		{name: "several blanks after the method", pattern: "GET \t /items/{id}", want: "/items/:id"},
 		{name: "unclosed brace", pattern: "GET /x/{id", want: "/x/{id"},
 	}
 

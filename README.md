@@ -592,11 +592,11 @@ func ExampleHandler() {
 
 Series: `requests_total`, `request_duration_seconds`, `response_size_bytes` and `request_size_bytes`, with the labels
 `code`, `method`, `host` and `url` (`WithNamespace` and `WithSubsystem` put a prefix in front of the names;
-`WithHistogramOpts` changes the histograms, for the buckets or native histograms; `WithClock` is for tests).
+`WithHistogramOpts` changes the histograms, for the buckets or native histograms (`Handler` returns `ErrHistogramOpts` for options the client refuses); `WithClock` is for tests).
 
 - The `url` label is the route of the mux, not the path: parameters are written `:name`, a rest-of-path parameter `*`
   (`metrics.RoutePattern` gives it for a request). A request that no route served is labelled by its path, and
-  the series that the client can choose are bounded: the first 64 hosts and paths of served requests (status below 400)
+  the series that the client can choose are bounded: the first 64 hosts and paths (of at most 256 bytes, invalid UTF-8 repaired) of served requests (status below 400)
   get a label, the others are `other`, a refused request takes no new slot, and a method that is not a standard one is
   `other`.
 - A request that ends by a panic is counted when the response had started (with the status that was sent), not when it
@@ -645,13 +645,22 @@ func ExampleBodyTag() {
 ```
 
 For a huma operation whose handler knows the tag before it builds the answer, add `etag.Validator()` and call
-`etag.Revalidate(ctx, tag)` in the handler: it reports whether the request holds the tag, and the middleware sends the
+`etag.Revalidate(ctx, tag)` in the handler: it reports whether a GET or HEAD request holds the tag (any other method never
+does: a held tag is not a reason to skip its work), and the middleware sends the
 `ETag` header with a 200 or a 304 only and drops any body written to a 304. `etag.Serve` is the same for a middleware that
 has already derived the context of the request.
 
 <!-- example: etag ExampleValidator -->
 ```go
 func ExampleValidator() {
+	// document is the output of the operation: the status the handler chooses and the body it builds.
+	type document struct {
+		Body struct {
+			Name string `json:"name"`
+		}
+		Status int
+	}
+
 	mux := http.NewServeMux()
 	api := humago.New(mux, huma.DefaultConfig("example", "1.0.0"))
 

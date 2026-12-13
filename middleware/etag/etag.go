@@ -68,31 +68,89 @@ func MatchesAny(lines []string, tag string) bool {
 
 // Matches reports whether an If-None-Match header value matches the entity tag, as RFC 9110 section 13.1.2 defines
 // it: the value is `*`, or a comma separated list of entity tags that is compared to the tag with the weak comparison
-// (the `W/` prefix is ignored on both sides).
+// (the `W/` prefix is ignored on both sides). The list is split at the commas outside the quotes of an entity tag
+// (`"a,b"` is one tag, the opaque tag may hold a comma or a star), and an entity tag with no closing quote ends the
+// list without a match. The walk is linear in the length of the value and allocates nothing.
 func Matches(ifNoneMatch, tag string) bool {
 	tag = strings.TrimPrefix(tag, "W/")
 
-	for rest := ifNoneMatch; rest != ""; {
-		var item string
+	for i := 0; i < len(ifNoneMatch); {
+		// white space and the commas between items (the empty items of RFC 9110 section 5.6.1.2)
+		for i < len(ifNoneMatch) && (ifNoneMatch[i] == ' ' || ifNoneMatch[i] == '\t' || ifNoneMatch[i] == ',') {
+			i++
+		}
 
-		item, rest, _ = strings.Cut(rest, ",")
-		item = strings.TrimPrefix(strings.TrimSpace(item), "W/")
+		if strings.HasPrefix(ifNoneMatch[i:], "W/") {
+			i += len("W/")
+		}
+
+		item, next, closed := nextItem(ifNoneMatch, i)
+		if !closed {
+			return false
+		}
 
 		if item == "*" || item == tag {
 			return true
 		}
+
+		i = next
 	}
 
 	return false
 }
 
+// nextItem is the item of the list that starts at from, and where the walk goes on: a quoted entity tag ends at its
+// closing quote, anything else at the next comma. Junk after a
+// closing quote makes an empty item, which matches nothing. The results are the item, where the walk goes on, and
+// false for a quote that is never closed.
+func nextItem(list string, from int) (string, int, bool) {
+	if from >= len(list) {
+		return "", from, true
+	}
+
+	if list[from] != '"' {
+		end := len(list)
+		if comma := strings.IndexByte(list[from:], ','); comma >= 0 {
+			end = from + comma
+		}
+
+		return strings.TrimRight(list[from:end], " \t"), end, true
+	}
+
+	quote := strings.IndexByte(list[from+1:], '"')
+	if quote < 0 {
+		return "", len(list), false
+	}
+
+	end := from + 1 + quote + 1
+	item := list[from:end]
+	rest := end
+
+	for rest < len(list) && (list[rest] == ' ' || list[rest] == '\t') {
+		rest++
+	}
+
+	if rest < len(list) && list[rest] != ',' {
+		// junk after the tag: the item is malformed, skip to the next comma
+		if comma := strings.IndexByte(list[rest:], ','); comma >= 0 {
+			return "", rest + comma, true
+		}
+
+		return "", len(list), true
+	}
+
+	return item, rest, true
+}
+
 // validatorKey is the key of the [validatorSlot] in the context of a request.
 type validatorKey struct{}
 
-// validatorSlot is what the handler of an operation tells [Validator]: the tag of the answer it is about to send.
+// validatorSlot is what the handler of an operation tells [Validator]: the tag of the answer it is about to send, and
+// the status that was set (one value for every context derived from the one of the request).
 type validatorSlot struct {
 	request huma.Context
 	tag     string
+	status  int
 	matched bool
 }
 
@@ -100,18 +158,18 @@ type validatorSlot struct {
 type hctx = huma.Context
 
 // validatorContext is the huma context that the handler of an operation sees: the status of the answer decides whether
-// the tag that the handler named is sent. The body is never held: it goes straight to the client.
+// the tag that the handler named is sent. The body is never held: it goes straight to the client, but for a 304, which
+// has none.
 type validatorContext struct {
 	hctx
 
-	slot   *validatorSlot
-	status int
+	slot *validatorSlot
 }
 
 // SetStatus sends the tag of the answer with a 200 or a 304, before the status commits the headers. Any other status
 // (an error answer included) carries no validator, whatever the handler named.
 func (c *validatorContext) SetStatus(code int) {
-	c.status = code
+	c.slot.status = code
 
 	if c.slot.tag != "" && (code == http.StatusOK || code == http.StatusNotModified) {
 		c.hctx.SetHeader(headerETag, c.slot.tag)
@@ -120,21 +178,26 @@ func (c *validatorContext) SetStatus(code int) {
 	c.hctx.SetStatus(code)
 }
 
-// Status returns the status of the answer.
-func (c *validatorContext) Status() int { return c.status }
+// Status returns the status of the answer, as every derived context sees it.
+func (c *validatorContext) Status() int { return c.slot.status }
 
-// BodyWriter drops what is written to a 304: it has no body.
-func (c *validatorContext) BodyWriter() io.Writer {
-	if c.status == http.StatusNotModified {
-		return io.Discard
+// BodyWriter is the writer of the body. It decides at each write, and not once when it is asked for, whether the
+// answer is a 304, which has no body: a middleware that took the writer before the handler chose the status (an access
+// log, for one) still gets nothing through to the client.
+func (c *validatorContext) BodyWriter() io.Writer { return c }
+
+// Write sends the bytes to the body of the answer, and drops them when the status is 304.
+func (c *validatorContext) Write(p []byte) (int, error) {
+	if c.slot.status == http.StatusNotModified {
+		return len(p), nil
 	}
 
-	return c.hctx.BodyWriter()
+	return c.hctx.BodyWriter().Write(p)
 }
 
 // WithContext keeps the validator for the contexts derived from this one.
 func (c *validatorContext) WithContext(ctx context.Context) huma.Context {
-	return &validatorContext{hctx: huma.WithContext(c.hctx, ctx), slot: c.slot, status: c.status}
+	return &validatorContext{hctx: huma.WithContext(c.hctx, ctx), slot: c.slot}
 }
 
 // Validator is the middleware of an operation whose handler knows the tag of its answer before it builds it (see
@@ -159,6 +222,8 @@ func Serve(ctx context.Context, hctx huma.Context, next func(huma.Context)) {
 // request holds it in If-None-Match: the handler then answers 304 (the status the middleware sends the tag with) and
 // builds nothing. The handler calls it after every check that can refuse the request, and only with the tag of the
 // answer it would send now. Without [Validator] in the operation (or with an empty tag) it names nothing and reports
+// false. Only a GET or a HEAD request can hold the tag (RFC 9110 section 13.1.2: for any other method a held tag is a
+// failed precondition, not a 304 that skips the work of the handler): for another method it names the tag and reports
 // false.
 func Revalidate(ctx context.Context, tag string) bool {
 	slot, ok := ctx.Value(validatorKey{}).(*validatorSlot)
@@ -168,6 +233,10 @@ func Revalidate(ctx context.Context, tag string) bool {
 
 	slot.tag = tag
 	slot.matched = false
+
+	if method := slot.request.Method(); method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
 
 	// the method value is the one allocation of the walk: the state it reads is the slot, which the request has
 	slot.request.EachHeader(slot.match)

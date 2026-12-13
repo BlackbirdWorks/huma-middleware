@@ -3,10 +3,10 @@
 //
 // The route is the pattern of the [http.ServeMux] that served the request, not its path, so the number of series stays
 // bounded: the parameters of a pattern are written ":name" and a rest-of-path parameter "*" (see [RoutePattern]).
-// The values that the client chooses are bounded too: the host and the path of a request that no route served get a
-// series each for the first 64 values that come with a served request (a status below 400) and are "other" past that,
-// the method is "other" unless it is a standard one, and a refused request (a status of 400 and above) takes no new
-// slot.
+// The values that the client chooses are bounded too: the host, and the path of a request that no route served, get
+// a series each for the first 64 values (of at most 256 bytes, repaired to UTF-8) that come with a served request (a
+// status below 400) and are "other" past that, the method is "other" unless it is a standard one, and a refused request
+// (a status of 400 and above) takes no new slot.
 //
 // The metrics are registered with the [prometheus.Registerer] that is passed in, never with the default registry. The
 // names are `requests_total`, `request_duration_seconds`, `response_size_bytes` and `request_size_bytes`, with the
@@ -45,6 +45,10 @@ type Middleware = func(http.Handler) http.Handler
 // the default registry unless the caller passes it.
 var ErrNoRegisterer = errors.New("metrics: no prometheus registerer")
 
+// ErrHistogramOpts is returned by [Handler] when the histogram options that [WithHistogramOpts] makes are refused by
+// the Prometheus client (buckets that do not increase, for one).
+var ErrHistogramOpts = errors.New("metrics: invalid histogram options")
+
 // collector is the middleware: its vectors and the guards of the labels that the client chooses.
 type collector struct {
 	vecs   vectors
@@ -71,11 +75,13 @@ func Handler(reg prometheus.Registerer, opts ...Option) (Middleware, error) {
 		return nil, ErrNoRegisterer
 	}
 
-	vecs := newVectors(cfg)
-	for _, c := range vecs.collectors() {
-		if err := reg.Register(c); err != nil {
-			return nil, fmt.Errorf("register prometheus collector: %w", err)
-		}
+	vecs, err := newVectors(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	if err = register(reg, vecs.collectors()); err != nil {
+		return nil, err
 	}
 
 	vecs.series = newSeriesCache()
@@ -93,6 +99,22 @@ func Handler(reg prometheus.Registerer, opts ...Option) (Middleware, error) {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { c.serve(w, r, next) })
 	}, nil
+}
+
+// register registers the collectors, and when one fails takes back the ones this call registered: a failed Handler
+// leaves nothing in the registry, so it can be called again once the conflict is gone.
+func register(reg prometheus.Registerer, collectors []prometheus.Collector) error {
+	for i, c := range collectors {
+		if err := reg.Register(c); err != nil {
+			for _, done := range collectors[:i] {
+				reg.Unregister(done)
+			}
+
+			return fmt.Errorf("register prometheus collector: %w", err)
+		}
+	}
+
+	return nil
 }
 
 func (c *collector) serve(w http.ResponseWriter, r *http.Request, next http.Handler) {
@@ -118,7 +140,7 @@ func (c *collector) serve(w http.ResponseWriter, r *http.Request, next http.Hand
 }
 
 // observe counts a request that ended: the code, the route and the sizes are the ones of the response as it was sent.
-func (c *collector) observe(w *respwriter.Slot, r *http.Request, reqSize int, start time.Time) {
+func (c *collector) observe(w *respwriter.Slot, r *http.Request, reqSize float64, start time.Time) {
 	elapsed := c.clock().Sub(start).Seconds()
 
 	status := w.Status()
@@ -142,18 +164,18 @@ func (c *collector) observe(w *respwriter.Slot, r *http.Request, reqSize int, st
 	if entry, ok := c.series.get(key); ok {
 		entry.duration.Observe(elapsed)
 		entry.count.Inc()
-		entry.reqSize.Observe(float64(reqSize))
+		entry.reqSize.Observe(reqSize)
 		entry.respSize.Observe(size)
 
 		return
 	}
 
-	c.vecs.observeAndCache(key, elapsed, float64(reqSize), size)
+	c.vecs.observeAndCache(key, elapsed, reqSize, size)
 }
 
 // approximateRequestSize is the size of the request as the metric counts it: the path, the method, the protocol, the
 // headers, the host and the declared length of the body.
-func approximateRequestSize(r *http.Request) int {
+func approximateRequestSize(r *http.Request) float64 {
 	size := 0
 	if r.URL != nil {
 		size = len(r.URL.Path)
@@ -169,9 +191,12 @@ func approximateRequestSize(r *http.Request) int {
 	}
 
 	size += len(r.Host)
-	if r.ContentLength != -1 {
-		size += int(r.ContentLength)
+
+	// the declared length is the client's: it is added as a float, never as an integer that can wrap around
+	total := float64(size)
+	if r.ContentLength > 0 {
+		total += float64(r.ContentLength)
 	}
 
-	return size
+	return total
 }

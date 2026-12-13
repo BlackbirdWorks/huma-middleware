@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"unicode"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
@@ -17,20 +16,58 @@ import (
 )
 
 // refOpaque is the reference of the weak comparison of RFC 9110 section 13.1.2, written apart from the code: an item
-// loses its white space and one "W/" prefix.
+// loses its optional white space (a space or a tab) and one "W/" prefix.
 func refOpaque(item string) string {
-	item = strings.TrimFunc(item, unicode.IsSpace)
+	item = strings.Trim(item, " \t")
 
 	return strings.TrimPrefix(item, "W/")
 }
 
-// refMatches is the reference of [etag.Matches]: any item of the comma separated list is "*" or has the opaque tag of
-// the entity tag.
+// refItems is the reference of the list of If-None-Match, written apart from the code: it splits the value into its
+// items the way the grammar of RFC 9110 section 13.1.2 does: an entity tag in double quotes may hold commas and stars,
+// white space and commas between items are skipped, an entity tag that is never closed ends the list, and an item with
+// junk after its closing quote is dropped.
+func refItems(header string) []string {
+	var items []string
+
+	for rest := header; ; {
+		rest = strings.TrimLeft(rest, " \t,")
+		if rest == "" {
+			return items
+		}
+
+		rest = strings.TrimPrefix(rest, "W/")
+
+		if !strings.HasPrefix(rest, `"`) {
+			token, tail, _ := strings.Cut(rest, ",")
+			items = append(items, strings.TrimRight(token, " \t"))
+			rest = tail
+
+			continue
+		}
+
+		closing := strings.Index(rest[1:], `"`)
+		if closing < 0 {
+			return items
+		}
+
+		entity, tail := rest[:closing+2], strings.TrimLeft(rest[closing+2:], " \t")
+		if tail != "" && tail[0] != ',' {
+			_, tail, _ = strings.Cut(tail, ",")
+		} else {
+			items = append(items, entity)
+		}
+
+		rest = tail
+	}
+}
+
+// refMatches is the reference of [etag.Matches]: any item of the list is "*" or is the opaque tag of the entity tag.
 func refMatches(header, tag string) bool {
 	want := strings.TrimPrefix(tag, "W/")
 
-	for item := range strings.SplitSeq(header, ",") {
-		if got := refOpaque(item); got == "*" || got == want {
+	for _, item := range refItems(header) {
+		if item == "*" || item == want {
 			return true
 		}
 	}
@@ -65,13 +102,25 @@ func FuzzMatches(f *testing.F) {
 		)
 		require.True(t, etag.Matches("*", tag), "star matches any tag")
 		require.Equal(t, got, etag.MatchesAny([]string{header}, tag))
-		require.Equal(t, got, etag.MatchesAny([]string{`"zz"`, header}, tag) || etag.Matches(`"zz"`, tag))
+		require.Equal(t, got || etag.Matches(`"zz"`, tag), etag.MatchesAny([]string{`"zz"`, header}, tag))
 
-		// a header of one item that is a different tag never matches
-		if !strings.Contains(header, ",") && refOpaque(header) != "*" {
+		// a header of one unquoted item that is a different tag never matches
+		if !strings.ContainsAny(header, `,"`) && refOpaque(header) != "*" {
 			require.Equal(t, refOpaque(header) == strings.TrimPrefix(tag, "W/"), got, "a different tag matched")
 		}
 	})
+}
+
+// fuzzMethods are the methods the validator is fuzzed on.
+func fuzzMethods() []string {
+	return []string{
+		http.MethodGet,
+		http.MethodHead,
+		http.MethodPost,
+		http.MethodPut,
+		http.MethodPatch,
+		http.MethodDelete,
+	}
 }
 
 // validatorScript is what a fuzz iteration tells the handler: the tag it names and the body it answers with.
@@ -94,7 +143,7 @@ func newScriptAPI(script *validatorScript, withValidator bool) http.Handler {
 		mws = huma.Middlewares{etag.Validator()}
 	}
 
-	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+	for _, method := range fuzzMethods() {
 		huma.Register(api, huma.Operation{OperationID: "op-" + method, Method: method, Path: "/x", Middlewares: mws},
 			func(ctx context.Context, _ *struct{}) (*huma.StreamResponse, error) {
 				matched := etag.Revalidate(ctx, script.tag)
@@ -127,9 +176,10 @@ func FuzzValidator(f *testing.F) {
 	f.Add(uint8(2), `W/"v1"`, `"v1"`, `"v1"`, "", true)
 	f.Add(uint8(3), `"a", "v1"`, `"v1"`, `"v1"`, "payload", false)
 	f.Add(uint8(4), "", `"v1"`, `"v1"`, "payload", true)
+	f.Add(uint8(5), "*", `"v1"`, `"v1"`, "payload", true)
 	f.Add(uint8(0), `"v0"`, `"v1"`, "", "payload", true)
 
-	methods := []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}
+	methods := fuzzMethods()
 
 	f.Fuzz(func(t *testing.T, which uint8, header, tag, second, body string, leak bool) {
 		script := &validatorScript{tag: tag, body: []byte(body), leak: leak}
@@ -152,7 +202,9 @@ func FuzzValidator(f *testing.F) {
 		require.Equal(t, http.StatusOK, plain.Code, "without the middleware the handler never matches")
 
 		got := serve(newScriptAPI(script, true), true)
-		wantHeld := tag != "" && etag.MatchesAny([]string{header, second}, tag)
+		// only a GET or a HEAD takes a 304: for any other method a held tag is no reason to skip the handler
+		wantHeld := tag != "" && (method == http.MethodGet || method == http.MethodHead) &&
+			etag.MatchesAny([]string{header, second}, tag)
 
 		if wantHeld {
 			assert.Equal(t, http.StatusNotModified, got.Code)

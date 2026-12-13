@@ -2,8 +2,13 @@ package etag_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/humatest"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/blackbirdworks/huma-middleware/internal/racedetect"
@@ -19,14 +24,44 @@ func TestAllocs(t *testing.T) { //nolint:paralleltest // AllocsPerRun panics in 
 	body := []byte(`{"flags":{"a":1}}`)
 	lines := []string{`"x", W/"y"`, tag}
 	list := `"a", W/"b", ` + tag
+	hostile := strings.Repeat(`"a"x, "b`, 1<<14) + `"a,b`
+
+	// the handler of an operation that names its tag and answers 304 when the request holds it, run on one context
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/doc", http.NoBody)
+	req.Header.Set("If-None-Match", tag)
+
+	hctx := humatest.NewContext(&huma.Operation{OperationID: "doc", Path: "/doc"}, req, httptest.NewRecorder())
+	handler := func(c huma.Context) {
+		if etag.Revalidate(c.Context(), tag) {
+			c.SetStatus(http.StatusNotModified)
+
+			return
+		}
+
+		c.SetStatus(http.StatusOK)
+	}
+	bare := testing.AllocsPerRun(100, func() { handler(hctx) })
 
 	tests := []struct {
 		run  func()
 		name string
 		want float64
 	}{
+		// what the middleware adds on top of the same handler: the slot, its context, the derived huma context and the
+		// value in the context of the request, and the visitor of the headers
+		{
+			name: "validator on top of the handler",
+			run:  func() { etag.Validator()(hctx, handler) },
+			want: bare + 7,
+		},
+		{
+			name: "serve on top of the handler",
+			run:  func() { etag.Serve(hctx.Context(), hctx, handler) },
+			want: bare + 7,
+		},
 		{name: "body tag", run: func() { _ = etag.BodyTag(body) }, want: 1},
 		{name: "matches", run: func() { _ = etag.Matches(list, tag) }, want: 0},
+		{name: "matches a hostile list", run: func() { _ = etag.Matches(hostile, tag) }, want: 0},
 		{name: "matches any", run: func() { _ = etag.MatchesAny(lines, tag) }, want: 0},
 		{
 			name: "revalidate without the middleware",

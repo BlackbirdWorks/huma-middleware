@@ -3,6 +3,7 @@ package metrics_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -17,8 +18,8 @@ import (
 // route served it.
 func matchedPattern(pattern string) bool {
 	route := pattern
-	if _, after, found := strings.Cut(pattern, " "); found {
-		route = after
+	if i := strings.IndexAny(pattern, " \t"); i >= 0 {
+		route = strings.TrimLeft(pattern[i+1:], " \t")
 	}
 
 	return route != "" && route != "/"
@@ -75,7 +76,7 @@ func FuzzHandler(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, method, host, path, pattern string, status uint16) {
 		reg := prometheus.NewRegistry()
-		mw, err := metrics.Handler(reg)
+		mw, err := metrics.Handler(reg, metrics.WithClock(stepClock()))
 		require.NoError(t, err)
 
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", http.NoBody)
@@ -85,17 +86,9 @@ func FuzzHandler(f *testing.F) {
 
 		serve(mw(routed(pattern, code, "")), req)
 
-		total := 0
-		for _, n := range promtest.Counts(t, reg, reqTotal) {
-			total += n
-		}
-
-		if utf8Valid(host) {
-			require.Equal(t, 1, total, "counted once")
-		} else {
-			require.LessOrEqual(t, total, 1)
-		}
+		// the gather of the whole registry holds for any label value the client chose, and the request is one series
+		got := promtest.CountsByLabel(t, reg, reqTotal, "code")
+		require.Equal(t, map[string]int{strconv.Itoa(code): 1}, got, "counted once, in one series")
+		require.Len(t, promtest.Counts(t, reg, reqTotal), 1)
 	})
 }
-
-func utf8Valid(s string) bool { return strings.ToValidUTF8(s, "") == s }

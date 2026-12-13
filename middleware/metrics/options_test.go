@@ -19,7 +19,8 @@ func serveOne(t *testing.T, opts ...metrics.Option) *prometheus.Registry {
 	t.Helper()
 
 	reg := prometheus.NewRegistry()
-	mw, err := metrics.Handler(reg, opts...)
+	// the baseline clock comes first: an option of the caller replaces it, and a nil clock keeps it
+	mw, err := metrics.Handler(reg, append([]metrics.Option{metrics.WithClock(stepClock())}, opts...)...)
 	require.NoError(t, err)
 
 	serve(
@@ -83,30 +84,50 @@ func TestWithSubsystem(t *testing.T) {
 func TestWithHistogramOpts(t *testing.T) {
 	t.Parallel()
 
+	buckets := func(b ...float64) func(prometheus.HistogramOpts) prometheus.HistogramOpts {
+		return func(o prometheus.HistogramOpts) prometheus.HistogramOpts {
+			o.Buckets = b
+
+			return o
+		}
+	}
+
 	tests := []struct {
 		fn          func(prometheus.HistogramOpts) prometheus.HistogramOpts
+		wantErr     error
 		name        string
 		wantBuckets int
 	}{
 		{name: "nil keeps the defaults", fn: nil, wantBuckets: len(prometheus.DefBuckets)},
-		{
-			name: "own buckets", wantBuckets: 2,
-			fn: func(o prometheus.HistogramOpts) prometheus.HistogramOpts {
-				o.Buckets = []float64{1, 2}
-
-				return o
-			},
-		},
+		{name: "own buckets", fn: buckets(1, 2), wantBuckets: 2},
+		{name: "buckets that do not increase", fn: buckets(2, 1), wantErr: metrics.ErrHistogramOpts},
+		{name: "equal buckets", fn: buckets(1, 1), wantErr: metrics.ErrHistogramOpts},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			families, err := serveOne(t, metrics.WithHistogramOpts(tt.fn)).Gather()
-			require.NoError(t, err)
+			reg := prometheus.NewRegistry()
+			mw, err := metrics.Handler(reg, metrics.WithHistogramOpts(tt.fn))
+			require.ErrorIs(t, err, tt.wantErr)
+
+			if tt.wantErr != nil {
+				assert.Nil(t, mw)
+				assert.Equal(t, "\n", promtest.Exposition(t, reg), "nothing is registered")
+
+				return
+			}
+
+			serve(
+				mw(routed("GET /x", http.StatusOK, "ok")),
+				httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody),
+			)
 
 			got := -1
+
+			families, err := reg.Gather()
+			require.NoError(t, err)
 
 			for _, f := range families {
 				if f.GetName() == "request_duration_seconds" {
@@ -123,12 +144,12 @@ func TestWithClock(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		clock    func() time.Time
-		name     string
-		wantZero bool
+		clock   func() time.Time
+		name    string
+		wantSum float64
 	}{
-		{name: "nil keeps the wall clock", clock: nil},
-		{name: "stepping clock", clock: stepClock()},
+		{name: "nil keeps the clock that was set", clock: nil, wantSum: 1},
+		{name: "own clock", clock: stepClockBy(2 * time.Second), wantSum: 2},
 	}
 
 	for _, tt := range tests {
@@ -138,12 +159,7 @@ func TestWithClock(t *testing.T) {
 			sum, count := promtest.Histogram(t, serveOne(t, metrics.WithClock(tt.clock)), "request_duration_seconds")
 
 			assert.Equal(t, uint64(1), count)
-
-			if tt.clock != nil {
-				assert.InDelta(t, 1.0, sum, 0)
-			} else {
-				assert.GreaterOrEqual(t, sum, 0.0)
-			}
+			assert.InDelta(t, tt.wantSum, sum, 0)
 		})
 	}
 }

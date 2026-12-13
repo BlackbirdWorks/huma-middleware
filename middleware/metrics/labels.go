@@ -22,10 +22,11 @@ func RoutePattern(r *http.Request) string {
 	return routeLabel(routeOf(r.Pattern))
 }
 
-// routeOf is the path part of a mux pattern, which may start with a method.
+// routeOf is the path part of a mux pattern, which may start with a method: the mux takes any run of spaces and tabs
+// after it.
 func routeOf(pattern string) string {
-	if _, route, found := strings.Cut(pattern, " "); found {
-		return route
+	if i := strings.IndexAny(pattern, " \t"); i >= 0 {
+		return strings.TrimLeft(pattern[i+1:], " \t")
 	}
 
 	return pattern
@@ -76,6 +77,10 @@ func routeLabel(pattern string) string {
 // maxClientLabelValues is how many distinct values of a label that the client chooses (the host, the path that no
 // route serves) get a series each.
 const maxClientLabelValues = 64
+
+// maxClientLabelLen is the longest value of a label that the client chooses that gets a series: a longer host or
+// path is "other", so that the kept values (and the series made of them) hold a bounded amount of memory.
+const maxClientLabelLen = 256
 
 // maxMetricSeries is how many resolved HTTP metric label tuples are kept in the lock-free cache.
 const maxMetricSeries = 1024
@@ -148,7 +153,7 @@ func routeValue(r *http.Request, routes *routeLabels, paths *labelGuard, admit b
 	}
 
 	if namesPath(r.Pattern) {
-		return strings.ToValidUTF8(paths.value(r.URL.Path, admit), "\uFFFD")
+		return paths.value(r.URL.Path, admit)
 	}
 
 	return routes.store(r)
@@ -238,9 +243,9 @@ func methodValue(method string) string {
 	}
 }
 
-// labelGuard limits the number of values of a label that the client chooses: the first limit values that come with a
-// served request are kept, every other value is "other". Its memory is bounded by the limit, and steady-state reads
-// are lock-free via a copy-on-write snapshot.
+// labelGuard limits the values of a label that the client chooses: the first limit values (of at most
+// maxClientLabelLen bytes, repaired to UTF-8) that come with a served request are kept, every other value is "other".
+// Its memory is bounded by the limit, and steady-state reads are lock-free via a copy-on-write snapshot.
 type labelGuard struct {
 	snap  atomic.Pointer[map[string]struct{}]
 	limit int
@@ -256,6 +261,13 @@ func newLabelGuard(limit int) *labelGuard {
 }
 
 func (g *labelGuard) value(label string, admit bool) string {
+	if len(label) > maxClientLabelLen {
+		return otherLabel
+	}
+
+	// a value that is not UTF-8 is repaired before it is kept, as Prometheus refuses such a label value
+	label = strings.ToValidUTF8(label, "\uFFFD")
+
 	if _, ok := (*g.snap.Load())[label]; ok {
 		return label
 	}

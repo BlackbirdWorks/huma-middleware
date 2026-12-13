@@ -41,7 +41,7 @@ func TestAllocs(t *testing.T) { //nolint:paralleltest // AllocsPerRun panics in 
 
 	for _, tt := range tests { //nolint:paralleltest // AllocsPerRun panics in parallel tests
 		t.Run(tt.name, func(t *testing.T) {
-			mw, err := metrics.Handler(prometheus.NewRegistry())
+			mw, err := metrics.Handler(prometheus.NewRegistry(), metrics.WithClock(stepClock()))
 			require.NoError(t, err)
 
 			w := &nullWriter{h: http.Header{}}

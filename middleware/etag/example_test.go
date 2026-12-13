@@ -51,6 +51,14 @@ func ExampleMatches() {
 
 // ExampleValidator lets the handler of a huma operation answer 304 before it builds the answer.
 func ExampleValidator() {
+	// document is the output of the operation: the status the handler chooses and the body it builds.
+	type document struct {
+		Body struct {
+			Name string `json:"name"`
+		}
+		Status int
+	}
+
 	mux := http.NewServeMux()
 	api := humago.New(mux, huma.DefaultConfig("example", "1.0.0"))
 

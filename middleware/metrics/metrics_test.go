@@ -3,6 +3,7 @@ package metrics_test
 import (
 	"context"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -60,10 +61,9 @@ type seriesCase struct {
 	panics  bool
 }
 
-func runSeries(t *testing.T) {
-	t.Helper()
-
-	base := []seriesCase{
+// baseSeriesCases are the requests that make one series each, or none.
+func baseSeriesCases() []seriesCase {
+	return []seriesCase{
 		{
 			name: "routed", handler: routed("GET /items/{id}", http.StatusOK, tea), path: items42,
 			want: map[string]int{items200: 1},
@@ -91,8 +91,29 @@ func runSeries(t *testing.T) {
 			want: map[string]int{"code=200,host=example.com,method=other,url=/x": 1},
 		},
 		{
-			name: "an invalid host has no series", handler: routed("GET /items/{id}", http.StatusOK, ""),
-			path: "/items/1", host: "\xff.example", want: map[string]int{},
+			name: "an invalid host is repaired", handler: routed("GET /items/{id}", http.StatusOK, ""),
+			path: item1, host: "\xff.example",
+			want: map[string]int{"code=200,host=\uFFFD.example,method=GET,url=/items/:id": 1},
+		},
+		{
+			name: "a host too long is other", handler: routed("GET /items/{id}", http.StatusOK, ""),
+			path: item1, host: strings.Repeat("h", 257),
+			want: map[string]int{"code=200,host=other,method=GET,url=/items/:id": 1},
+		},
+		{
+			name: "a path too long is other", handler: routed("/", http.StatusOK, ""),
+			path: "/" + strings.Repeat("p", 256),
+			want: map[string]int{"code=200,host=example.com,method=GET,url=other": 1},
+		},
+		{
+			name: "a tab after the method", handler: routed("GET\t/items/{id}", http.StatusOK, tea), path: items42,
+			want: map[string]int{items200: 1},
+		},
+		{
+			name:    "several spaces after the method",
+			handler: routed("GET  /items/{id}", http.StatusOK, tea),
+			path:    items42,
+			want:    map[string]int{items200: 1},
 		},
 		{
 			name: "a path that is not utf-8 is repaired", handler: routed("/", http.StatusOK, ""), path: "/%ff",
@@ -118,8 +139,12 @@ func runSeries(t *testing.T) {
 			}), path: abortURL, panics: true, want: map[string]int{},
 		},
 	}
+}
 
-	tests := slices.Concat(base, statusCases())
+func runSeries(t *testing.T) {
+	t.Helper()
+
+	tests := slices.Concat(baseSeriesCases(), statusCases())
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -197,7 +222,15 @@ func runSizes(t *testing.T) {
 		name         string
 		body         string
 		wantRespSize float64
+		declared     int64
 	}{
+		{
+			name:         "a declared length that would wrap around",
+			body:         "hello",
+			write:        func(w http.ResponseWriter, b string) { _, _ = w.Write([]byte(b)) },
+			wantRespSize: 5,
+			declared:     math.MaxInt64,
+		},
 		{
 			name:         "write",
 			body:         "hello",
@@ -231,6 +264,10 @@ func runSizes(t *testing.T) {
 				tt.write(w, tt.body)
 			}))
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/x", strings.NewReader("abc"))
+			if tt.declared != 0 {
+				req.ContentLength = tt.declared
+			}
+
 			serve(h, req)
 
 			sum, count := promtest.Histogram(t, reg, "request_duration_seconds")
@@ -242,7 +279,12 @@ func runSizes(t *testing.T) {
 
 			// path, method, protocol, host, and the declared length of the body
 			sum, _ = promtest.Histogram(t, reg, "request_size_bytes")
-			assert.InDelta(t, float64(len("/x")+len("POST")+len("HTTP/1.1")+len("example.com")+3), sum, 0)
+			declared := 3.0
+			if tt.declared != 0 {
+				declared = float64(tt.declared)
+			}
+
+			assert.InDelta(t, float64(len("/x")+len("POST")+len("HTTP/1.1")+len("example.com"))+declared, sum, 0)
 		})
 	}
 }
@@ -257,7 +299,12 @@ func runRegistration(t *testing.T) {
 		name        string
 		preRegister bool
 		wantAny     bool
+		conflict    bool
 	}{
+		{
+			name: "one collector conflicts and none stays registered",
+			reg:  func() prometheus.Registerer { return prometheus.NewRegistry() }, conflict: true,
+		},
 		{name: "fresh registry", reg: func() prometheus.Registerer { return prometheus.NewRegistry() }},
 		{
 			name:        "registered twice",
@@ -273,6 +320,33 @@ func runRegistration(t *testing.T) {
 			t.Parallel()
 
 			reg := tt.reg()
+			if tt.conflict {
+				own := prometheus.NewRegistry()
+				held := prometheus.NewHistogramVec(
+					prometheus.HistogramOpts{
+						Name:    "request_duration_seconds",
+						Help:    "The HTTP request latencies in seconds.",
+						Buckets: prometheus.DefBuckets,
+					},
+					[]string{"code", "method", "host", "url"},
+				)
+				require.NoError(t, own.Register(held))
+
+				_, err := metrics.Handler(own)
+				require.Error(t, err)
+
+				// only the collector of the caller is left, and a retry works once it is gone
+				held.WithLabelValues("200", "GET", "h", "/").Observe(1)
+				assert.Equal(t, 1, strings.Count(promtest.Exposition(t, own), "request_duration_seconds{"))
+				assert.Equal(t, 0, strings.Count(promtest.Exposition(t, own), "requests_total"))
+				assert.True(t, own.Unregister(held))
+
+				_, err = metrics.Handler(own)
+				require.NoError(t, err)
+
+				return
+			}
+
 			if tt.preRegister {
 				_, err := metrics.Handler(reg)
 				require.NoError(t, err)
@@ -303,7 +377,6 @@ func runCardinality(t *testing.T) {
 	t.Helper()
 
 	const (
-		flood   = 1500
 		maxHost = 64
 	)
 
@@ -312,28 +385,48 @@ func runCardinality(t *testing.T) {
 		pattern    func(i int) string
 		name       string
 		status     int
+		flood      int
 		wantSeries int
 		wantTotal  int
 	}{
 		{
+			name: "100000 hosts, methods and paths of served requests", status: http.StatusOK, flood: 100_000,
+			wantSeries: maxHost + 1, wantTotal: 100_000,
+			vary: func(req *http.Request, i int) {
+				req.Host = "h" + strconv.Itoa(i)
+				req.URL.Path = "/p" + strconv.Itoa(i)
+			},
+		},
+		{
+			name: "100000 methods", status: http.StatusOK, flood: 100_000, wantSeries: 1, wantTotal: 100_000,
+			vary: func(req *http.Request, i int) { req.Method = "M" + strconv.Itoa(i) },
+		},
+		{
+			name: "100000 hosts that are not utf-8", status: http.StatusOK, flood: 100_000, wantSeries: maxHost + 1,
+			wantTotal: 100_000,
+			vary:      func(req *http.Request, i int) { req.Host = "\xff" + strconv.Itoa(i) },
+		},
+		{
 			name:       "hosts and paths of served requests",
 			status:     http.StatusOK,
+			flood:      1500,
 			wantSeries: maxHost + 1,
-			wantTotal:  flood,
+			wantTotal:  1500,
 			vary: func(req *http.Request, i int) {
 				req.Host = "h" + strconv.Itoa(i)
 				req.URL.Path = "/p" + strconv.Itoa(i)
 			},
 		},
 		{
-			name: "hosts and paths of refused requests", status: http.StatusNotFound, wantSeries: 1, wantTotal: flood,
+			name: "hosts and paths of refused requests", status: http.StatusNotFound, flood: 1500, wantSeries: 1,
+			wantTotal: 1500,
 			vary: func(req *http.Request, i int) {
 				req.Host = "h" + strconv.Itoa(i)
 				req.URL.Path = "/p" + strconv.Itoa(i)
 			},
 		},
 		{
-			name: "more patterns than are kept", status: http.StatusOK, wantSeries: flood, wantTotal: flood,
+			name: "more patterns than are kept", status: http.StatusOK, flood: 1500, wantSeries: 1500, wantTotal: 1500,
 			pattern: func(i int) string { return "GET /r" + strconv.Itoa(i) + "/{id}" },
 			vary:    func(*http.Request, int) {},
 		},
@@ -344,10 +437,10 @@ func runCardinality(t *testing.T) {
 			t.Parallel()
 
 			reg := prometheus.NewRegistry()
-			mw, err := metrics.Handler(reg)
+			mw, err := metrics.Handler(reg, metrics.WithClock(stepClock()))
 			require.NoError(t, err)
 
-			for i := range flood {
+			for i := range tt.flood {
 				pattern := "/"
 				if tt.pattern != nil {
 					pattern = tt.pattern(i)
@@ -382,7 +475,7 @@ func runConcurrent(t *testing.T) {
 	)
 
 	reg := prometheus.NewRegistry()
-	mw, err := metrics.Handler(reg)
+	mw, err := metrics.Handler(reg, metrics.WithClock(atomicClock()))
 	require.NoError(t, err)
 
 	var wg sync.WaitGroup
@@ -468,7 +561,7 @@ func runServer(t *testing.T) {
 			t.Parallel()
 
 			reg := prometheus.NewRegistry()
-			mw, err := metrics.Handler(reg)
+			mw, err := metrics.Handler(reg, metrics.WithClock(stepClock()))
 			require.NoError(t, err)
 
 			// the hijacked connection and the aborted one end before the middleware counts: wait for the chain.
@@ -509,7 +602,7 @@ func runClientGone(t *testing.T) {
 	t.Helper()
 
 	reg := prometheus.NewRegistry()
-	mw, err := metrics.Handler(reg)
+	mw, err := metrics.Handler(reg, metrics.WithClock(stepClock()))
 	require.NoError(t, err)
 
 	gone := make(chan struct{})

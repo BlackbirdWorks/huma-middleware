@@ -52,7 +52,7 @@ func goldenScenario(t *testing.T, mw func(http.Handler) http.Handler, reg *prome
 		method, host, target string
 		body                 int
 	}{
-		{http.MethodGet, goldenHost, "/items/1", 0},
+		{http.MethodGet, goldenHost, item1, 0},
 		{http.MethodGet, goldenHost, "/items/2", 0},
 		{http.MethodGet, "other.example", "/items/3", 0},
 		{http.MethodPost, goldenHost, "/v1/records/abc/eval", 100},

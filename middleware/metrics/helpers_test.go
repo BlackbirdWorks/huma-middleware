@@ -3,6 +3,7 @@ package metrics_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"time"
 )
 
@@ -12,17 +13,28 @@ const (
 	other    = "other"
 	items42  = "/items/42"
 	abortURL = "/abort"
+	item1    = "/items/1"
 )
 
 // stepClock is a clock that moves one second each time it is read.
-func stepClock() func() time.Time {
+func stepClock() func() time.Time { return stepClockBy(time.Second) }
+
+// stepClockBy is a clock that moves by step each time it is read.
+func stepClockBy(step time.Duration) func() time.Time {
 	now := time.Unix(1_700_000_000, 0)
 
 	return func() time.Time {
-		now = now.Add(time.Second)
+		now = now.Add(step)
 
 		return now
 	}
+}
+
+// atomicClock is a clock for requests that come at once: it moves one second each time it is read, by an atomic add.
+func atomicClock() func() time.Time {
+	var ticks atomic.Int64
+
+	return func() time.Time { return time.Unix(1_700_000_000+ticks.Add(1), 0) }
 }
 
 // serve runs the request through the handler on a recorder.
