@@ -271,7 +271,12 @@ func TestValidator(t *testing.T) {
 				handler.ServeHTTP(rec, req)
 
 				want := answer{status: tt.wantStatus, body: tt.wantBody, etag: tt.wantETag, built: tt.wantBuilt}
-				got := answer{status: rec.Code, body: rec.Body.String(), etag: rec.Header().Get("ETag"), built: run.built}
+				got := answer{
+					status: rec.Code,
+					body:   rec.Body.String(),
+					etag:   rec.Header().Get("ETag"),
+					built:  run.built,
+				}
 
 				if tt.probe {
 					want.seen = tt.wantStatus // the context in front sees the status of the answer

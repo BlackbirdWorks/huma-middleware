@@ -284,7 +284,7 @@ func listed(list map[string]string, kind, key string, tf testFunc, why string, u
 	return nil
 }
 
-// serverCalls are the calls in file that start a test server or listen, as written (httptest.NewServer, net.Listen).
+// serverCalls are the calls in file that start a test server or listen, as written ([httptest.NewServer]).
 func serverCalls(file *ast.File) []string {
 	var out []string
 	ast.Inspect(file, func(n ast.Node) bool {

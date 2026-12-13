@@ -28,6 +28,8 @@ const (
 	tea      = "tea"
 	maxHost  = 64
 	hostMark = "{host}"
+
+	durationFamily = "request_duration_seconds"
 )
 
 // routed makes a handler that the mux would have routed with the pattern.
@@ -113,11 +115,11 @@ type outcome struct {
 type row struct {
 	registerer func() prometheus.Registerer
 	wire       *wireRequest
-	name       string
 	opts       []metrics.Option
 	requests   []request
-	want       outcome
+	name       string
 	fixture    string
+	want       outcome
 	workers    int
 	held       bool
 	twice      bool
@@ -225,13 +227,18 @@ func sizeRow(name string, write func(w http.ResponseWriter), declared int64, res
 	}
 }
 
-// sizeRows check what the histograms observe: the duration from the clock, the sizes of the response and of the request.
+// sizeRows check what the histograms observe: the duration from the clock, the sizes of the response and request.
 func sizeRows() []row {
 	const fixed = float64(len("/x") + len("POST") + len("HTTP/1.1") + len("example.com"))
 
 	return []row{
-		sizeRow("a declared length that would wrap around",
-			func(w http.ResponseWriter) { _, _ = w.Write([]byte("hello")) }, math.MaxInt64, 5, fixed+float64(math.MaxInt64)),
+		sizeRow(
+			"a declared length that would wrap around",
+			func(w http.ResponseWriter) { _, _ = w.Write([]byte("hello")) },
+			math.MaxInt64,
+			5,
+			fixed+float64(math.MaxInt64),
+		),
 		sizeRow("write", func(w http.ResponseWriter) { _, _ = w.Write([]byte("hello")) }, 0, 5, fixed+3),
 		sizeRow("write string", func(w http.ResponseWriter) { _, _ = io.WriteString(w, "hello!") }, 0, 6, fixed+3),
 		sizeRow("read from", func(w http.ResponseWriter) {
@@ -247,7 +254,7 @@ func registrationRows() []row {
 			name: "one collector conflicts and none stays registered", held: true,
 			want: outcome{
 				err:      "register prometheus collector: duplicate metrics collector registration attempted",
-				families: []string{"request_duration_seconds"}, retried: true,
+				families: []string{durationFamily}, retried: true,
 			},
 		},
 		{name: "fresh registry", want: outcome{built: true}},
@@ -283,10 +290,14 @@ func cardinalityRows() []row {
 		flood("100000 hosts, methods and paths of served requests",
 			request{status: http.StatusOK, times: 100_000, vary: varyHostPath}, maxHost+1, 100_000),
 		flood("100000 methods", request{
-			status: http.StatusOK, times: 100_000, vary: func(req *http.Request, i int) { req.Method = "M" + strconv.Itoa(i) },
+			status: http.StatusOK,
+			times:  100_000,
+			vary:   func(req *http.Request, i int) { req.Method = "M" + strconv.Itoa(i) },
 		}, 1, 100_000),
 		flood("100000 hosts that are not utf-8", request{
-			status: http.StatusOK, times: 100_000, vary: func(req *http.Request, i int) { req.Host = "\xff" + strconv.Itoa(i) },
+			status: http.StatusOK,
+			times:  100_000,
+			vary:   func(req *http.Request, i int) { req.Host = "\xff" + strconv.Itoa(i) },
 		}, maxHost+1, 100_000),
 		flood("hosts and paths of served requests",
 			request{status: http.StatusOK, times: 1500, vary: varyHostPath}, maxHost+1, 1500),
@@ -493,7 +504,7 @@ func holdHistogram(t *testing.T, reg *prometheus.Registry) *prometheus.Histogram
 
 	held := prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
-			Name:    "request_duration_seconds",
+			Name:    durationFamily,
 			Help:    "The HTTP request latencies in seconds.",
 			Buckets: prometheus.DefBuckets,
 		},
@@ -512,7 +523,7 @@ func familyNames(t *testing.T, reg *prometheus.Registry) []string {
 	families, err := reg.Gather()
 	require.NoError(t, err)
 
-	var names []string
+	names := make([]string, 0, len(families))
 	for _, f := range families {
 		names = append(names, f.GetName())
 	}
@@ -546,7 +557,7 @@ func gather(t *testing.T, reg *prometheus.Registry, want outcome, host string, g
 	if want.hist != nil {
 		var h hist
 
-		h.duration, h.count = promtest.Histogram(t, reg, "request_duration_seconds")
+		h.duration, h.count = promtest.Histogram(t, reg, durationFamily)
 		h.response, _ = promtest.Histogram(t, reg, "response_size_bytes")
 		h.request, _ = promtest.Histogram(t, reg, "request_size_bytes")
 		got.hist = &h

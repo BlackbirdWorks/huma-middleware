@@ -95,7 +95,6 @@ func TestStartWith(t *testing.T) {
 	type result struct {
 		scheme string
 		proto  string
-		logged bool
 	}
 
 	tests := []struct {
@@ -104,7 +103,11 @@ func TestStartWith(t *testing.T) {
 		want result
 	}{
 		{name: "plain http1", want: result{scheme: "http", proto: "HTTP/1.1"}},
-		{name: "http2 over tls", opts: httpserver.Options{HTTP2: true}, want: result{scheme: "https", proto: "HTTP/2.0"}},
+		{
+			name: "http2 over tls",
+			opts: httpserver.Options{HTTP2: true},
+			want: result{scheme: "https", proto: "HTTP/2.0"},
+		},
 		{
 			name: "errors go to the handler", opts: httpserver.Options{ErrorHandler: slog.DiscardHandler},
 			want: result{scheme: "http", proto: "HTTP/1.1"},
@@ -115,8 +118,8 @@ func TestStartWith(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			srv := httpserver.StartWith(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = io.WriteString(w, r.Proto)
+			srv := httpserver.StartWith(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
 			}), tt.opts)
 
 			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, http.NoBody)
@@ -125,12 +128,10 @@ func TestStartWith(t *testing.T) {
 			res, err := srv.Client().Do(req)
 			require.NoError(t, err)
 
-			body, err := io.ReadAll(res.Body)
-			require.NoError(t, err)
 			require.NoError(t, res.Body.Close())
 
 			scheme, _, _ := strings.Cut(srv.URL, "://")
-			assert.Equal(t, tt.want, result{scheme: scheme, proto: string(body)})
+			assert.Equal(t, tt.want, result{scheme: scheme, proto: res.Proto})
 		})
 	}
 }
@@ -143,7 +144,11 @@ func TestDial(t *testing.T) {
 		send string
 		want string
 	}{
-		{name: "request line as sent", send: "GET /a//b HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", want: "/a//b"},
+		{
+			name: "request line as sent",
+			send: "GET /a//b HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+			want: "/a//b",
+		},
 	}
 
 	for _, tt := range tests {

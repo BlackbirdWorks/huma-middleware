@@ -144,7 +144,7 @@ func durationBuckets(t *testing.T, reg *prometheus.Registry) int {
 	require.NoError(t, err)
 
 	for _, f := range families {
-		if f.GetName() == "request_duration_seconds" {
+		if f.GetName() == durationFamily {
 			return len(f.GetMetric()[0].GetHistogram().GetBucket())
 		}
 	}
@@ -168,7 +168,7 @@ func TestWithClock(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			sum, count := promtest.Histogram(t, serveOne(t, metrics.WithClock(tt.clock)), "request_duration_seconds")
+			sum, count := promtest.Histogram(t, serveOne(t, metrics.WithClock(tt.clock)), durationFamily)
 
 			assert.Equal(t, uint64(1), count)
 			assert.InDelta(t, tt.wantSum, sum, 0)

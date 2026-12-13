@@ -24,6 +24,8 @@ const (
 	whyTable    = "p_test.go: TestNew: not a table test: no range loop whose body calls t.Run"
 )
 
+const serverKey = "p_test.go:httptest.NewServer"
+
 const (
 	srcName    = "p.go"
 	testName   = "p_test.go"
@@ -312,25 +314,26 @@ func serverCases() []checkCase {
 		{
 			name:  "a file with a reason",
 			files: map[string]string{srcName: srcNew, testName: use("httptest.NewServer(nil)")},
-			rules: testrules.Rules{Servers: map[string]string{"p_test.go:httptest.NewServer": "an example has no testing.TB"}},
+			rules: testrules.Rules{Servers: map[string]string{serverKey: "an example has no testing.TB"}},
 		},
 		{
 			name:  "an entry without a reason",
 			files: map[string]string{srcName: srcNew, testName: use("httptest.NewServer(nil)")},
-			rules: testrules.Rules{Servers: map[string]string{"p_test.go:httptest.NewServer": " "}},
+			rules: testrules.Rules{Servers: map[string]string{serverKey: " "}},
 			want:  []string{"allow-list: p_test.go:httptest.NewServer: the server entry has no reason"},
 		},
 		{
 			name:  "an entry that matches nothing",
 			files: map[string]string{srcName: srcNew, testName: passTest},
-			rules: testrules.Rules{Servers: map[string]string{"p_test.go:httptest.NewServer": "left over"}},
+			rules: testrules.Rules{Servers: map[string]string{serverKey: "left over"}},
 			want:  []string{"allow-list: p_test.go:httptest.NewServer: the server entry matches nothing: remove it"},
 		},
 		{
 			name: "the testhelpers tree may start servers",
 			files: map[string]string{
-				srcName: srcNew, testName: passTest,
-				"testhelpers/h/h_test.go": "package h_test\n\nimport \"net\"\n\nfunc helper() { _, _ = net.Listen(\"tcp\", \"\") }\n",
+				srcName:                   srcNew,
+				testName:                  passTest,
+				"testhelpers/h/h_test.go": "package h_test\n\nimport \"net\"\n\nfunc helper() { _, _ = net.Listen(\"\", \"\") }\n",
 			},
 		},
 	}
