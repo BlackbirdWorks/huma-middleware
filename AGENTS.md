@@ -32,7 +32,7 @@ Reusable, router-agnostic middleware for [huma v2](https://github.com/danielgtay
   with `benchstat` on pinned cores (build the test binaries of the base and of the branch once and alternate them) and
   keep an optimisation only when it measures better than the noise. Pools only where the code proves that nothing can
   reference the object after it is given back, and nothing of one request can be seen by the next: an object handed to a
-  handler, a callback or the framework (response wrappers, views, guards, encoders behind them) is never pooled. A kept
+  handler, a callback or the framework (response wrappers, views, guards) is never pooled; encoders may be, only because the response wrapper severs every reference to one under a lock before it is given back. A kept
   pool says in a comment why nothing can hold the object, is cleared in full before it is given back, is given back
   only on the normal path (never after a panic), and has a parallel `-race` test and a leak test. What each middleware allocates on top of the handler is pinned by
   `AllocsPerRun` tests (they skip under the race detector, `task allocs` runs them).

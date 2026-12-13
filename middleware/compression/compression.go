@@ -48,8 +48,8 @@
 // sets one for a content type, which inherits what it leaves at the zero value.
 // The entry that matches a response is the most specific one: an exact type
 // ("application/json"), then a suffix ("+json", the longest), then a wildcard
-// ("text/*", the longest; "*/*" last), then the default. The encoder is made per
-// response, with the encoding and level of the entry.
+// ("text/*", the longest; "*/*" last), then the default. The encoder of a
+// response has the encoding and level of the entry.
 //
 // # What is compressed
 //
@@ -94,9 +94,9 @@
 // earlier. HEAD responses are not compressed (they have no body), so their
 // Content-Encoding differs from the matching GET.
 //
-// An encoder is made for each compressed response and never reused. A write error to the client is returned
-// to the handler by Write; the middleware has nobody to report a failure of
-// the final flush to.
+// Encoders are reused (they are large: a gzip, brotli or zstd encoder is 1 to 2 MB), only for the same encoding
+// and level and only after a clean finish; see encoderStore. A write error to the client is returned to the
+// handler by Write; the middleware has nobody to report a failure of the final flush to.
 package compression
 
 import (
@@ -106,6 +106,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -134,6 +135,7 @@ type patternSettings struct {
 }
 
 type compressor struct {
+	store     encoderStore
 	cfg       *config
 	def       *settings
 	exact     map[string]*settings
@@ -163,6 +165,11 @@ func overlay(base *settings, cfg Config) *settings {
 // New returns the compression middleware. It returns an error for an invalid
 // option; see the Err variables.
 func New(opts ...Option) (Middleware, error) {
+	return newMiddleware(nil, opts)
+}
+
+// newMiddleware is [New] with the store of encoders given; nil is the real one. Tests inject their own.
+func newMiddleware(store encoderStore, opts []Option) (Middleware, error) {
 	cfg, err := newConfig(opts)
 	if err != nil {
 		return nil, err
@@ -194,6 +201,10 @@ func New(opts ...Option) (Middleware, error) {
 	longestFirst := func(a, b patternSettings) int { return len(b.pattern) - len(a.pattern) }
 	slices.SortFunc(c.suffixes, longestFirst)
 	slices.SortFunc(c.wildcards, longestFirst)
+	c.store = store
+	if c.store == nil {
+		c.store = newPoolStore(c)
+	}
 
 	return c.handle, nil
 }
@@ -341,12 +352,15 @@ type response struct {
 	base
 
 	sink io.Writer
-	enc  encoder
+	// mu (below) guards the encoder and the state, so that a write by a handler that kept the response cannot
+	// reach the encoder while finish gives it back, nor after: see encoderStore.
+	enc encoder
 	// collect is collectAccept as a value, made once so that reading the header lines does not allocate.
 	collect         func(name, value string)
 	c               *compressor
 	bufp            *[]byte
 	set             *settings
+	coding          Encoding
 	contentEncoding string
 	contentLength   string
 	accept          string
@@ -355,6 +369,7 @@ type response struct {
 	cacheControl    string
 	etag            string
 	acceptLines     int
+	mu              sync.Mutex
 	status          int
 	state           state
 	statusSet       bool
@@ -480,15 +495,19 @@ func (r *response) StreamBody(fn func(io.Writer)) {
 
 		return
 	}
+	r.mu.Lock()
 	if r.state == undecided {
 		r.decide(max(r.resolve().minSize, 1))
 	}
 	r.streaming = true
+	r.mu.Unlock()
 	bs.StreamBody(func(sink io.Writer) {
+		r.mu.Lock()
 		r.sink = sink
 		if r.state == compressing {
 			r.enc.Reset(sink)
 		}
+		r.mu.Unlock()
 		fn(r)
 		r.finish()
 	})
@@ -507,8 +526,17 @@ func (r *response) SetWriteDeadline(t time.Time) error {
 // BodyWriter returns the writer the handler writes the body to.
 func (r *response) BodyWriter() io.Writer { return r }
 
-// Write decides, on the first call that can, whether to compress, and writes.
+// Write decides, on the first call that can, whether to compress, and writes. It holds the lock of the response:
+// finish waits for a write in progress, and a write after finish gets [io.ErrClosedPipe].
 func (r *response) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.write(p)
+}
+
+// write is Write with the lock held.
+func (r *response) write(p []byte) (int, error) {
 	switch r.state {
 	case compressing:
 		return r.enc.Write(p)
@@ -532,7 +560,7 @@ func (r *response) Write(p []byte) (int, error) {
 	}
 	r.decide(size)
 
-	return r.Write(p)
+	return r.write(p)
 }
 
 // resolve returns the settings for the response's content type, once.
@@ -573,6 +601,11 @@ func (r *response) knownSize() (int, bool) {
 // Flush flushes the body to the client, deciding first when still undecided:
 // a flush means a stream, which is compressed without waiting for more data.
 func (r *response) Flush() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state == finished {
+		return
+	}
 	if r.state == undecided {
 		r.decide(max(r.resolve().minSize, 1))
 	}
@@ -608,12 +641,13 @@ func (r *response) decide(size int) {
 	}
 	r.state = passthrough
 	if compress {
-		r.enc = newEncoder(enc, r.set.levels.of(enc), r.sink)
+		r.coding = enc
+		r.enc = r.c.store.get(r.key(), r.sink)
 		r.state = compressing
 	}
 	if r.bufp != nil {
 		// Errors reach the handler on its next Write to the same writer.
-		_, _ = r.Write(*r.bufp)
+		_, _ = r.write(*r.bufp)
 		r.releaseBuffer()
 	}
 }
@@ -645,24 +679,43 @@ func (r *response) plan(size int) (Encoding, bool, bool) {
 	return enc, ok, true
 }
 
+// key is what the encoder of the response was made for.
+func (r *response) key() poolKey { return poolKey{r.coding, r.set.levels.of(r.coding)} }
+
 // releaseBuffer drops the buffer of the response.
 func (r *response) releaseBuffer() { r.bufp = nil }
 
-// finish ends the response: it decides on what was buffered and closes the encoder.
+// finish ends the response: it decides on what was buffered, closes the encoder and gives it back to the store when
+// nothing went wrong. It takes the lock, so it waits for a write in progress; once it has the lock the response is
+// finished and the response holds no reference to the encoder any more.
 func (r *response) finish() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state == finished {
+		return
+	}
 	if r.state == undecided {
 		r.decide(r.buffered())
 	}
 	if r.state == compressing {
-		_ = r.enc.Close()
+		e := r.enc
 		r.enc = nil
+		r.state = finished
+		// The three libraries keep the first error they meet, so Close reports a failed write or flush, a hijacked
+		// connection and its own failure: an encoder that failed is dropped, not given back.
+		if err := e.Close(); err == nil {
+			e.Reset(io.Discard) // no reference to the response writer, no state of this stream
+			r.c.store.put(r.key(), e)
+		}
 	}
 	r.state = finished
 }
 
-// abort is finish for a handler that panicked: nothing more is written, and the
-// encoder and the buffer are dropped.
+// abort is finish for a handler that panicked: nothing more is written, and the encoder and the buffer are dropped,
+// never given back.
 func (r *response) abort() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.enc = nil
 	r.releaseBuffer()
 	r.state = finished

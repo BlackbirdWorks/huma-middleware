@@ -463,8 +463,8 @@ Configuration is one fallback `Config` (`WithDefault`) plus optional per-content
 `Config` has `Preference` (order), `Levels` (`compression.Levels{Gzip, Brotli, Zstd}`, each a pointer written with `new(n)`, so that level 0 is selectable: gzip -2 to 9, brotli 0 to 11, zstd 1 to 22; nil keeps the default), `MinSize`
 (1024 by default) and `Disabled`; a content type's config inherits what it leaves at the zero value. The entry for a
 response is the most specific match: exact (`application/json`), then suffix (`+json`, the longest), then wildcard
-(`text/*`, the longest; `*/*` last), then the default. An entry also makes its type compressible. The encoder is made for each
-compressed response, with the encoding and level of the entry. Invalid configuration is an error from `New`.
+(`text/*`, the longest; `*/*` last), then the default. An entry also makes its type compressible. Encoders (1 to 2 MB each) are reused
+through a store keyed by encoding and level: see "Encoder reuse" below. Invalid configuration is an error from `New`.
 
 Other options: `WithContentTypes(patterns...)` (the allow-list, replacing the default one), `WithSkipPathPrefixes`,
 `WithSkipPathPatterns`, `WithOnlyPathPrefixes`, `WithSkipOperations`, `WithSkip(fn)`. Images other than SVG, video, audio,
@@ -485,6 +485,16 @@ Adapters that stream through a callback (Fiber) are supported: the decision and 
 Limits: a `huma.Context` cannot read response headers, so only headers set through the context handed down are seen,
 not those set earlier by an outer middleware. HEAD responses are not compressed, so their `Content-Encoding` differs
 from the GET.
+
+**Encoder reuse.** A gzip, brotli or zstd encoder is 1 to 2 MB, so building one for each response made a compressed
+response 4 to 11 times slower. Encoders are reused, only for the same encoding and level, and only where nothing can
+reach one after it is given back: no handler, callback or framework object ever holds an encoder, only the response
+wrapper does, and the wrapper takes a lock for every write, flush and for the end of the request. When the request
+ends, the middleware closes the encoder, drops the wrapper's reference to it and only then gives it back, reset so it
+holds neither the connection nor a byte of the stream; a handler that kept the writer and writes later gets
+`io.ErrClosedPipe`, and a write in progress at that moment finishes first. After a panic, a write error, a hijacked
+connection or a failed close the encoder is dropped, not given back. The tests inject the store, hand the same encoder to two
+responses and compare the second, byte for byte, with the output of a new encoder.
 
 ## cleanpath
 
@@ -674,14 +684,17 @@ How to read it, per middleware (allocations on top of `bare`):
 - `recovery` adds 1 when nothing panics: the guard handed to the handler.
 - `compression` adds 0 when the request is skipped, 2 when the response is not compressible (the response wrapper and
   its header callback), 3 when the client accepts nothing (and `Vary` is added), 5 for a body below the minimum size
-  (the buffer too) and 29 for a gzip response (the encoder of the library is made for each response and never reused).
+  (the buffer too) and 4 for a compressed response (the wrapper and its callback, `Vary` and `Content-Encoding`; the
+  encoder comes from the store of free encoders, so a compressed response costs about 27 µs and 10 kB, not the 1 to
+  2 MB of a new encoder).
 - `cleanpath` adds 0 on a clean path, including an encoded one, and 2 on a rewrite (the request copy and the new path).
 - `tracing` adds 0 when disabled or filtered. An enabled middleware adds 38 in all: 10 of its own, which its
   design needs (the view of the request with its header maps, the context value, the request copy handed to otelhttp and huma's two context wrappers), and the rest
   `otelhttp`'s.
 
-Nothing that a handler, a callback or the framework can hold is pooled: the response wrapper, the guard, the view and
-the encoder are made for each request, and `-race` tests run requests in parallel (the compression one also keeps a writer after the request).
+Nothing that a handler, a callback or the framework can hold is pooled: the response wrapper, the guard and the view
+are made for each request. The one pool kept is the compression encoder, which no handler can reach (see "Encoder
+reuse" under `compression`); `-race` tests run requests in parallel and keep writers after the request.
 The allocation pins skip under the race detector and run in `task allocs`
 (also in CI).
 
