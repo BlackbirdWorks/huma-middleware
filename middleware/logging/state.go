@@ -19,8 +19,9 @@ import (
 // so no value wrapper is allocated), the lazy log handler and the late attributes. The request logger is built the
 // first time it is asked for. It is the [reqlog.Source] of the access log.
 type state struct {
-	wrap wrapper
 	context.Context
+
+	wrap        wrapper
 	built       slog.Logger
 	logger      *slog.Logger
 	handler     lazyHandler
