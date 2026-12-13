@@ -85,7 +85,7 @@ func requestIDs(cfg *config, r *http.Request, w http.ResponseWriter) (string, st
 		return "", ""
 	}
 	if v := r.Header[cfg.idKey]; len(v) > 0 && v[0] != "" {
-		return v[0], ""
+		return reqlog.ClientID(v[0]), ""
 	}
 	respID := w.Header().Get(cfg.idKey)
 	if respID == "" && cfg.idGen != nil {

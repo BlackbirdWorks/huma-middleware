@@ -30,6 +30,8 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/blackbirdworks/huma-middleware/internal/reqlog"
 )
 
 // Middleware is the huma middleware signature.
@@ -46,7 +48,7 @@ func New(opts ...Option) Middleware {
 		}
 		var reqID string
 		if cfg.requestID != "" {
-			reqID = hctx.Header(cfg.idKey)
+			reqID = reqlog.ClientID(hctx.Header(cfg.idKey))
 		}
 		parent := hctx.Context()
 		st := newState(parent, cfg, cfg.root(), hctx.Method(), route, opID, reqID, trace.SpanContextFromContext(parent))
@@ -73,7 +75,7 @@ func Handler(next http.Handler, opts ...Option) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var reqID string
 		if v := r.Header[cfg.idKey]; cfg.requestID != "" && len(v) > 0 {
-			reqID = v[0]
+			reqID = reqlog.ClientID(v[0])
 		}
 		st := newState(r.Context(), cfg, cfg.root(), r.Method, "", "", reqID, trace.SpanContextFromContext(r.Context()))
 		for _, fn := range cfg.reqEnrich {

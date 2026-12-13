@@ -7,6 +7,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"unicode/utf8"
 
 	"github.com/blackbirdworks/huma-middleware/internal/respwriter"
 	"github.com/blackbirdworks/huma-middleware/internal/startwriter"
@@ -51,4 +52,24 @@ func WrapStart(ctx context.Context, w http.ResponseWriter) (http.ResponseWriter,
 	s := &startwriter.Slot{}
 
 	return s.Wrap(w), s
+}
+
+// MaxIDLen is the most bytes of a request ID that the client sent which the logs keep. A request ID is a correlation
+// handle (a UUID is 36 bytes, an AWS trace header about 80); the client chooses it, so without a bound one request
+// could put kilobytes into every record that carries it.
+const MaxIDLen = 256
+
+// ClientID returns the request ID the client sent as the logs keep it: cut to [MaxIDLen] bytes at a character
+// boundary. A shorter ID is returned as it is, without a copy. The record handlers escape control characters and
+// invalid UTF-8, so only the length needs a bound here.
+func ClientID(id string) string {
+	if len(id) <= MaxIDLen {
+		return id
+	}
+	n := MaxIDLen
+	for n > 0 && !utf8.RuneStart(id[n]) {
+		n--
+	}
+
+	return id[:n]
 }

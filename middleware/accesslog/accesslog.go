@@ -222,7 +222,7 @@ func (a *accessLog) serve(hctx huma.Context, next func(huma.Context)) {
 	cfg := a.cfg
 	var reqID string
 	if cfg.requestID != "" {
-		reqID = hctx.Header(cfg.idKey)
+		reqID = reqlog.ClientID(hctx.Header(cfg.idKey))
 	}
 	ctx := hctx.Context()
 	src, _ := ctx.Value(reqlog.Key{}).(reqlog.Source)

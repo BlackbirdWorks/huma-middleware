@@ -125,5 +125,15 @@ func FuzzNegotiate(f *testing.F) {
 		// Zero on every coding first (the first occurrence wins) always disables.
 		_, disabled := compression.Negotiate("zstd;q=0, br;q=0, gzip;q=0, *;q=0, "+header, prefs)
 		assert.False(t, disabled)
+		// The first mention of a coding wins, so a header put in front decides whatever follows it.
+		first, _ := compression.Negotiate("zstd;q=0, br;q=0, gzip;q=1, "+header, prefs)
+		assert.Equal(t, compression.Gzip, first)
+		best, _ := compression.Negotiate("zstd;q=0.3, br;q=0.7, gzip;q=0.5, "+header, prefs)
+		assert.Equal(t, compression.Brotli, best)
+		if ok {
+			// A coding the header refuses is never the answer.
+			refused, _ := compression.Negotiate(string(got)+";q=0, "+header, prefs)
+			assert.NotEqual(t, got, refused)
+		}
 	})
 }
