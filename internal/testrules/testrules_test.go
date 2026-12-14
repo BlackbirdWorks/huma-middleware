@@ -1,8 +1,11 @@
 package testrules_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -22,6 +25,11 @@ const (
 	whyParallel = "p_test.go: TestNew: does not call t.Parallel() and is not listed as serial"
 	whyTable    = "p_test.go: TestNew: not a table test: no range loop whose body calls t.Run"
 )
+
+// renamedHelper is a file of the testhelpers tree with a renamed import: allowed there.
+const renamedHelper = "package h_test\n\nimport ht \"net/http/httptest\"\n\nfunc helper() { _ = ht.NewRecorder() }\n"
+
+const serverKey = "p_test.go:httptest.NewServer"
 
 const (
 	srcName    = "p.go"
@@ -54,19 +62,25 @@ func repoRules() testrules.Rules {
 		"middleware:TestCombined":   "cross-package: every middleware in one chain",
 		"middleware:TestNewContext": "cross-package: every middleware on a context made by logging.NewContext",
 		"middleware:TestAborts":     "cross-package: panic after hijack and a client that goes away, access log and recovery",
-		"middleware:TestChainEquiv": "cross-package: the relay chain, every record, span and metric as before",
+		"middleware:TestChainEquiv": "cross-package: the full server chain, every record, span and metric as before",
 		"middleware:TestSlots":      "cross-package: the slots of the request state of logging, one user each",
 		"middleware:TestReadme":     "cross-package: the README snippets mirror the compiled examples",
 	}
-	for _, pkg := range []string{"accesslog", "cleanpath", "compression", "logging", "recovery", "tracing"} {
+	all := []string{"accesslog", "cleanpath", "compression", "etag", "logging", "metrics", "recovery", "tracing"}
+	for _, pkg := range all {
 		names["middleware/"+pkg+":TestAllocs"] = reasonTotal
 	}
 	serial["middleware/cleanpath/cleanpath_test.go:TestAllocs"] = reasonAllocs
-	for _, pkg := range []string{"accesslog", "compression", "logging", "recovery", "tracing"} {
+	for _, pkg := range []string{"accesslog", "compression", "etag", "logging", "metrics", "recovery", "tracing"} {
 		serial["middleware/"+pkg+"/allocs_test.go:TestAllocs"] = reasonAllocs
 	}
 
-	return testrules.Rules{Serial: serial, Names: names}
+	servers := map[string]string{
+		"middleware/recovery/example_test.go:httptest.NewServer": "an Example has no testing.TB for the helper; it shows " +
+			"the hijack on a real connection",
+	}
+
+	return testrules.Rules{Serial: serial, Names: names, Servers: servers}
 }
 
 type checkCase struct {
@@ -181,6 +195,13 @@ func symbolCases() []checkCase {
 			},
 		},
 		{
+			name: "test support needs no test per exported function",
+			files: map[string]string{
+				srcName: srcNew, testName: passTest,
+				"testhelpers/h/h.go": "package h\n\nfunc Start() {}\n",
+			},
+		},
+		{
 			name:  "an allow-list entry that matches nothing",
 			files: map[string]string{srcName: srcNew, testName: passTest},
 			rules: testrules.Rules{Untested: map[string]string{".:Gone": "left over"}},
@@ -229,7 +250,7 @@ func shapeCases() []checkCase {
 			},
 		},
 		{
-			name: "Run and Parallel on something else than the test parameter",
+			name: "run and parallel on something else than the test parameter",
 			files: map[string]string{
 				srcName:  srcNew,
 				testName: srcOtherT,
@@ -257,11 +278,211 @@ func shapeCases() []checkCase {
 	}
 }
 
+// withImport is a test file that imports testing and imp, and has the passing table test and a helper with body.
+func withImport(imp, body string) string {
+	return "package p_test\n\nimport (\n\t\"testing\"\n\t" + imp + "\n)\n\n" +
+		strings.TrimPrefix(passTest, testHead) + "\nfunc helper() {\n\t" + body + "\n}\n"
+}
+
+// importCases are the cases of the rule that a guarded package is imported under its own name.
+func importCases() []checkCase {
+	const (
+		httptestPath = "net/http/httptest"
+		serverCall   = "_ = httptest.NewServer(nil)"
+		whyHow       = ": imported %s: import it as %s, so that the rule against test servers can see its calls"
+	)
+
+	why := func(path, how, name string) string {
+		return "p_test.go: import " + path + fmt.Sprintf(whyHow, how, name)
+	}
+
+	return []checkCase{
+		{
+			name: "alias of httptest",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport("ht \""+httptestPath+"\"", "_ = ht.NewServer(nil)"),
+			},
+			want: []string{why(httptestPath, "under the name ht", "httptest")},
+		},
+		{
+			name: "dot import of httptest",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport(". \""+httptestPath+"\"", "_ = NewServer(nil)"),
+			},
+			want: []string{why(httptestPath, "with a dot", "httptest")},
+		},
+		{
+			name: "alias of net",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport("nn \"net\"", "_, _ = nn.Listen(\"tcp\", \"\")"),
+			},
+			want: []string{why("net", "under the name nn", "net")},
+		},
+		{
+			name: "dot import of net",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport(". \"net\"", "_, _ = Listen(\"tcp\", \"\")"),
+			},
+			want: []string{why("net", "with a dot", "net")},
+		},
+		{
+			name: "blank import",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport("_ \""+httptestPath+"\"", "_ = 0"),
+			},
+		},
+		{
+			name: "the package name as the alias",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport("httptest \""+httptestPath+"\"", "_ = httptest.NewRecorder()"),
+			},
+		},
+		{
+			name: "plain import and a server call",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport("\""+httptestPath+"\"", serverCall),
+			},
+			want: []string{
+				"p_test.go: httptest.NewServer: starts a server or listens itself: use testhelpers/httpserver",
+			},
+		},
+		{
+			name: "plain import and no server call",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport("\""+httptestPath+"\"", "_ = httptest.NewRecorder()"),
+			},
+		},
+		{
+			name: "the testhelpers tree may rename the import",
+			files: map[string]string{
+				srcName:                   srcNew,
+				testName:                  passTest,
+				"testhelpers/h/h_test.go": renamedHelper,
+			},
+		},
+	}
+}
+
+// spelledImportCases are the cases of imports whose path is a Go string literal that is not the plain quoted path.
+func spelledImportCases() []checkCase {
+	const (
+		httptestPath = "net/http/httptest"
+		serverCall   = "_ = httptest.NewServer(nil)"
+		why          = "p_test.go: import " + httptestPath + ": imported under the name ht: import it as httptest, " +
+			"so that the rule against test servers can see its calls"
+	)
+
+	return []checkCase{
+		{
+			name: "alias of an escaped httptest path",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport(`ht "\x6eet/http/httptest"`, "_ = ht.NewServer(nil)"),
+			},
+			want: []string{why},
+		},
+		{
+			name: "alias of a raw string httptest path",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport("ht `"+httptestPath+"`", "_ = ht.NewServer(nil)"),
+			},
+			want: []string{why},
+		},
+		{
+			name: "plain escaped import and a server call",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport(`"\x6eet/http/httptest"`, serverCall),
+			},
+			want: []string{
+				"p_test.go: httptest.NewServer: starts a server or listens itself: use testhelpers/httpserver",
+			},
+		},
+	}
+}
+
+// serverCases are the cases of the rule that test servers live in testhelpers.
+func serverCases() []checkCase {
+	const why = ": starts a server or listens itself: use testhelpers/httpserver"
+
+	use := func(call string) string {
+		return passTest + "\nfunc helper() {\n\t_ = " + call + "\n}\n"
+	}
+
+	return []checkCase{
+		{
+			name:  "new server",
+			files: map[string]string{srcName: srcNew, testName: use("httptest.NewServer(nil)")},
+			want:  []string{"p_test.go: httptest.NewServer" + why},
+		},
+		{
+			name:  "new unstarted server",
+			files: map[string]string{srcName: srcNew, testName: use("httptest.NewUnstartedServer(nil)")},
+			want:  []string{"p_test.go: httptest.NewUnstartedServer" + why},
+		},
+		{
+			name:  "new tls server",
+			files: map[string]string{srcName: srcNew, testName: use("httptest.NewTLSServer(nil)")},
+			want:  []string{"p_test.go: httptest.NewTLSServer" + why},
+		},
+		{
+			name:  "listen",
+			files: map[string]string{srcName: srcNew, testName: use("net.Listen(\"tcp\", \"\")")},
+			want:  []string{"p_test.go: net.Listen" + why},
+		},
+		{
+			name:  "listen tcp",
+			files: map[string]string{srcName: srcNew, testName: use("net.ListenTCP(\"tcp\", nil)")},
+			want:  []string{"p_test.go: net.ListenTCP" + why},
+		},
+		{
+			name:  "a method of that name and a recorder are no server",
+			files: map[string]string{srcName: srcNew, testName: use("srv.Listen() + httptest.NewRecorder()")},
+		},
+		{
+			name:  "a file with a reason",
+			files: map[string]string{srcName: srcNew, testName: use("httptest.NewServer(nil)")},
+			rules: testrules.Rules{Servers: map[string]string{serverKey: "an example has no testing.TB"}},
+		},
+		{
+			name:  "an entry without a reason",
+			files: map[string]string{srcName: srcNew, testName: use("httptest.NewServer(nil)")},
+			rules: testrules.Rules{Servers: map[string]string{serverKey: " "}},
+			want:  []string{"allow-list: p_test.go:httptest.NewServer: the server entry has no reason"},
+		},
+		{
+			name:  "an entry that matches nothing",
+			files: map[string]string{srcName: srcNew, testName: passTest},
+			rules: testrules.Rules{Servers: map[string]string{serverKey: "left over"}},
+			want:  []string{"allow-list: p_test.go:httptest.NewServer: the server entry matches nothing: remove it"},
+		},
+		{
+			name: "the testhelpers tree may start servers",
+			files: map[string]string{
+				srcName:                   srcNew,
+				testName:                  passTest,
+				"testhelpers/h/h_test.go": "package h_test\n\nimport \"net\"\n\nfunc helper() { _, _ = net.Listen(\"\", \"\") }\n",
+			},
+		},
+	}
+}
+
 // TestCheck covers the checker on small packages, and on this repository.
 func TestCheck(t *testing.T) {
 	t.Parallel()
 
-	tests := append(append(styleCases(), symbolCases()...), shapeCases()...)
+	tests := slices.Concat(
+		styleCases(), symbolCases(), shapeCases(), serverCases(), importCases(), spelledImportCases(),
+	)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

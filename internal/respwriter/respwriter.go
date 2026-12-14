@@ -51,11 +51,14 @@ type writer struct {
 }
 
 func (w *writer) WriteHeader(code int) {
+	// the status is noted once the writer behind took it: net/http panics for a code outside 100 to 999, and a status
+	// that was never sent is none the client saw
+	w.ResponseWriter.WriteHeader(code)
+
 	// Informational statuses (103 Early Hints) are not the final one.
 	if w.status == 0 && !startwriter.Interim(code) {
 		w.status = code
 	}
-	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *writer) Write(p []byte) (int, error) {
@@ -63,6 +66,18 @@ func (w *writer) Write(p []byte) (int, error) {
 		w.status = http.StatusOK
 	}
 	n, err := w.ResponseWriter.Write(p)
+	w.n += int64(n)
+
+	return n, err //nolint:wrapcheck // transparent pass-through of the response writer error
+}
+
+// WriteString sends a string body without copying it when the writer behind takes one (net/http does), so that
+// [io.WriteString] of a constant answer allocates nothing.
+func (w *writer) WriteString(s string) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := io.WriteString(w.ResponseWriter, s)
 	w.n += int64(n)
 
 	return n, err //nolint:wrapcheck // transparent pass-through of the response writer error

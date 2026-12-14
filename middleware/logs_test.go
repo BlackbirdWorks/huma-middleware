@@ -1,13 +1,10 @@
 package middleware_test
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"testing"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -17,6 +14,7 @@ import (
 
 	"github.com/blackbirdworks/huma-middleware/middleware/accesslog"
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/logcapture"
 )
 
 const (
@@ -59,7 +57,7 @@ func TestLogs(t *testing.T) {
 			for name, mk := range adapterBuilders() {
 				t.Run(name, func(t *testing.T) {
 					t.Parallel()
-					buf := &lockedBuffer{}
+					buf := &logcapture.Buffer{}
 					logger := slog.New(slog.NewJSONHandler(buf, nil))
 					router, api := mk()
 					mws := map[string]func(huma.Context, func(huma.Context)){
@@ -91,7 +89,7 @@ func TestLogs(t *testing.T) {
 					req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/u", http.NoBody)
 					router.ServeHTTP(httptest.NewRecorder(), req)
 
-					lines := buf.lines(t)
+					lines := buf.Lines(t)
 					access := findMsg(lines, "request")
 					handler := findMsg(lines, "handler")
 					if len(tt.order) == 1 && tt.order[0] == nameLogging {
@@ -115,36 +113,6 @@ func TestLogs(t *testing.T) {
 			}
 		})
 	}
-}
-
-// lockedBuffer is a buffer the log handler writes to from the request goroutine and the test reads afterwards.
-type lockedBuffer struct {
-	buf bytes.Buffer
-	mu  sync.Mutex
-}
-
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	return b.buf.Write(p)
-}
-
-func (b *lockedBuffer) lines(t *testing.T) []map[string]any {
-	t.Helper()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	var out []map[string]any
-	for l := range bytes.SplitSeq(bytes.TrimSpace(b.buf.Bytes()), []byte("\n")) {
-		if len(l) == 0 {
-			continue
-		}
-		m := map[string]any{}
-		require.NoError(t, json.Unmarshal(l, &m))
-		out = append(out, m)
-	}
-
-	return out
 }
 
 func findMsg(lines []map[string]any, msg string) map[string]any {

@@ -1,7 +1,6 @@
 package recovery_test
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -37,6 +36,8 @@ import (
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/writers"
 )
 
 const (
@@ -188,6 +189,19 @@ func (s *statusRecorder) WriteHeader(code int) {
 	s.ResponseRecorder.WriteHeader(code)
 }
 
+// statusHijacker is a hijackable writer that keeps the last status written to it, so that a status written after a
+// hijack is seen.
+type statusHijacker struct {
+	*writers.Hijacker
+
+	last int
+}
+
+func (s *statusHijacker) WriteHeader(code int) {
+	s.last = code
+	s.Hijacker.WriteHeader(code)
+}
+
 func get2(h http.Handler, w http.ResponseWriter) (http.ResponseWriter, any) {
 	var panicValue any
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody)
@@ -198,13 +212,6 @@ func get2(h http.Handler, w http.ResponseWriter) (http.ResponseWriter, any) {
 
 	return w, panicValue
 }
-
-// hijackRecorder is a response writer that can be hijacked.
-type hijackRecorder struct {
-	*statusRecorder
-}
-
-func (hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) { return nil, nil, nil }
 
 // TestNew covers the middleware: recovered responses, options, skips, tracing, streams and the guards.
 func TestNew(t *testing.T) {
@@ -819,9 +826,12 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 			logger, _ := newLogger()
 			h := recovery.Handler(recovery.WithLogger(logger))(tt.next)
 			rec := &statusRecorder{ResponseRecorder: httptest.NewRecorder()}
+			hj := &statusHijacker{Hijacker: &writers.Hijacker{ResponseRecorder: rec.ResponseRecorder}}
 			var w http.ResponseWriter = rec
+			last := func() int { return rec.last }
 			if tt.hijackable {
-				w = hijackRecorder{rec}
+				w = hj
+				last = func() int { return hj.last }
 			}
 			_, p := get2(h, w)
 			if tt.wantAbort {
@@ -829,7 +839,7 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 			} else {
 				require.Nil(t, p)
 			}
-			assert.Equal(t, tt.wantStatus, rec.last)
+			assert.Equal(t, tt.wantStatus, last())
 		})
 	}
 }
@@ -1042,15 +1052,9 @@ func runHandlerAbortOnARealServer(t *testing.T) {
 				records <- *r
 			})
 			var serverLog syncBuffer
-			srv := httptest.NewUnstartedServer(abortChain(t, tt.huma, tt.early, logger, emit))
-			srv.Config.ErrorLog = slog.NewLogLogger(slog.NewTextHandler(&serverLog, nil), slog.LevelError)
-			srv.EnableHTTP2 = tt.http2
-			if tt.http2 {
-				srv.StartTLS()
-			} else {
-				srv.Start()
-			}
-			defer srv.Close()
+			srv := httpserver.StartWith(t, abortChain(t, tt.huma, tt.early, logger, emit), httpserver.Options{
+				ErrorHandler: slog.NewTextHandler(&serverLog, nil), HTTP2: tt.http2,
+			})
 
 			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/x", http.NoBody)
 			require.NoError(t, err)
@@ -1182,19 +1186,14 @@ func (q hijackRequest) onARealServer(t *testing.T, plain bool) hijackResult {
 		h = q.humaChain(t, emit, logger)
 	}
 	var serverLog syncBuffer
-	srv := httptest.NewUnstartedServer(h)
-	srv.Config.ErrorLog = slog.NewLogLogger(slog.NewTextHandler(&serverLog, nil), slog.LevelError)
-	srv.Start()
-	defer srv.Close()
+	srv := httpserver.StartWith(t, h, httpserver.Options{ErrorHandler: slog.NewTextHandler(&serverLog, nil)})
 
-	client, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
-	require.NoError(t, err)
-	defer func() { _ = client.Close() }()
+	client := httpserver.Dial(t, srv)
 	req := "GET /x HTTP/1.1\r\nHost: x\r\n"
 	if q.compress {
 		req += "Accept-Encoding: gzip\r\n"
 	}
-	_, err = client.Write([]byte(req + "\r\n"))
+	_, err := client.Write([]byte(req + "\r\n"))
 	require.NoError(t, err)
 	require.NoError(t, client.SetReadDeadline(time.Now().Add(readDeadline)))
 	read, readErr := io.ReadAll(client)

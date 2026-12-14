@@ -116,11 +116,10 @@ func TestAddAttrs(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name    string
-		inReq   bool
-		wantKey bool
+		name  string
+		inReq bool
 	}{
-		{name: "in a request", inReq: true, wantKey: true},
+		{name: "in a request", inReq: true},
 		{name: "outside a request"},
 	}
 	for _, tt := range tests {

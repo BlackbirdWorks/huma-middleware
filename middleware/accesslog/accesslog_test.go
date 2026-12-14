@@ -28,6 +28,7 @@ import (
 
 	"github.com/blackbirdworks/huma-middleware/internal/reqlog"
 	"github.com/blackbirdworks/huma-middleware/middleware/accesslog"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
 )
 
 const (
@@ -291,22 +292,17 @@ func runFlushErrorsAreReported(t *testing.T) {
 	t.Helper()
 
 	tests := []struct {
-		wantErr   error
-		body      func() io.Writer
-		name      string
-		wantFlush bool
+		wantErr error
+		body    func() io.Writer
+		name    string
 	}{
-		{name: "a flushing response writer", body: func() io.Writer { return httptest.NewRecorder() }, wantFlush: true},
+		{name: "a flushing response writer", body: func() io.Writer { return httptest.NewRecorder() }},
 		{
 			name:    "a response writer that cannot flush",
 			body:    func() io.Writer { return &responseOnly{header: http.Header{}} },
 			wantErr: http.ErrNotSupported,
 		},
-		{
-			name:      "a flusher that is not a response writer",
-			body:      func() io.Writer { return &flushOnly{} },
-			wantFlush: true,
-		},
+		{name: "a flusher that is not a response writer", body: func() io.Writer { return &flushOnly{} }},
 		{name: "a writer that cannot flush", body: func() io.Writer { return &plainWriter{} }},
 	}
 	for _, tt := range tests {
@@ -338,7 +334,6 @@ func runStreamBodyHook(t *testing.T) {
 
 	tests := []struct {
 		name      string
-		wantBody  string
 		wantSize  int
 		streaming bool
 	}{
@@ -1072,7 +1067,7 @@ func runHandlerReadFrom(t *testing.T) {
 				n, err := tt.serve(w)
 				done <- result{n: n, err: err}
 			}))
-			srv := httptest.NewServer(h)
+			srv := httpserver.Start(t, h)
 			req, err := http.NewRequestWithContext(context.Background(), tt.method, srv.URL, http.NoBody)
 			require.NoError(t, err)
 			res, err := srv.Client().Do(req)

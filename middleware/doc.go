@@ -9,6 +9,8 @@
 //   - logging: a request-scoped log/slog logger and an access log.
 //   - recovery: recovers panics, logs them, marks the span and answers 500.
 //   - compression: zstd, brotli and gzip response compression.
+//   - metrics: Prometheus request metrics, a net/http middleware (it imports the Prometheus client).
+//   - etag: entity tags, If-None-Match comparison and a huma validator middleware.
 //
 // Tracing, logging, recovery and compression are huma middleware, written
 // against the huma.Context interface only. Register them with api.UseMiddleware

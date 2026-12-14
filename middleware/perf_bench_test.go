@@ -449,7 +449,7 @@ func BenchmarkPerfPlain(b *testing.B) {
 	req := httptest.NewRequestWithContext(
 		context.Background(),
 		http.MethodPost,
-		"/ofrep/v1/evaluate/flags/x",
+		"/v1/items/x",
 		http.NoBody,
 	)
 	req.Header.Set("User-Agent", "bench")

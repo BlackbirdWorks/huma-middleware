@@ -302,6 +302,13 @@ linters:
               desc: No router imports in non-test code.
             - pkg: github.com/gin-gonic/gin
               desc: No router imports in non-test code.
+        "testhelpers are for tests":
+          files:
+            - "!$test"
+            - "!**/testhelpers/**"
+          deny:
+            - pkg: github.com/blackbirdworks/huma-middleware/testhelpers
+              desc: testhelpers hold test servers, fakes and fixtures; only _test.go files (and testhelpers itself) import them.
         "logging has no OTel SDK":
           files:
             - "**/middleware/logging/**"
@@ -331,6 +338,25 @@ linters:
             - "**/middleware/tracing/**"
             - "!$test"
           deny:
+            - pkg: github.com/andybalholm/brotli
+              desc: dependency isolation.
+            - pkg: github.com/klauspost/compress
+              desc: dependency isolation.
+        "only metrics imports prometheus":
+          files:
+            - "!$test"
+            - "!**/middleware/metrics/**"
+            - "!**/testhelpers/**"
+          deny:
+            - pkg: github.com/prometheus
+              desc: dependency isolation, only the metrics package links the Prometheus client.
+        "metrics has no OTel and no compression":
+          files:
+            - "**/middleware/metrics/**"
+            - "!$test"
+          deny:
+            - pkg: go.opentelemetry.io
+              desc: dependency isolation.
             - pkg: github.com/andybalholm/brotli
               desc: dependency isolation.
             - pkg: github.com/klauspost/compress

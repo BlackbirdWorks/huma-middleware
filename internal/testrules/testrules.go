@@ -5,7 +5,12 @@
 //   - every Test function calls t.Parallel, unless it is allow-listed as serial (with the reason);
 //   - the name of a Test function is the exported symbol it tests (TestNew, TestWithMode, TestType_Method), apart
 //     from the allow-listed names, and from the unexported helpers that an internal test file may test;
-//   - every exported function and method has a Test function of that name.
+//   - every exported function and method has a Test function of that name (not in the testhelpers tree: test support
+//     is not API);
+//   - no test file outside testhelpers starts a server (httptest.NewServer, NewUnstartedServer, NewTLSServer) or
+//     listens (net.Listen and its variants): test servers live in testhelpers/httpserver;
+//   - no test file outside testhelpers imports net/http/httptest or net under another name or with a dot: the server
+//     rule reads the calls by the package name, so it refuses what it could not see through (a blank import is fine).
 package testrules
 
 import (
@@ -16,6 +21,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -33,6 +39,9 @@ type Rules struct {
 	// Untested lists the exported functions and methods without a Test function of their own, keyed "dir:Name" or
 	// "dir:Type_Method".
 	Untested map[string]string
+	// Servers lists the test files that start a server or listen themselves, keyed "dir/file_test.go:httptest.NewServer"
+	// (the call as written), with the reason.
+	Servers map[string]string
 }
 
 // Violation is a rule that is broken.
@@ -112,6 +121,8 @@ type pkg struct {
 	dir        string
 	tests      []testFunc
 	funcs      []string
+	servers    []testFunc
+	imports    []Violation
 	hasSource  bool
 }
 
@@ -121,6 +132,12 @@ func (p *pkg) add(file *ast.File, rel string, isTest bool) {
 		p.addSymbols(file)
 
 		return
+	}
+	if !isTestHelpers(p.dir) {
+		for _, call := range serverCalls(file) {
+			p.servers = append(p.servers, testFunc{file: rel, name: call})
+		}
+		p.imports = append(p.imports, renamedImports(file, rel)...)
 	}
 	internal := !strings.HasSuffix(file.Name.Name, "_test")
 	for _, decl := range file.Decls {
@@ -211,6 +228,16 @@ func (p *pkg) check(rules Rules, used map[string]bool) []Violation {
 			out = append(out, listed(rules.Names, "name", p.dir+":"+tf.name, tf, whyName, used)...)
 		}
 	}
+	out = append(out, p.imports...)
+	for _, sv := range p.servers {
+		out = append(out, listed(
+			rules.Servers, "server", sv.file+":"+sv.name, sv,
+			"starts a server or listens itself: use testhelpers/httpserver", used,
+		)...)
+	}
+	if isTestHelpers(p.dir) {
+		return out
+	}
 	seen := map[string]bool{}
 	for _, f := range p.funcs {
 		if seen[f] {
@@ -241,6 +268,13 @@ func (p *pkg) check(rules Rules, used map[string]bool) []Violation {
 	return out
 }
 
+// isTestHelpers reports whether dir is the testhelpers tree: its packages are test support, not API, so their exported
+// functions need no Test function of the same name (the helpers with logic carry tests of their own, which follow the
+// table rules like any other).
+func isTestHelpers(dir string) bool {
+	return dir == "testhelpers" || strings.HasPrefix(dir, "testhelpers/")
+}
+
 // listed is the violation why for tf, unless the allow-list has a reason for key; an entry without a reason is a
 // violation too.
 func listed(list map[string]string, kind, key string, tf testFunc, why string, used map[string]bool) []Violation {
@@ -256,6 +290,78 @@ func listed(list map[string]string, kind, key string, tf testFunc, why string, u
 	return nil
 }
 
+// serverCalls are the calls in file that start a test server or listen, as written ([httptest.NewServer]).
+func serverCalls(file *ast.File) []string {
+	var out []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		id, ok := sel.X.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		name := id.Name + "." + sel.Sel.Name
+		switch {
+		case id.Name == pkgHTTPTest && strings.HasPrefix(sel.Sel.Name, "New") && strings.HasSuffix(sel.Sel.Name, "Server"):
+			out = append(out, name)
+		case id.Name == pkgNet && strings.HasPrefix(sel.Sel.Name, "Listen"):
+			out = append(out, name)
+		}
+
+		return true
+	})
+
+	return out
+}
+
+const (
+	pkgHTTPTest = "httptest"
+	pkgNet      = "net"
+)
+
+// guardedName is the name of the package at path when the server rule looks for its calls, else "".
+func guardedName(path string) string {
+	switch path {
+	case "net/http/httptest":
+		return pkgHTTPTest
+	case pkgNet:
+		return pkgNet
+	}
+
+	return ""
+}
+
+// renamedImports are the imports of a guarded package under another name or with a dot: the server rule would not see
+// a call through them, so they are refused instead of resolved. A blank import has no call to see.
+func renamedImports(file *ast.File, rel string) []Violation {
+	var out []Violation
+	for _, imp := range file.Imports {
+		// the literal is a Go string: "\x6eet/http/httptest" is net/http/httptest
+		// (the parser rejected the file before this if the literal were not a valid string)
+		path, _ := strconv.Unquote(imp.Path.Value)
+		name := guardedName(path)
+		if name == "" || imp.Name == nil || imp.Name.Name == "_" || imp.Name.Name == name {
+			continue
+		}
+		how := "under the name " + imp.Name.Name
+		if imp.Name.Name == "." {
+			how = "with a dot"
+		}
+		out = append(out, Violation{
+			rel, "import " + path,
+			"imported " + how + ": import it as " + name + ", so that the rule against test servers can see its calls",
+		})
+	}
+
+	return out
+}
+
 func (p *pkg) validName(tf testFunc) bool {
 	sym := strings.TrimPrefix(tf.name, "Test")
 
@@ -265,7 +371,8 @@ func (p *pkg) validName(tf testFunc) bool {
 // unused reports allow-list entries that no longer match anything, so the lists cannot rot.
 func unused(rules Rules, used map[string]bool) []Violation {
 	var out []Violation
-	lists := map[string]map[string]string{"serial": rules.Serial, "name": rules.Names, "untested": rules.Untested}
+	lists := map[string]map[string]string{"serial": rules.Serial, "name": rules.Names, "untested": rules.Untested,
+		"server": rules.Servers}
 	for kind, list := range lists {
 		for key := range list {
 			if !used[kind+" "+key] {

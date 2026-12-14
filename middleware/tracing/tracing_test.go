@@ -37,6 +37,7 @@ import (
 
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
 )
 
 const (
@@ -766,11 +767,10 @@ func getAll(t *testing.T, h http.Handler, rangeHeader string) (int, []byte, erro
 	t.Helper()
 
 	done := make(chan struct{}, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httpserver.Start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() { done <- struct{}{} }()
 		h.ServeHTTP(w, r)
 	}))
-	defer srv.Close()
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/data", http.NoBody)
 	require.NoError(t, err)
 	if rangeHeader != "" {

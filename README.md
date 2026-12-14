@@ -11,6 +11,8 @@ own package, so an application links only the dependencies of the ones it uses.
 | `middleware/accesslog` | One access log record per request | huma middleware |
 | `middleware/recovery` | Recovers panics: logs them, marks the span, answers 500 | huma middleware |
 | `middleware/compression` | zstd, brotli and gzip response compression | huma middleware |
+| `middleware/metrics` | Prometheus request metrics: count, duration, request and response size, by route | `net/http` middleware |
+| `middleware/etag` | Entity tags and `If-None-Match` (weak comparison), and a validator for huma operations | helpers and huma middleware |
 
 The huma middlewares are written against the `huma.Context` interface only. They import no router adapter and behave
 the same under `humago`, `humachi`, `humagin` and the others (the tests run them under `humatest`, `humago` and
@@ -547,6 +549,168 @@ func ExampleClean() {
 	// /admin
 	// /a/b/c
 	// /
+}
+```
+
+## metrics
+
+`metrics.Handler(reg, opts...) (func(http.Handler) http.Handler, error)` counts and times the requests for Prometheus.
+It registers its collectors with the registerer you pass (never the default registry; a nil one is an error, and so is
+registering twice), so share the one middleware between your servers.
+
+<!-- example: metrics ExampleHandler -->
+```go
+func ExampleHandler() {
+	reg := prometheus.NewRegistry()
+
+	mw, err := metrics.Handler(reg, metrics.WithSubsystem("api"))
+	if err != nil {
+		panic(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+
+	// the mux sets the pattern of the request: mw wraps it, so it sees the route that served the request
+	handler := mw(mux)
+	handler.ServeHTTP(httptest.NewRecorder(),
+		httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/items/42", http.NoBody))
+
+	families, _ := reg.Gather()
+	for _, family := range families {
+		if family.GetName() == "api_requests_total" {
+			for _, l := range family.GetMetric()[0].GetLabel() {
+				fmt.Printf("%s=%s ", l.GetName(), l.GetValue())
+			}
+		}
+	}
+
+	fmt.Println()
+	// Output: code=200 host=example.com method=GET url=/items/:id
+}
+```
+
+Series: `requests_total`, `request_duration_seconds`, `response_size_bytes` and `request_size_bytes`, with the labels
+`code`, `method`, `host` and `url` (`WithNamespace` and `WithSubsystem` put a prefix in front of the names;
+`WithHistogramOpts` changes the histograms, for the buckets or native histograms (`Handler` returns `ErrHistogramOpts` for options the client refuses); `WithClock` is for tests).
+
+- The `url` label is the route of the mux, not the path: parameters are written `:name`, a rest-of-path parameter `*`
+  (`metrics.RoutePattern` gives it for a request). A request that no route served has the one value
+  `metrics.UnmatchedLabel` (`unmatched`), whatever its path.
+- **Internet-facing defaults.** Everything a client chooses is bounded, and the defaults are the ones that are safe on
+  the public internet; the looser behaviour is an option. `method` is one of the nine standard methods or `other`;
+  `code` is the status the server sent, 100 to 999, any other number is `other`; `url` is the route pattern or
+  `unmatched`; `host` is folded before it takes a slot (ASCII lower case, one trailing dot dropped, the port kept: `Example.COM`,
+  `example.com` and `example.com.` are one host, `example.com:8080` another), repaired to UTF-8, at most 256 bytes
+  (`other` past that), and the first 64 distinct hosts of served requests (status below 400; a refused request takes
+  no slot) get a value, the rest are `other`. The series of each metric are at most codes x 10 methods x 65 hosts x
+  (patterns + 1) urls (at most 1024 patterns are kept, a pattern past that is `other`). Pass `metrics.WithHosts("api.example.com", ...)` on a server on the internet: only the named hosts
+  get a value, every other host is `other`, and no host a client sends takes a slot, so the 64 slots can not be filled
+  before your real hosts arrive (then hosts x methods x urls with the number of named hosts plus one).
+  `metrics.WithUnmatchedPaths()` labels a request that no route served by its path instead (the first 64 distinct paths of
+  served requests, then `other`; the cost is hosts x paths x methods series, and the slots go to whoever comes first), to
+  keep the output of a consumer that has always labelled by path.
+- A panic after the connection was hijacked (a websocket upgrade) is not counted: no status was sent. A hijack that
+  ends normally is counted as a 200.
+- A request that ends by a panic is counted when the response had started (with the status that was sent), not when it
+  had sent nothing; the panic goes on.
+- The response writer is wrapped so that `Flush`, `Hijack`, `ReadFrom`, `WriteString` and the write deadline keep working
+  (streams and websockets pass through it). The one allocation per request is the wrapper.
+- Importing this package links the Prometheus client; importing the others does not.
+
+## etag
+
+`etag.BodyTag(body)` is a strong tag (the length and the SHA-1 of the body), `etag.Matches(ifNoneMatch, tag)` and
+`etag.MatchesAny(lines, tag)` compare it with the `If-None-Match` lines of a request by the weak comparison of RFC 9110
+(`*`, `W/`, comma separated lists, several lines).
+
+<!-- example: etag ExampleBodyTag -->
+```go
+func ExampleBodyTag() {
+	body := []byte("hello\n")
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tag := etag.BodyTag(body)
+		w.Header().Set("ETag", tag)
+
+		if etag.MatchesAny(r.Header.Values("If-None-Match"), tag) {
+			w.WriteHeader(http.StatusNotModified)
+
+			return
+		}
+
+		_, _ = w.Write(body)
+	})
+
+	first := httptest.NewRecorder()
+	handler.ServeHTTP(first, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", http.NoBody))
+	fmt.Println(first.Code, first.Header().Get("ETag"))
+
+	again := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", http.NoBody)
+	again.Header.Set("If-None-Match", first.Header().Get("ETag"))
+
+	second := httptest.NewRecorder()
+	handler.ServeHTTP(second, again)
+	fmt.Println(second.Code, second.Body.Len())
+	// Output:
+	// 200 "6-f572d396fae9206628714fb2ce00f72e94f2258f"
+	// 304 0
+}
+```
+
+For a huma operation whose handler knows the tag before it builds the answer, add `etag.Validator()` (it returns the
+middleware and an error for invalid options) and call `etag.Revalidate(ctx, tag)` in the handler: it reports whether the
+request holds the tag, and the middleware sends the `ETag` header with a 200 or a 304 only and drops any body written to
+a 304. `etag.NewPolicy(opts...)` gives a `Policy` whose `Serve` method is the same for a middleware that has already
+derived the context of the request.
+
+**Internet-facing defaults.** Only a GET or a HEAD request can hold a tag (RFC 9110 section 13.1.2: for any other method
+`If-None-Match` is a precondition on a change of state, not a cache validator, and a 304 could make a PUT skip its work):
+for any other method `Revalidate` names the tag and reports false. A server that serves read-style POST routes with
+an ETag (a query with a body) names the methods itself:
+`etag.Validator(etag.WithMethods(http.MethodGet, http.MethodHead, http.MethodPost))`. The list is exactly the methods that
+can take a 304; an empty list or a token that is not a standard upper case method is `etag.ErrMethods` at construction.
+
+<!-- example: etag ExampleValidator -->
+```go
+func ExampleValidator() {
+	// document is the output of the operation: the status the handler chooses and the body it builds.
+	type document struct {
+		Body struct {
+			Name string `json:"name"`
+		}
+		Status int
+	}
+
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("example", "1.0.0"))
+
+	// the validator lets GET and HEAD take a 304; etag.WithMethods names others (see the package documentation)
+	validator, err := etag.Validator()
+	if err != nil {
+		panic(err)
+	}
+
+	huma.Register(api, huma.Operation{
+		OperationID: "get-doc", Method: http.MethodGet, Path: "/doc",
+		Middlewares: huma.Middlewares{validator},
+	}, func(ctx context.Context, _ *struct{}) (*document, error) {
+		if etag.Revalidate(ctx, `"v1"`) {
+			return &document{Status: http.StatusNotModified}, nil
+		}
+
+		out := &document{Status: http.StatusOK}
+		out.Body.Name = "built"
+
+		return out, nil
+	})
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/doc", http.NoBody)
+	req.Header.Set("If-None-Match", `"v1"`)
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	fmt.Println(rec.Code, rec.Header().Get("ETag"))
+	// Output: 304 "v1"
 }
 ```
 

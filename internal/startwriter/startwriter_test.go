@@ -1,7 +1,6 @@
 package startwriter_test
 
 import (
-	"bufio"
 	"io"
 	"net"
 	"net/http"
@@ -13,32 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/blackbirdworks/huma-middleware/internal/startwriter"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/writers"
 )
-
-// hijackRecorder is a response writer that can be hijacked.
-type hijackRecorder struct {
-	*httptest.ResponseRecorder
-}
-
-func (hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) { return nil, nil, nil }
-
-// readerFromRecorder is a response writer that has ReadFrom, like the one of net/http.
-type readerFromRecorder struct {
-	*httptest.ResponseRecorder
-}
-
-func (r readerFromRecorder) ReadFrom(src io.Reader) (int64, error) {
-	return io.Copy(r.ResponseRecorder, struct{ io.Reader }{src}) //nolint:wrapcheck // test double
-}
-
-// bothRecorder can be hijacked and has ReadFrom.
-type bothRecorder struct {
-	hijackRecorder
-}
-
-func (r bothRecorder) ReadFrom(src io.Reader) (int64, error) {
-	return io.Copy(r.ResponseRecorder, struct{ io.Reader }{src}) //nolint:wrapcheck // test double
-}
 
 // TestInterim checks which statuses start the final response.
 func TestInterim(t *testing.T) {
@@ -63,6 +38,15 @@ func TestInterim(t *testing.T) {
 	}
 }
 
+// refused writes a status that net/http panics for, and recovers from the panic.
+func refused(code int) func(http.ResponseWriter) {
+	return func(w http.ResponseWriter) {
+		defer func() { _ = recover() }()
+
+		w.WriteHeader(code)
+	}
+}
+
 // TestWrap checks when the response counts as started and that the capabilities of the writer stay reachable.
 func TestWrap(t *testing.T) {
 	t.Parallel()
@@ -75,6 +59,9 @@ func TestWrap(t *testing.T) {
 		{name: "nothing", use: func(http.ResponseWriter) {}},
 		{name: nameEarlyHints, use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusEarlyHints) }},
 		{name: "status", use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusAccepted) }, wantStarted: true},
+		{name: "status past 999 refused", use: refused(1000)},
+		{name: "status zero refused", use: refused(0)},
+		{name: "negative status refused", use: refused(-1)},
 		{name: "body", use: func(w http.ResponseWriter) { _, _ = w.Write([]byte("x")) }, wantStarted: true},
 		{name: "flush", use: func(w http.ResponseWriter) { f, _ := w.(http.Flusher); f.Flush() }, wantStarted: true},
 		{
@@ -98,7 +85,7 @@ func TestWrap(t *testing.T) {
 
 	t.Run("hijack", func(t *testing.T) {
 		t.Parallel()
-		w, started := startwriter.Wrap(hijackRecorder{httptest.NewRecorder()})
+		w, started := startwriter.Wrap(&writers.Hijacker{ResponseRecorder: httptest.NewRecorder()})
 		h, ok := w.(http.Hijacker)
 		require.True(t, ok, "a hijacker when the writer is")
 		assert.False(t, started())
@@ -109,7 +96,8 @@ func TestWrap(t *testing.T) {
 
 	t.Run("read from", func(t *testing.T) {
 		t.Parallel()
-		w, started := startwriter.Wrap(readerFromRecorder{httptest.NewRecorder()})
+		var calls int
+		w, started := startwriter.Wrap(writers.ReaderFrom{ResponseRecorder: httptest.NewRecorder(), Calls: &calls})
 		_, isHijacker := w.(http.Hijacker)
 		assert.False(t, isHijacker)
 		rf, ok := w.(io.ReaderFrom)
@@ -118,18 +106,23 @@ func TestWrap(t *testing.T) {
 		n, err := rf.ReadFrom(strings.NewReader("abc"))
 		require.NoError(t, err)
 		assert.Equal(t, int64(3), n)
+		assert.Equal(t, 1, calls, "the copy goes through the ReadFrom of the writer")
 		assert.True(t, started())
 	})
 
 	t.Run("hijack and read from", func(t *testing.T) {
 		t.Parallel()
-		w, started := startwriter.Wrap(bothRecorder{hijackRecorder{httptest.NewRecorder()}})
+		var calls int
+		w, started := startwriter.Wrap(
+			writers.Both{Hijacker: &writers.Hijacker{ResponseRecorder: httptest.NewRecorder()}, Calls: &calls},
+		)
 		h, isHijacker := w.(http.Hijacker)
 		require.True(t, isHijacker)
 		rf, isReaderFrom := w.(io.ReaderFrom)
 		require.True(t, isReaderFrom)
 		_, err := rf.ReadFrom(strings.NewReader("abc"))
 		require.NoError(t, err)
+		assert.Equal(t, 1, calls, "the copy goes through the ReadFrom of the writer")
 		assert.True(t, started())
 		_, _, err = h.Hijack()
 		require.NoError(t, err)
@@ -152,7 +145,7 @@ func TestSlot_Wrap(t *testing.T) {
 		wantHijacker bool
 	}{
 		{name: "plain writer", rw: httptest.NewRecorder()},
-		{name: "hijacker", rw: hijackRecorder{httptest.NewRecorder()}, wantHijacker: true},
+		{name: "hijacker", rw: &writers.Hijacker{ResponseRecorder: httptest.NewRecorder()}, wantHijacker: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -195,16 +188,6 @@ func TestSlot_Started(t *testing.T) {
 
 const nameEarlyHints = "early hints"
 
-// connRecorder is a response writer whose hijack gives a fixed connection, or fails.
-type connRecorder struct {
-	*httptest.ResponseRecorder
-
-	conn net.Conn
-	err  error
-}
-
-func (r connRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) { return r.conn, nil, r.err }
-
 func TestSlot_Hijacked(t *testing.T) {
 	t.Parallel()
 
@@ -224,9 +207,9 @@ func TestSlot_Hijacked(t *testing.T) {
 
 			conn, other := net.Pipe()
 			t.Cleanup(func() { assert.NoError(t, other.Close()) })
-			rec := connRecorder{ResponseRecorder: httptest.NewRecorder(), conn: conn}
+			rec := &writers.Hijacker{ResponseRecorder: httptest.NewRecorder(), Conn: conn}
 			if tt.fail {
-				rec.err = http.ErrNotSupported
+				rec.Err = http.ErrNotSupported
 			}
 			var s startwriter.Slot
 			w := s.Wrap(rec)
