@@ -129,6 +129,24 @@ type validatorScript struct {
 	body []byte
 	// leak makes the handler write a body to its 304.
 	leak bool
+	// start is how the answer begins: 0 sets its status, 1 writes before any status, 2 flushes and then writes, 3
+	// flushes and nothing else (the server-sent events shape: the status is never set by the handler).
+	start uint8
+}
+
+// implicitStart answers without setting a status: the first write or flush is what starts the answer.
+func implicitStart(hc huma.Context, script *validatorScript) {
+	w := hc.BodyWriter()
+
+	if script.start >= 2 {
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	}
+
+	if script.start != 3 {
+		_, _ = w.Write(script.body)
+	}
 }
 
 // newScriptAPI serves the script on every method, with the validator or without.
@@ -155,6 +173,12 @@ func newScriptAPI(script *validatorScript, withValidator bool, opts ...etag.Opti
 				matched := etag.Revalidate(ctx, script.tag)
 
 				return &huma.StreamResponse{Body: func(hc huma.Context) {
+					if script.start != 0 {
+						implicitStart(hc, script)
+
+						return
+					}
+
 					if matched {
 						hc.SetStatus(http.StatusNotModified)
 
@@ -177,20 +201,25 @@ func newScriptAPI(script *validatorScript, withValidator bool, opts ...etag.Opti
 // FuzzValidator checks the validator for any method, header and handler script: a 304 never has a body, a 200 has the
 // body of the same handler without the middleware byte for byte, and the tag goes with a 200 and a 304 only.
 func FuzzValidator(f *testing.F) {
-	f.Add(uint8(0), `"v1"`, `"v1"`, `"v1"`, "body", false, uint8(0))
-	f.Add(uint8(1), "*", `"v1"`, "", "x", true, uint8(1))
-	f.Add(uint8(2), `W/"v1"`, `"v1"`, `"v1"`, "", true, uint8(0))
-	f.Add(uint8(3), `"a", "v1"`, `"v1"`, `"v1"`, "payload", false, uint8(1))
-	f.Add(uint8(4), "", `"v1"`, `"v1"`, "payload", true, uint8(0))
-	f.Add(uint8(5), "*", `"v1"`, `"v1"`, "payload", true, uint8(0))
-	f.Add(uint8(2), "*", `"v1"`, `"v1"`, "payload", true, uint8(0b100))
-	f.Add(uint8(3), "*", `"v1"`, `"v1"`, "payload", true, uint8(0b100))
-	f.Add(uint8(0), `"v0"`, `"v1"`, "", "payload", true, uint8(0))
+	f.Add(uint8(0), `"v1"`, `"v1"`, `"v1"`, "body", false, uint8(0), uint8(0))
+	f.Add(uint8(1), "*", `"v1"`, "", "x", true, uint8(1), uint8(0))
+	f.Add(uint8(2), `W/"v1"`, `"v1"`, `"v1"`, "", true, uint8(0), uint8(0))
+	f.Add(uint8(3), `"a", "v1"`, `"v1"`, `"v1"`, "payload", false, uint8(1), uint8(0))
+	f.Add(uint8(4), "", `"v1"`, `"v1"`, "payload", true, uint8(0), uint8(0))
+	f.Add(uint8(5), "*", `"v1"`, `"v1"`, "payload", true, uint8(0), uint8(0))
+	f.Add(uint8(2), "*", `"v1"`, `"v1"`, "payload", true, uint8(0b100), uint8(0))
+	f.Add(uint8(3), "*", `"v1"`, `"v1"`, "payload", true, uint8(0b100), uint8(0))
+	f.Add(uint8(0), `"v0"`, `"v1"`, "", "payload", true, uint8(0), uint8(0))
+	f.Add(uint8(0), `"v1"`, `"v1"`, `"v1"`, "payload", false, uint8(0), uint8(2))
+	f.Add(uint8(0), `"v0"`, `"v1"`, `"v1"`, "payload", false, uint8(0), uint8(2))
+	f.Add(uint8(1), `"v1"`, `"v1"`, `"v1"`, "payload", false, uint8(0), uint8(3))
+	f.Add(uint8(0), `"v0"`, `"v1"`, `"v1"`, "payload", false, uint8(0), uint8(3))
+	f.Add(uint8(0), `"v1"`, `"v1"`, `"v1"`, "payload", false, uint8(0), uint8(1))
 
 	methods := fuzzMethods()
 
-	f.Fuzz(func(t *testing.T, which uint8, header, tag, second, body string, leak bool, named uint8) {
-		script := &validatorScript{tag: tag, body: []byte(body), leak: leak}
+	f.Fuzz(func(t *testing.T, which uint8, header, tag, second, body string, leak bool, named, start uint8) {
+		script := &validatorScript{tag: tag, body: []byte(body), leak: leak, start: start % 4}
 		method := methods[int(which)%len(methods)]
 
 		serve := func(h http.Handler, withHeader bool) *httptest.ResponseRecorder {
@@ -238,7 +267,7 @@ func FuzzValidator(f *testing.F) {
 		if wantHeld {
 			assert.Equal(t, http.StatusNotModified, got.Code)
 			assert.Empty(t, got.Body.Bytes(), "a 304 has no body")
-			assert.Equal(t, tag, got.Header().Get("ETag"))
+			assert.Equal(t, tag, got.Result().Header.Get("ETag"))
 
 			return
 		}
@@ -252,9 +281,9 @@ func FuzzValidator(f *testing.F) {
 		)
 
 		if tag != "" {
-			assert.Equal(t, tag, got.Header().Get("ETag"))
+			assert.Equal(t, tag, got.Result().Header.Get("ETag"), "a started 2xx answer carries the tag it named")
 		} else {
-			assert.Empty(t, got.Header().Get("ETag"))
+			assert.Empty(t, got.Result().Header.Get("ETag"))
 		}
 
 		assert.Empty(t, plain.Header().Get("ETag"))

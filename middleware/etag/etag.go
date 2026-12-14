@@ -311,16 +311,30 @@ func (c *validatorContext) BodyWriter() io.Writer { return c }
 
 // Write sends the bytes to the body of the answer, and drops them when the status is 304.
 func (c *validatorContext) Write(p []byte) (int, error) {
+	c.begin()
+
 	if c.slot.status == http.StatusNotModified {
 		return len(p), nil
 	}
 
-	if c.slot.status == 0 {
-		// a body written before any status commits the implicit 200: it carries the tag the handler named
-		c.SetStatus(http.StatusOK)
+	return c.hctx.BodyWriter().Write(p)
+}
+
+// begin starts an answer whose handler set no status: the first write or flush commits it, and a status cannot change
+// once the headers are out, so this is where the request is validated. An answer that holds the tag it named is a
+// 304, any other is a 200, and both carry the tag. An answer that named no tag and flushes first commits nothing: the
+// writer behind decides, as it would without the validator.
+func (c *validatorContext) begin() {
+	if c.slot.status != 0 {
+		return
 	}
 
-	return c.hctx.BodyWriter().Write(p)
+	switch {
+	case c.slot.tag != "" && c.slot.matched:
+		c.SetStatus(http.StatusNotModified)
+	default:
+		c.SetStatus(http.StatusOK)
+	}
 }
 
 // Flush sends what the body writer holds, so that a stream (server-sent events) behind the validator keeps flushing.
@@ -330,13 +344,24 @@ func (c *validatorContext) Flush() { _ = c.FlushError() }
 func (c *validatorContext) FlushError() error {
 	switch w := c.hctx.BodyWriter().(type) {
 	case interface{ FlushError() error }:
+		c.beginFlush()
+
 		return w.FlushError() //nolint:wrapcheck // the writer's own error
 	case http.Flusher:
+		c.beginFlush()
 		w.Flush()
 
 		return nil
 	default:
 		return fmt.Errorf("etag: flush: %w", http.ErrNotSupported)
+	}
+}
+
+// beginFlush makes a flush before any status the commit point of a tagged answer: flushed as it is, the headers would go
+// out without the tag, or as a 200 where the request holds it. Without a tag there is nothing to commit.
+func (c *validatorContext) beginFlush() {
+	if c.slot.tag != "" {
+		c.begin()
 	}
 }
 

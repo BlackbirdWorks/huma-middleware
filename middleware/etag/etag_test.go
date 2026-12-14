@@ -1,6 +1,7 @@
 package etag_test
 
 import (
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
@@ -17,7 +18,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/blackbirdworks/huma-middleware/middleware/compression"
 	"github.com/blackbirdworks/huma-middleware/middleware/etag"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
 )
 
 const (
@@ -183,11 +186,16 @@ type validatorCase struct {
 	failing     bool
 	probe       bool
 	stream      bool
+	// flush is how a stream starts: "" writes and then flushes, "plain" flushes first through http.Flusher,
+	// "controller" flushes first through http.NewResponseController.
+	flush string
+	// compress puts the compression middleware "outside" the validator, or "inside" it; "" has none.
+	compress string
 }
 
 // validatorCases are the rows of [TestValidator].
 func validatorCases() []validatorCase {
-	return []validatorCase{
+	return append(streamStartCases(), []validatorCase{
 		{name: "no condition", tag: tagV1, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1},
 		{name: "matching", tag: tagV1, ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1},
 		{name: "matching weak", tag: tagV1, ifNoneMatch: []string{"W/" + tagV1}, wantStatus: 304, wantETag: tagV1},
@@ -262,7 +270,41 @@ func validatorCases() []validatorCase {
 			name: "a context derived before the status, and a body writer taken before it", tag: tagV1,
 			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1, probe: true,
 		},
+	}...)
+}
+
+// streamStartCases are the stream rows that start an answer without a status, as server-sent events do: the first
+// flush (or write) commits the headers, so the tag and the 304 must be decided there. Every way to start, for GET and
+// HEAD, held and not held, with the compression middleware outside, inside or absent.
+func streamStartCases() []validatorCase {
+	var cases []validatorCase
+
+	for _, flush := range []string{"", "plain", "controller"} {
+		for _, compress := range []string{"", "outside", "inside"} {
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				for _, held := range []bool{false, true} {
+					row := validatorCase{
+						name:   strings.TrimSpace("stream " + method + " flush " + flush + " compression " + compress),
+						method: method, tag: tagV1, stream: true, flush: flush, compress: compress,
+						wantStatus: http.StatusOK, wantETag: tagV1, wantBuilt: 1,
+					}
+					if method == http.MethodGet {
+						row.wantBody = "event"
+					}
+
+					if held {
+						row.name += " held"
+						row.ifNoneMatch = []string{tagV1}
+						row.wantStatus, row.wantBody = http.StatusNotModified, ""
+					}
+
+					cases = append(cases, row)
+				}
+			}
+		}
 	}
+
+	return cases
 }
 
 // methodValidatorCases are the rows of [TestWithMethods]: what the methods that the consumer names change.
@@ -324,52 +366,50 @@ func TestWithMethods(t *testing.T) {
 		}
 	}
 
-	t.Run("every standard method is accepted", func(t *testing.T) {
-		t.Parallel()
-
-		all := []string{
-			http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
-			http.MethodConnect, http.MethodOptions, http.MethodTrace,
-		}
-		_, err := etag.NewPolicy(etag.WithMethods(all...))
-		require.NoError(t, err)
-	})
-
-	t.Run("a method that is no standard one holds nothing", func(t *testing.T) {
-		t.Parallel()
-
-		policy, err := etag.NewPolicy(etag.WithMethods(http.MethodGet))
-		require.NoError(t, err)
-
-		req := httptest.NewRequestWithContext(t.Context(), "PROPFIND", docPath, http.NoBody)
-		req.Header.Set("If-None-Match", "*")
-
-		held := true
-		hctx := humatest.NewContext(&huma.Operation{OperationID: opID, Path: docPath}, req, httptest.NewRecorder())
-		policy.Serve(hctx.Context(), hctx, func(c huma.Context) { held = etag.Revalidate(c.Context(), tagV1) })
-		assert.False(t, held)
-	})
-
-	refused := []struct {
-		name    string
-		methods []string
-	}{
-		{name: "empty list", methods: nil},
-		{name: "lower case", methods: []string{"post"}},
-		{name: "unknown token", methods: []string{http.MethodGet, "PROPFIND"}},
-		{name: "empty token", methods: []string{""}},
+	all := []string{
+		http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
+		http.MethodConnect, http.MethodOptions, http.MethodTrace,
 	}
 
-	for _, tt := range refused {
-		t.Run("refused "+tt.name, func(t *testing.T) {
+	policies := []struct {
+		name     string
+		method   string
+		methods  []string
+		wantErr  bool
+		wantHeld bool
+	}{
+		{name: "every standard method is accepted", method: http.MethodGet, methods: all, wantHeld: true},
+		{name: "a method that is no standard one holds nothing", method: "PROPFIND", methods: []string{http.MethodGet}},
+		{name: "refused empty list", wantErr: true},
+		{name: "refused lower case", methods: []string{"post"}, wantErr: true},
+		{name: "refused unknown token", methods: []string{http.MethodGet, "PROPFIND"}, wantErr: true},
+		{name: "refused empty token", methods: []string{""}, wantErr: true},
+	}
+
+	for _, tt := range policies {
+		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			mw, err := etag.Validator(etag.WithMethods(tt.methods...))
-			require.ErrorIs(t, err, etag.ErrMethods)
-			assert.Nil(t, mw)
+			policy, err := etag.NewPolicy(etag.WithMethods(tt.methods...))
+			if tt.wantErr {
+				require.ErrorIs(t, err, etag.ErrMethods)
 
-			_, err = etag.NewPolicy(etag.WithMethods(tt.methods...))
-			require.ErrorIs(t, err, etag.ErrMethods)
+				mw, verr := etag.Validator(etag.WithMethods(tt.methods...))
+				require.ErrorIs(t, verr, etag.ErrMethods)
+				assert.Nil(t, mw)
+
+				return
+			}
+
+			require.NoError(t, err)
+
+			req := httptest.NewRequestWithContext(t.Context(), tt.method, docPath, http.NoBody)
+			req.Header.Set("If-None-Match", "*")
+
+			held := !tt.wantHeld
+			hctx := humatest.NewContext(&huma.Operation{OperationID: opID, Path: docPath}, req, httptest.NewRecorder())
+			policy.Serve(hctx.Context(), hctx, func(c huma.Context) { held = etag.Revalidate(c.Context(), tagV1) })
+			assert.Equal(t, tt.wantHeld, held)
 		})
 	}
 }
@@ -379,7 +419,7 @@ func checkValidatorCase(t *testing.T, adapter string, tt validatorCase) {
 	t.Helper()
 
 	if tt.stream {
-		checkStreamCase(t, tt)
+		checkStreamCase(t, adapter, tt)
 
 		return
 	}
@@ -680,44 +720,135 @@ func TestNewPolicy(t *testing.T) {
 	}
 }
 
-// checkStreamCase serves a stream whose callback writes and flushes before it sets a status, as server-sent events do:
-// the answer is a 200 that carries the tag and the flush reaches the client.
-func checkStreamCase(t *testing.T, tt validatorCase) {
+// checkStreamCase serves a stream over a real server under the adapter of the row: the callback starts the answer as
+// the row says without setting a status, and the client must get the headers that were committed (the tag, the 304 of
+// a request that holds it, no body for it).
+func checkStreamCase(t *testing.T, adapter string, tt validatorCase) {
 	t.Helper()
 
 	validator, err := etag.Validator()
 	require.NoError(t, err)
 
+	compressor, err := compression.New()
+	require.NoError(t, err)
+
+	mws := huma.Middlewares{validator}
+
+	switch tt.compress {
+	case "outside":
+		mws = huma.Middlewares{compressor, validator}
+	case "inside":
+		mws = huma.Middlewares{validator, compressor}
+	}
+
 	cfg := huma.DefaultConfig("test", "1.0.0")
 	cfg.OpenAPIPath, cfg.DocsPath, cfg.SchemasPath = "", "", ""
 
-	mux := http.NewServeMux()
-	flushed := make(chan bool, 1)
+	method := tt.method
+	if method == "" {
+		method = http.MethodGet
+	}
 
-	huma.Register(humago.New(mux, cfg), huma.Operation{
-		OperationID: opID, Method: http.MethodGet, Path: docPath, Middlewares: huma.Middlewares{validator},
-	}, func(ctx context.Context, _ *struct{}) (*huma.StreamResponse, error) {
+	var handler http.Handler
+
+	op := huma.Operation{OperationID: opID, Method: method, Path: docPath, Middlewares: mws}
+	stream := func(ctx context.Context, _ *struct{}) (*huma.StreamResponse, error) {
 		etag.Revalidate(ctx, tt.tag)
 
-		return &huma.StreamResponse{Body: func(hc huma.Context) {
-			_, _ = io.WriteString(hc.BodyWriter(), "event")
+		return &huma.StreamResponse{Body: func(hc huma.Context) { streamBody(hc.BodyWriter(), tt.flush) }}, nil
+	}
 
-			flusher, ok := hc.BodyWriter().(http.Flusher)
-			if ok {
-				flusher.Flush()
-			}
+	if adapter == adapterChi {
+		router := chi.NewMux()
+		huma.Register(humachi.New(router, cfg), op, stream)
 
-			flushed <- ok
-		}}, nil
-	})
+		handler = router
+	} else {
+		mux := http.NewServeMux()
+		huma.Register(humago.New(mux, cfg), op, stream)
 
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, docPath, http.NoBody))
+		handler = mux
+	}
+
+	srv := httpserver.Start(t, handler)
+
+	req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+docPath, http.NoBody)
+	require.NoError(t, err)
+
+	for _, line := range tt.ifNoneMatch {
+		req.Header.Add("If-None-Match", line)
+	}
+
+	if tt.compress != "" {
+		req.Header.Set("Accept-Encoding", "gzip")
+	}
+
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	t.Cleanup(client.CloseIdleConnections)
+
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+
+	defer func() { _ = resp.Body.Close() }()
+
+	var body io.Reader = resp.Body
+
+	if resp.Header.Get("Content-Encoding") == "gzip" && tt.wantStatus != http.StatusNotModified && method == http.MethodGet {
+		zr, zerr := gzip.NewReader(resp.Body)
+		require.NoError(t, zerr)
+
+		body = zr
+	}
+
+	raw, err := io.ReadAll(body)
+	require.NoError(t, err)
+
+	// a compressed answer may weaken the tag: the validator is still the one the handler named
+	gotTag := strings.TrimPrefix(resp.Header.Get("ETag"), "W/")
 
 	assert.Equal(t,
 		answer{status: tt.wantStatus, body: tt.wantBody, etag: tt.wantETag, built: 1},
-		answer{status: rec.Code, body: rec.Body.String(), etag: rec.Header().Get("ETag"), built: 1},
+		answer{status: resp.StatusCode, body: string(raw), etag: gotTag, built: 1},
 	)
-	assert.True(t, <-flushed, "the body writer can flush")
-	assert.True(t, rec.Flushed)
+}
+
+// streamBody is the callback of a stream: it writes "event" and flushes, in the order the row says.
+func streamBody(w io.Writer, flush string) {
+	flusher, _ := w.(http.Flusher)
+
+	switch flush {
+	case "plain":
+		flusher.Flush()
+	case "controller":
+		_ = http.NewResponseController(controlled{w: w}).Flush()
+	}
+
+	_, _ = io.WriteString(w, "event")
+
+	if flush == "" {
+		flusher.Flush()
+	}
+}
+
+// controlled lets [http.NewResponseController] drive the body writer of a huma context, which is no
+// [http.ResponseWriter]: only the flush is forwarded (the controller calls nothing else).
+type controlled struct {
+	http.ResponseWriter
+
+	w io.Writer
+}
+
+// FlushError forwards to the writer when it can flush.
+func (c controlled) FlushError() error {
+	if f, ok := c.w.(interface{ FlushError() error }); ok {
+		return f.FlushError() //nolint:wrapcheck // the writer's own error
+	}
+
+	if f, ok := c.w.(http.Flusher); ok {
+		f.Flush()
+
+		return nil
+	}
+
+	return http.ErrNotSupported
 }
