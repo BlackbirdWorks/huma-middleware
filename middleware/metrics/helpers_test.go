@@ -15,9 +15,19 @@ const (
 	abortURL = "/abort"
 	item1    = "/items/1"
 	// brewMethod is a method that no standard names.
-	brewMethod   = "BREW"
-	nowhere      = "/nowhere"
-	aExample     = "a.example"
+	brewMethod = "BREW"
+	nowhere    = "/nowhere"
+	aExample   = "a.example"
+	// the hosts the rows and the fuzz seeds spell.
+	exampleHost  = "example.com"
+	twoDots      = "example.com.."
+	v6Host       = "[::1]"
+	v6Port       = "[::1]:80"
+	spaceHost    = "a b"
+	nulHost      = "a\x00b"
+	badUTF8Host  = "a\xffb"
+	labelHost    = "host"
+	labelURL     = "url"
 	otherHostURL = `code="200",host="other",method="GET",url="/s"`
 )
 

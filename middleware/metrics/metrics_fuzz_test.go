@@ -73,7 +73,7 @@ func FuzzRoutePattern(f *testing.F) {
 // values: the labels the client chooses never make a second series for the same request, and its path never reaches
 // the url of a request that no route served.
 func FuzzHandler(f *testing.F) {
-	f.Add("GET", "example.com", "/x", "GET /x", uint16(200))
+	f.Add("GET", exampleHost, "/x", "GET /x", uint16(200))
 	f.Add("BREW", "h\xff", "/\xff", "/", uint16(404))
 	f.Add("POST", "", "", "", uint16(0))
 	f.Add("GET", "Example.COM.", "/a/b", "/", uint16(1))
@@ -145,10 +145,10 @@ func refFold(host string) string {
 // space, NUL, bytes that are not UTF-8 or a look-alike are each a different host and no way to a name.
 func FuzzWithHosts(f *testing.F) {
 	for _, seed := range [][2]string{
-		{"example.com", "example.com"}, {"Example.COM", "example.com."}, {"example.com..", "example.com."},
-		{"example.com", "example.com.."}, {"a.example:80", "A.EXAMPLE.:80"}, {"[::1]", "[::1]"}, {"[::1]", "[::1]."},
-		{"a b", "a b"}, {"a\x00b", "a\x00b"}, {"ab", "a\xffb"}, {"a�b", "a\xffb"}, {"ex%61mple.com", "example.com"},
-		{"xn--e1afmkfd.example", "пример.example"}, {"a..b", "a..b"}, {".", "."}, {"example.com", "example.com:"},
+		{exampleHost, exampleHost}, {"Example.COM", "example.com."}, {twoDots, "example.com."},
+		{exampleHost, twoDots}, {"a.example:80", "A.EXAMPLE.:80"}, {v6Host, v6Host}, {v6Host, "[::1]."},
+		{spaceHost, spaceHost}, {nulHost, nulHost}, {"ab", badUTF8Host}, {"a�b", badUTF8Host}, {"ex%61mple.com", exampleHost},
+		{"xn--e1afmkfd.example", "пример.example"}, {"a..b", "a..b"}, {".", "."}, {exampleHost, "example.com:"},
 	} {
 		f.Add(seed[0], seed[1])
 	}

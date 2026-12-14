@@ -306,32 +306,6 @@ func importCases() []checkCase {
 			want: []string{why(httptestPath, "under the name ht", "httptest")},
 		},
 		{
-			name: "alias of an escaped httptest path",
-			files: map[string]string{
-				srcName:  srcNew,
-				testName: withImport(`ht "\x6eet/http/httptest"`, "_ = ht.NewServer(nil)"),
-			},
-			want: []string{why(httptestPath, "under the name ht", "httptest")},
-		},
-		{
-			name: "alias of a raw string httptest path",
-			files: map[string]string{
-				srcName:  srcNew,
-				testName: withImport("ht `"+httptestPath+"`", "_ = ht.NewServer(nil)"),
-			},
-			want: []string{why(httptestPath, "under the name ht", "httptest")},
-		},
-		{
-			name: "plain escaped import and a server call",
-			files: map[string]string{
-				srcName:  srcNew,
-				testName: withImport(`"\x6eet/http/httptest"`, serverCall),
-			},
-			want: []string{
-				"p_test.go: httptest.NewServer: starts a server or listens itself: use testhelpers/httpserver",
-			},
-		},
-		{
 			name: "dot import of httptest",
 			files: map[string]string{
 				srcName:  srcNew,
@@ -392,6 +366,45 @@ func importCases() []checkCase {
 				srcName:                   srcNew,
 				testName:                  passTest,
 				"testhelpers/h/h_test.go": renamedHelper,
+			},
+		},
+	}
+}
+
+// spelledImportCases are the cases of imports whose path is a Go string literal that is not the plain quoted path.
+func spelledImportCases() []checkCase {
+	const (
+		httptestPath = "net/http/httptest"
+		serverCall   = "_ = httptest.NewServer(nil)"
+		why          = "p_test.go: import " + httptestPath + ": imported under the name ht: import it as httptest, " +
+			"so that the rule against test servers can see its calls"
+	)
+
+	return []checkCase{
+		{
+			name: "alias of an escaped httptest path",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport(`ht "\x6eet/http/httptest"`, "_ = ht.NewServer(nil)"),
+			},
+			want: []string{why},
+		},
+		{
+			name: "alias of a raw string httptest path",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport("ht `"+httptestPath+"`", "_ = ht.NewServer(nil)"),
+			},
+			want: []string{why},
+		},
+		{
+			name: "plain escaped import and a server call",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport(`"\x6eet/http/httptest"`, serverCall),
+			},
+			want: []string{
+				"p_test.go: httptest.NewServer: starts a server or listens itself: use testhelpers/httpserver",
 			},
 		},
 	}
@@ -467,7 +480,9 @@ func serverCases() []checkCase {
 func TestCheck(t *testing.T) {
 	t.Parallel()
 
-	tests := slices.Concat(styleCases(), symbolCases(), shapeCases(), serverCases(), importCases())
+	tests := slices.Concat(
+		styleCases(), symbolCases(), shapeCases(), serverCases(), importCases(), spelledImportCases(),
+	)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

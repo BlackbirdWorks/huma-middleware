@@ -119,7 +119,7 @@ type outcome struct {
 	labelValues int
 	labelOther  int
 	built       bool
-	retried    bool
+	retried     bool
 }
 
 // row is a middleware that is built, the requests it gets and what it produced.
@@ -129,15 +129,15 @@ type row struct {
 	// warm are requests sent one after the other before the workers start.
 	warm []request
 	// label is the label whose values the outcome counts (labelValues, labelOther).
-	label string
-	opts       []metrics.Option
-	requests   []request
-	name       string
-	fixture    string
-	want       outcome
-	workers    int
-	held       bool
-	twice      bool
+	label    string
+	opts     []metrics.Option
+	requests []request
+	name     string
+	fixture  string
+	want     outcome
+	workers  int
+	held     bool
+	twice    bool
 }
 
 // seriesRow is a request and the series it makes.
@@ -286,7 +286,7 @@ func hostRows() []row {
 			one("[2001:db8::a]:8080"),
 		),
 		seriesRow("an ipv6 literal without a port", at("[::FFFF:1.2.3.4]"), one("[::ffff:1.2.3.4]")),
-		seriesRow("only one trailing dot is dropped", at("example.com.."), one("example.com.")),
+		seriesRow("only one trailing dot is dropped", at(twoDots), one("example.com.")),
 		seriesRow("an invalid host is folded and repaired", at("\xffABC.Example."), one("\uFFFDabc.example")),
 		seriesRowOpts("a named host", at("A.Example"), one(aExample), hosts),
 		seriesRowOpts(
@@ -616,39 +616,45 @@ func raceRows() []row {
 			want:     outcome{built: true, series: same},
 		},
 		{
-			name: "new routes at once at the cap", workers: racers, warm: fillRoutes, label: "url",
+			name: "new routes at once at the cap", workers: racers, warm: fillRoutes, label: labelURL,
 			requests: []request{{status: http.StatusOK, pattern: newRoute}},
 			want:     outcome{built: true, total: routes + racers, labelValues: routes + 2, labelOther: racers - 1},
 		},
 		{
-			name: "one new host at once at the cap", workers: racers, label: "host",
+			name: "one new host at once at the cap", workers: racers, label: labelHost,
 			warm:     fill(hosts, indexed("h")),
 			requests: atOnce(func(req *http.Request, _ int) { req.Host = "new.example" }),
 			want:     outcome{built: true, total: hosts + racers, labelValues: maxHost},
 		},
 		{
-			name: "new hosts at once at the cap", workers: racers, label: "host",
+			name: "new hosts at once at the cap", workers: racers, label: labelHost,
 			warm: fill(hosts, indexed("h")), requests: atOnce(indexed("n")),
 			want: outcome{built: true, total: hosts + racers, labelValues: maxHost + 1, labelOther: racers - 1},
 		},
 		{
-			name: "new hosts at once when the slots are full", workers: racers, label: "host",
+			name: "new hosts at once when the slots are full", workers: racers, label: labelHost,
 			warm: fill(maxHost, indexed("h")), requests: atOnce(indexed("n")),
 			want: outcome{built: true, total: maxHost + racers, labelValues: maxHost + 1, labelOther: racers},
 		},
 		{
-			name: "spellings of one new host at once at the cap", workers: racers, label: "host",
+			name: "spellings of one new host at once at the cap", workers: racers, label: labelHost,
 			warm: fill(hosts, indexed("h")), requests: atOnce(spelled),
 			want: outcome{built: true, total: hosts + racers, labelValues: maxHost},
 		},
 		{
-			name: "one new path at once at the cap", workers: racers, label: "url",
-			opts: []metrics.Option{metrics.WithUnmatchedPaths()},
-			warm: fill(hosts, unmatchedPath("/p")), requests: atOnce(func(req *http.Request, _ int) { req.URL.Path = "/new" }),
-			want: outcome{built: true, total: hosts + racers, labelValues: maxHost},
+			name:    "one new path at once at the cap",
+			workers: racers,
+			label:   "url",
+			opts:    []metrics.Option{metrics.WithUnmatchedPaths()},
+			warm: fill(
+				hosts,
+				unmatchedPath("/p"),
+			),
+			requests: atOnce(func(req *http.Request, _ int) { req.URL.Path = "/new" }),
+			want:     outcome{built: true, total: hosts + racers, labelValues: maxHost},
 		},
 		{
-			name: "new paths at once at the cap", workers: racers, label: "url",
+			name: "new paths at once at the cap", workers: racers, label: labelURL,
 			opts: []metrics.Option{metrics.WithUnmatchedPaths()},
 			warm: fill(hosts, unmatchedPath("/p")), requests: atOnce(unmatchedPath("/n")),
 			want: outcome{built: true, total: hosts + racers, labelValues: maxHost + 1, labelOther: racers - 1},

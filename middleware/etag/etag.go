@@ -357,8 +357,8 @@ func (c *validatorContext) FlushError() error {
 	}
 }
 
-// beginFlush makes a flush before any status the commit point of a tagged answer: flushed as it is, the headers would go
-// out without the tag, or as a 200 where the request holds it. Without a tag there is nothing to commit.
+// beginFlush makes a flush before any status the commit point of a tagged answer: flushed as it is, the headers
+// would go out without the tag, or as a 200 where the request holds it. Without a tag there is nothing to commit.
 func (c *validatorContext) beginFlush() {
 	if c.slot.tag != "" {
 		c.begin()

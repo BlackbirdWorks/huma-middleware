@@ -3,6 +3,7 @@ package metrics_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -199,21 +200,39 @@ func TestWithHosts(t *testing.T) {
 		{name: "an empty host", hosts: []string{""}, wantErr: `metrics: invalid hosts: ""`},
 		{
 			name:    "two trailing dots are refused",
-			hosts:   []string{"example.com.."},
-			wantErr: `metrics: invalid hosts: "example.com.."`,
+			hosts:   []string{twoDots},
+			wantErr: "metrics: invalid hosts: " + strconv.Quote(twoDots),
 		},
-		{name: "the one trailing dot of the port form", hosts: []string{"a.example.:80"}, host: "A.example.:80", want: "a.example:80"},
+		{
+			name:  "the one trailing dot of the port form",
+			hosts: []string{"a.example.:80"},
+			host:  "A.example.:80",
+			want:  "a.example:80",
+		},
 		{name: "a dot only", hosts: []string{"."}, wantErr: `metrics: invalid hosts: "."`},
 		{name: "an empty label", hosts: []string{"a..example"}, wantErr: `metrics: invalid hosts: "a..example"`},
 		{name: "a leading dot", hosts: []string{".example"}, wantErr: `metrics: invalid hosts: ".example"`},
 		{name: "an empty name with a port", hosts: []string{":80"}, wantErr: `metrics: invalid hosts: ":80"`},
-		{name: "a space", hosts: []string{"a b"}, wantErr: `metrics: invalid hosts: "a b"`},
-		{name: "a nul", hosts: []string{"a\x00b"}, wantErr: `metrics: invalid hosts: "a\x00b"`},
-		{name: "not utf-8", hosts: []string{"a\xffb"}, wantErr: `metrics: invalid hosts: "a\xffb"`},
-		{name: "the replacement character", hosts: []string{"a\ufffdb"}, wantErr: "metrics: invalid hosts: \"a\ufffdb\""},
-		{name: "an ipv6 literal", hosts: []string{"[::1]:80"}, host: "[::1]:80", want: "[::1]:80"},
-		{name: "a request spelled with the surplus dot", hosts: []string{"example.com"}, host: "example.com..", want: other},
-		{name: "a request that is not utf-8", hosts: []string{"ab"}, host: "a\xffb", want: other},
+		{name: "a space", hosts: []string{spaceHost}, wantErr: "metrics: invalid hosts: " + strconv.Quote(spaceHost)},
+		{name: "a nul", hosts: []string{nulHost}, wantErr: "metrics: invalid hosts: " + strconv.Quote(nulHost)},
+		{
+			name:    "not utf-8",
+			hosts:   []string{badUTF8Host},
+			wantErr: "metrics: invalid hosts: " + strconv.Quote(badUTF8Host),
+		},
+		{
+			name:    "the replacement character",
+			hosts:   []string{"a\ufffdb"},
+			wantErr: "metrics: invalid hosts: \"a\ufffdb\"",
+		},
+		{name: "an ipv6 literal", hosts: []string{v6Port}, host: v6Port, want: v6Port},
+		{
+			name:  "a request spelled with the surplus dot",
+			hosts: []string{exampleHost},
+			host:  twoDots,
+			want:  other,
+		},
+		{name: "a request that is not utf-8", hosts: []string{"ab"}, host: badUTF8Host, want: other},
 	}
 
 	for _, tt := range tests {

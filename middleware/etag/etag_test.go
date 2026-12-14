@@ -24,10 +24,12 @@ import (
 )
 
 const (
-	tag   = `"12-abc"`
-	tagA  = `"a"`
-	tagB  = `"b"`
-	tagV1 = `"v1"`
+	// eventBody is what a stream writes.
+	eventBody = "event"
+	tag       = `"12-abc"`
+	tagA      = `"a"`
+	tagB      = `"b"`
+	tagV1     = `"v1"`
 	// tagComma is an entity tag whose opaque part holds a comma.
 	tagComma = `"a,b"`
 	docPath  = "/doc"
@@ -173,11 +175,16 @@ func TestMatchesAny(t *testing.T) {
 
 // validatorCase is one request to the operation of [TestValidator], and the answer it must get.
 type validatorCase struct {
-	name        string
-	method      string
-	tag         string
-	wantBody    string
-	wantETag    string
+	name     string
+	method   string
+	tag      string
+	wantBody string
+	wantETag string
+	// flush is how a stream starts: "" writes and then flushes, "plain" flushes first through http.Flusher,
+	// "controller" flushes first through http.NewResponseController.
+	flush string
+	// compress puts the compression middleware "outside" the validator, or "inside" it; "" has none.
+	compress    string
 	ifNoneMatch []string
 	methods     []string
 	status      int
@@ -186,11 +193,6 @@ type validatorCase struct {
 	failing     bool
 	probe       bool
 	stream      bool
-	// flush is how a stream starts: "" writes and then flushes, "plain" flushes first through http.Flusher,
-	// "controller" flushes first through http.NewResponseController.
-	flush string
-	// compress puts the compression middleware "outside" the validator, or "inside" it; "" has none.
-	compress string
 }
 
 // validatorCases are the rows of [TestValidator].
@@ -260,11 +262,11 @@ func validatorCases() []validatorCase {
 		},
 		{
 			name: "a stream that writes before any status carries the tag and flushes", tag: tagV1, stream: true,
-			wantStatus: 200, wantBody: "event", wantETag: tagV1, wantBuilt: 1,
+			wantStatus: 200, wantBody: eventBody, wantETag: tagV1, wantBuilt: 1,
 		},
 		{
 			name: "a stream that writes before any status, no tag", stream: true,
-			wantStatus: 200, wantBody: "event", wantBuilt: 1,
+			wantStatus: 200, wantBody: eventBody, wantBuilt: 1,
 		},
 		{
 			name: "a context derived before the status, and a body writer taken before it", tag: tagV1,
@@ -277,7 +279,7 @@ func validatorCases() []validatorCase {
 // flush (or write) commits the headers, so the tag and the 304 must be decided there. Every way to start, for GET and
 // HEAD, held and not held, with the compression middleware outside, inside or absent.
 func streamStartCases() []validatorCase {
-	var cases []validatorCase
+	cases := make([]validatorCase, 0, 36)
 
 	for _, flush := range []string{"", "plain", "controller"} {
 		for _, compress := range []string{"", "outside", "inside"} {
@@ -289,7 +291,7 @@ func streamStartCases() []validatorCase {
 						wantStatus: http.StatusOK, wantETag: tagV1, wantBuilt: 1,
 					}
 					if method == http.MethodGet {
-						row.wantBody = "event"
+						row.wantBody = eventBody
 					}
 
 					if held {
@@ -793,7 +795,8 @@ func checkStreamCase(t *testing.T, adapter string, tt validatorCase) {
 
 	var body io.Reader = resp.Body
 
-	if resp.Header.Get("Content-Encoding") == "gzip" && tt.wantStatus != http.StatusNotModified && method == http.MethodGet {
+	if resp.Header.Get("Content-Encoding") == "gzip" && tt.wantStatus != http.StatusNotModified &&
+		method == http.MethodGet {
 		zr, zerr := gzip.NewReader(resp.Body)
 		require.NoError(t, zerr)
 
@@ -812,7 +815,7 @@ func checkStreamCase(t *testing.T, adapter string, tt validatorCase) {
 	)
 }
 
-// streamBody is the callback of a stream: it writes "event" and flushes, in the order the row says.
+// streamBody is the callback of a stream: it writes eventBody and flushes, in the order the row says.
 func streamBody(w io.Writer, flush string) {
 	flusher, _ := w.(http.Flusher)
 
@@ -823,7 +826,7 @@ func streamBody(w io.Writer, flush string) {
 		_ = http.NewResponseController(controlled{w: w}).Flush()
 	}
 
-	_, _ = io.WriteString(w, "event")
+	_, _ = io.WriteString(w, eventBody)
 
 	if flush == "" {
 		flusher.Flush()
