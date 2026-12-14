@@ -189,6 +189,19 @@ func (s *statusRecorder) WriteHeader(code int) {
 	s.ResponseRecorder.WriteHeader(code)
 }
 
+// statusHijacker is a hijackable writer that keeps the last status written to it, so that a status written after a
+// hijack is seen.
+type statusHijacker struct {
+	*writers.Hijacker
+
+	last int
+}
+
+func (s *statusHijacker) WriteHeader(code int) {
+	s.last = code
+	s.Hijacker.WriteHeader(code)
+}
+
 func get2(h http.Handler, w http.ResponseWriter) (http.ResponseWriter, any) {
 	var panicValue any
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody)
@@ -813,9 +826,12 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 			logger, _ := newLogger()
 			h := recovery.Handler(recovery.WithLogger(logger))(tt.next)
 			rec := &statusRecorder{ResponseRecorder: httptest.NewRecorder()}
+			hj := &statusHijacker{Hijacker: &writers.Hijacker{ResponseRecorder: rec.ResponseRecorder}}
 			var w http.ResponseWriter = rec
+			last := func() int { return rec.last }
 			if tt.hijackable {
-				w = &writers.Hijacker{ResponseRecorder: rec.ResponseRecorder}
+				w = hj
+				last = func() int { return hj.last }
 			}
 			_, p := get2(h, w)
 			if tt.wantAbort {
@@ -823,7 +839,7 @@ func runHandlerInterimStatusAndHijack(t *testing.T) {
 			} else {
 				require.Nil(t, p)
 			}
-			assert.Equal(t, tt.wantStatus, rec.last)
+			assert.Equal(t, tt.wantStatus, last())
 		})
 	}
 }
