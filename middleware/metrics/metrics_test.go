@@ -398,6 +398,18 @@ func sizeRows() []row {
 				},
 			},
 		},
+		{
+			// net/http takes the body that a handler writes to a HEAD request and sends none of it: the client reads no byte
+			name: "head answer has no body",
+			requests: []request{{
+				handler: writing(func(w http.ResponseWriter) { _, _ = w.Write([]byte("hello")) }),
+				method:  http.MethodHead, path: "/x", body: "abc",
+			}},
+			want: outcome{
+				built: true, distinct: 1, total: 1,
+				hist: &hist{count: 1, duration: 1, response: 0, request: fixed + 3},
+			},
+		},
 		sizeRow("write", func(w http.ResponseWriter) { _, _ = w.Write([]byte("hello")) }, 0, 5, fixed+3),
 		sizeRow("write string", func(w http.ResponseWriter) { _, _ = io.WriteString(w, "hello!") }, 0, 6, fixed+3),
 		sizeRow("read from", func(w http.ResponseWriter) {

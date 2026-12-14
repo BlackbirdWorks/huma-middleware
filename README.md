@@ -657,6 +657,9 @@ func ExampleBodyTag() {
 }
 ```
 
+Register `etag.Validator()` in the operation, or after the compression middleware: a tag that an outer middleware sets is not
+seen by compression, so it stays strong on compressed bytes.
+
 For a huma operation whose handler knows the tag before it builds the answer, add `etag.Validator()` (it returns the
 middleware and an error for invalid options) and call `etag.Revalidate(ctx, tag)` in the handler: it reports whether the
 request holds the tag, and the middleware sends the `ETag` header with a 200 or a 304 only and drops any body written to

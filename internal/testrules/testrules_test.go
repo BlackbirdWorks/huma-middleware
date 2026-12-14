@@ -60,6 +60,7 @@ func repoRules() testrules.Rules {
 		"middleware:TestInterfaces": "cross-package: Flush, write deadline, ReadFrom, Hijack through each wrapper",
 		"middleware:TestLogs":       "cross-package: the request logger and the access log together, in both orders",
 		"middleware:TestCombined":   "cross-package: every middleware in one chain",
+		"middleware:TestOrders":     "cross-package: metrics, access log, compression, etag validator in each order",
 		"middleware:TestNewContext": "cross-package: every middleware on a context made by logging.NewContext",
 		"middleware:TestAborts":     "cross-package: panic after hijack and a client that goes away, access log and recovery",
 		"middleware:TestChainEquiv": "cross-package: the full server chain, every record, span and metric as before",

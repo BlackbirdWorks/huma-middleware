@@ -56,7 +56,7 @@ service_requests_total{code="500",host="example.com",method="GET",url="/boom"} v
 service_response_size_bytes{code="200",host="example.com",method="GET",url="/files/*"} count=1 sum=6000 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
 service_response_size_bytes{code="200",host="example.com",method="GET",url="/items/:id"} count=2 sum=8 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
 service_response_size_bytes{code="200",host="example.com",method="GET",url="unmatched"} count=2 sum=12 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
-service_response_size_bytes{code="200",host="example.com",method="HEAD",url="/items/:id"} count=1 sum=4 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
+service_response_size_bytes{code="200",host="example.com",method="HEAD",url="/items/:id"} count=1 sum=0 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
 service_response_size_bytes{code="200",host="example.com",method="POST",url="/v1/records/:itemKey/eval"} count=2 sum=6000 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
 service_response_size_bytes{code="200",host="other.example",method="GET",url="/items/:id"} count=1 sum=4 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07
 service_response_size_bytes{code="204",host="example.com",method="GET",url="/dir/"} count=1 sum=0 buckets=1024,2048,5120,10240,102400,512000,1.048576e+06,2.62144e+06,5.24288e+06,1.048576e+07

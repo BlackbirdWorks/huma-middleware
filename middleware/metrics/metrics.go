@@ -36,6 +36,9 @@
 // (a websocket upgrade) is not counted either: no status was sent to the client, and the middleware does not invent
 // one; a hijacked connection that ends normally is counted with the status 200.
 //
+// The response size is the bytes of the body that were sent: none for a HEAD request (net/http drops what the handler
+// writes to it), a 204 or a 304, and the bytes after compression when a compression middleware is inside this one.
+//
 // # Cost
 //
 // The series of a request are found without a lock and without building a label: the label values are resolved to the
@@ -198,7 +201,12 @@ func (c *collector) observe(w *respwriter.Slot, r *http.Request, reqSize float64
 		url:    routeValue(r, c.routes, c.paths, admit),
 	}
 
+	// net/http takes the bytes that a handler writes to a HEAD request and sends none of them: the response size is what
+	// the client can read, so a HEAD answer has none
 	size := float64(w.Size())
+	if r.Method == http.MethodHead {
+		size = 0
+	}
 
 	if entry, ok := c.series.get(key); ok {
 		entry.duration.Observe(elapsed)
