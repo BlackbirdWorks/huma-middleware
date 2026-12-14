@@ -38,9 +38,10 @@
 // ETag, Last-Modified and Cache-Control of a representation that never came (a shared cache would store the error
 // under the policy of the success), Set-Cookie, Location, declared trailers, and the rest. A header of the outer
 // middleware that the handler changed is given back as it was at entry. This is exact and needs no list of header
-// names: the entry set is recorded without an allocation for up to eight headers, and copied once for more. The
-// function given with [WithHandler] or [WithRequestHandler] runs after this cleaning, so what it sets stays. A
-// response that had already started is not touched.
+// names: the entry set is recorded without an allocation for up to eight headers with one value each, and copied once
+// for more, or for a header with no value or with several. The function given with [WithHandler] or
+// [WithRequestHandler] runs after this cleaning, so what it sets stays. A response that had already started is not
+// touched.
 //
 // [New] reaches the header map of the response through the contexts it wraps (they offer Unwrap, as the adapters'
 // Unwrap helpers need) and the body writer of the adapter's context, which is its [net/http.ResponseWriter] for humago,
