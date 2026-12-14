@@ -248,9 +248,14 @@ func sameOrigin(target string) bool {
 // "/%5Chost": the raw one is read by a browser as "//host" wherever a later layer copies the request target into a
 // Location.
 func rawBackslash(requestURI string) bool {
-	pathPart, _, _ := strings.Cut(requestURI, "?")
+	// The search for a backslash is the fast one and the usual answer is no: the query is looked for only after a hit.
+	i := strings.IndexByte(requestURI, '\\')
+	if i < 0 {
+		return false
+	}
+	q := strings.IndexByte(requestURI, '?')
 
-	return strings.IndexByte(pathPart, '\\') >= 0
+	return q < 0 || i < q
 }
 
 // hasControl reports whether s holds a control character or a DEL.
