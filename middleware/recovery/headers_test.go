@@ -685,6 +685,111 @@ func runEntryHeadersExact(t *testing.T) {
 	}
 }
 
+// singleRow is a row of [runEntryHeadersSingleValued].
+type singleRow struct {
+	change headerChange
+	add    http.Header
+	name   string
+	n      int
+	huma   bool
+}
+
+// singleRows are the rows of [runEntryHeadersSingleValued]: n headers with one value each, alone and with a header
+// that has several values, a nil and an empty slice, both forms, every change of the handler.
+func singleRows() []singleRow {
+	odds := []struct {
+		add  http.Header
+		name string
+	}{
+		{name: "", add: nil},
+		{name: "multi ", add: http.Header{"X-Multi": {"a", "b"}}},
+		{name: "nil ", add: http.Header{"X-Nil": nil}},
+		{name: "empty ", add: http.Header{"X-Empty": {}}},
+	}
+	sizes := []int{0, 1, 4, 5, 8, 9}
+	changes := headerChanges()
+	tests := make([]singleRow, 0, 2*len(sizes)*len(odds)*len(changes))
+	for _, huma := range []bool{false, true} {
+		form := "http "
+		if huma {
+			form = "huma "
+		}
+		for _, n := range sizes {
+			for _, odd := range odds {
+				for _, change := range changes {
+					tests = append(tests, singleRow{
+						name: form + strconv.Itoa(n) + " " + odd.name + change.name,
+						n:    n, add: odd.add, change: change, huma: huma,
+					})
+				}
+			}
+		}
+	}
+
+	return tests
+}
+
+// serveSingle runs one request that changes the headers with tt.change, panics and has the answer written by a
+// function that appends to every header: in the huma form or in the net/http form.
+func serveSingle(tt singleRow, w *httptest.ResponseRecorder) {
+	late := func(h http.Header) { // what the function that writes the answer appends goes to a new array
+		for k, v := range h {
+			h[k] = append(v, "late")
+		}
+	}
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", http.NoBody)
+	logger, _ := newLogger()
+	if tt.huma {
+		mw := recovery.New(nil, recovery.WithLogger(logger),
+			recovery.WithHandler(func(huma.Context, any) { late(w.Header()) }))
+		mw(humatest.NewContext(&huma.Operation{}, req, w), func(huma.Context) {
+			tt.change.do(w.Header())
+			panic(valBoom)
+		})
+
+		return
+	}
+	reqHandler := func(w http.ResponseWriter, _ *http.Request, _ any) { late(w.Header()) }
+	h := recovery.Handler(recovery.WithLogger(logger), recovery.WithRequestHandler(reqHandler))(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			tt.change.do(w.Header())
+			panic(valBoom)
+		}))
+	h.ServeHTTP(w, req)
+}
+
+// runEntryHeadersSingleValued checks the headers given back for the entries that fit the slots of the middleware: n
+// headers with one value each (none; one; exactly as many as live in the guard and one more; as many as are noted one
+// by one and one more, which are copied as a whole), alone and with a header that has several values, a nil and an
+// empty slice (which are copied as a whole too), in both forms, whatever the handler did to them.
+func runEntryHeadersSingleValued(t *testing.T) {
+	t.Helper()
+
+	for _, tt := range singleRows() {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			entry := http.Header{}
+			for i := range tt.n {
+				entry[outerName(i)] = []string{"outer-" + strconv.Itoa(i)}
+			}
+			maps.Copy(entry, tt.add)
+			want := entry.Clone()
+			maps.Copy(want, tt.add)
+			want[headerCacheControl] = []string{"no-store"}
+			want["X-Content-Type-Options"] = []string{"nosniff"}
+			for k, v := range want {
+				want[k] = append(v, "late")
+			}
+			w := httptest.NewRecorder()
+			maps.Copy(w.Header(), entry)
+			serveSingle(tt, w)
+
+			assert.Equal(t, want, w.Header())
+		})
+	}
+}
+
 // selfContext is a context whose Unwrap returns itself: a loop in the chain.
 type selfContext struct{ baseCtx }
 

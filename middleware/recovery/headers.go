@@ -8,9 +8,14 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 )
 
-// maxKept is how many response headers present when a request enters the middleware are remembered without an
-// allocation. More than that are copied once (a rare, one-off cost): the usual outer middleware sets a handful.
+// maxKept is how many response headers present when a request enters the middleware are remembered one by one. More
+// are copied once with [http.Header.Clone] (a rare, one-off cost): the usual outer middleware sets a handful.
 const maxKept = 8
+
+// maxInline is how many of them live inside the guard of the request: the guard is allocated for each request, so
+// every inline slot is zeroed and scanned by the collector on every request, also when nothing panics. Five to
+// [maxKept] headers cost one allocation of their own, exactly as large as they need.
+const maxInline = 4
 
 const (
 	headerCacheControl       = "Cache-Control"
@@ -22,47 +27,77 @@ const (
 	encodingIdentity         = "identity"
 )
 
+// slot is a response header with its one value, as it was when the request entered. A string header is an exact copy
+// of the text (strings are immutable), so a handler that changes the value of the response header in place, or appends
+// to its slice, cannot change what is given back.
+type slot struct{ key, val string }
+
 // entryHeaders remembers the response headers present when a request enters the middleware: what the middleware
-// outside it set (request ID, CORS, security headers, Vary of a compressor). It costs no allocation for up to
-// [maxKept] headers holding up to [maxKept] values in all: the keys and the values are copied (a handler that changes
-// a value of the response header in place, or appends to its slice, cannot change what is given back). More are
-// copied once (a rare, one-off cost). It lives in the guard (huma, allocated for each request and never reused) or on
-// the stack (net/http form) of one request.
+// outside it set (request ID, CORS, security headers, Vary of a compressor). No headers cost nothing, and up to
+// [maxInline] headers with one value each cost no allocation. More headers than that, up to [maxKept], cost one
+// allocation. A header with no value, a nil or an empty slice, or with several values, and more than [maxKept]
+// headers, are copied once with [http.Header.Clone] (a rare, one-off cost). It lives in the guard (huma, allocated for
+// each request and never reused) or on the stack (net/http form) of one request.
 type entryHeaders struct {
 	h      http.Header // the live header map of the response, nil when it cannot be reached
-	over   http.Header // a copy, when more than maxKept headers or values were present
-	keys   [maxKept]string
-	vals   [maxKept]string
-	counts [maxKept]int // the number of values of each key, noValues for a nil slice
-	nkeys  int
-	nvals  int
+	over   http.Header // a copy, for the headers that do not fit the slots
+	inline [maxInline]slot
+	more   []slot // the headers, when there are more than maxInline of them
+	n      int    // the number of slots of inline in use
 }
-
-// noValues marks a header that was present with a nil slice, which is not the same as an empty one.
-const noValues = -1
 
 // take notes the headers of h, the live header map of the response (nil: unreachable, nothing is noted).
 func (e *entryHeaders) take(h http.Header) {
 	e.h = h
+	if len(h) == 0 {
+		return
+	}
 	if len(h) > maxKept {
 		e.over = h.Clone()
 
 		return
 	}
+	if len(h) > maxInline {
+		e.takeMore(h)
+
+		return
+	}
+	// The slots are written by index: slicing the array of the entry would make the entry escape to the heap in the
+	// net/http form.
+	i := 0
 	for k, v := range h {
-		if e.nvals+len(v) > maxKept {
+		if len(v) != 1 {
 			e.over = h.Clone()
 
 			return
 		}
-		e.keys[e.nkeys] = k
-		e.counts[e.nkeys] = noValues
-		if v != nil {
-			e.counts[e.nkeys] = len(v)
-		}
-		e.nkeys++
-		e.nvals += copy(e.vals[e.nvals:], v)
+		e.inline[i] = slot{key: k, val: v[0]}
+		i++
 	}
+	e.n = i
+}
+
+// takeMore notes the headers of h when there are more than [maxInline] of them.
+func (e *entryHeaders) takeMore(h http.Header) {
+	more := make([]slot, 0, len(h))
+	for k, v := range h {
+		if len(v) != 1 {
+			e.over = h.Clone()
+
+			return
+		}
+		more = append(more, slot{key: k, val: v[0]})
+	}
+	e.more = more
+}
+
+// slots returns the headers noted by take.
+func (e *entryHeaders) slots() []slot {
+	if e.more != nil {
+		return e.more
+	}
+
+	return e.inline[:e.n]
 }
 
 // reachable reports whether the live header map is known.
@@ -76,22 +111,17 @@ func (e *entryHeaders) reset() {
 		clear(e.h)
 		maps.Copy(e.h, e.over)
 	} else {
+		s := e.slots()
 		for k := range e.h {
-			if !e.has(k) {
+			if !slices.ContainsFunc(s, func(sl slot) bool { return sl.key == k }) {
 				delete(e.h, k)
 			}
 		}
 		// one allocation for all the values; each slice is cut to its own length, so that an append goes to a new array
-		all := slices.Clone(e.vals[:e.nvals])
-		for i, k := range e.keys[:e.nkeys] {
-			c := e.counts[i]
-			if c == noValues {
-				e.h[k] = nil
-
-				continue
-			}
-			n := c
-			e.h[k], all = all[:n:n], all[n:]
+		all := make([]string, len(s))
+		for i, sl := range s {
+			all[i] = sl.val
+			e.h[sl.key] = all[i : i+1 : i+1]
 		}
 	}
 	// The length of the answer is the one of its own body: the server frames it; a length that an outer middleware set
@@ -99,10 +129,6 @@ func (e *entryHeaders) reset() {
 	e.h.Del(headerContentLength)
 	e.h.Set(headerCacheControl, cacheNoStore)
 	e.h.Set(headerContentTypeOptions, nosniff)
-}
-
-func (e *entryHeaders) has(key string) bool {
-	return slices.Contains(e.keys[:e.nkeys], key)
 }
 
 // headerMap returns the live response header map behind a huma context, found without importing an adapter: the
