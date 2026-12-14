@@ -1,6 +1,8 @@
 package logcapture_test
 
 import (
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 
@@ -12,13 +14,51 @@ import (
 
 const keyMsg = "msg"
 
+// failRecorder is a [testing.TB] that records a failure instead of failing the test that runs the helper.
+type failRecorder struct {
+	testing.TB
+
+	failed bool
+}
+
+func (f *failRecorder) Errorf(string, ...any) { f.failed = true }
+
+func (f *failRecorder) FailNow() {
+	f.failed = true
+	runtime.Goexit()
+}
+
+// linesFail reports whether Lines fails the test for what was written.
+func linesFail(t *testing.T, written string) bool {
+	t.Helper()
+
+	var buf logcapture.Buffer
+
+	_, err := buf.Write([]byte(written))
+	require.NoError(t, err)
+
+	rec := &failRecorder{TB: t}
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		buf.Lines(rec)
+	}()
+
+	<-done
+
+	return rec.failed
+}
+
 func TestBuffer_Lines(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name   string
-		writes []string
-		want   []map[string]any
+		name     string
+		writes   []string
+		want     []map[string]any
+		wantFail bool
 	}{
 		{name: "nothing written", want: nil},
 		{
@@ -31,11 +71,22 @@ func TestBuffer_Lines(t *testing.T) {
 			writes: []string{"{\"msg\":\"a\"}\n\n\n{\"msg\":\"b\"}\n"},
 			want:   []map[string]any{{keyMsg: "a"}, {keyMsg: "b"}},
 		},
+		{name: "null is not an object", writes: []string{"null\n"}, wantFail: true},
+		{name: "null after a record", writes: []string{"{\"msg\":\"a\"}\nnull\n"}, wantFail: true},
+		{name: "an array is not an object", writes: []string{"[1]\n"}, wantFail: true},
+		{name: "a string is not an object", writes: []string{"\"x\"\n"}, wantFail: true},
+		{name: "text is not json", writes: []string{"plain text\n"}, wantFail: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
+
+			if tt.wantFail {
+				assert.True(t, linesFail(t, strings.Join(tt.writes, "")))
+
+				return
+			}
 
 			var buf logcapture.Buffer
 

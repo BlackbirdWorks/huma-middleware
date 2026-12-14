@@ -45,8 +45,10 @@ func (b *Buffer) Lines(tb testing.TB) []map[string]any {
 			continue
 		}
 
-		record := map[string]any{}
+		var record map[string]any
 		require.NoError(tb, json.Unmarshal(line, &record))
+		// A JSON null decodes without an error and leaves the map nil: it is not an object.
+		require.NotNil(tb, record, "the log line %q is not a JSON object", line)
 
 		out = append(out, record)
 	}
