@@ -240,13 +240,10 @@ func (l *routeLabels) store(r *http.Request) string {
 	defer l.mu.Unlock()
 
 	cur := *l.snap.Load()
-	if kept, ok := cur[r.Pattern]; ok {
-		// another request stored this pattern between the lookup that missed and the lock: it keeps its label, whether or
-		// not the set has since filled up
-		return kept
-	}
-
-	if len(cur) >= maxRouteLabels {
+	// a pattern that another request stored between the lookup that missed and this lock keeps its label, whether or not
+	// the set has since filled up: only a pattern that is not in the set is refused at the cap (the second of two
+	// requests for the same new pattern is not "other"). Storing it again is the same entry.
+	if _, held := cur[r.Pattern]; !held && len(cur) >= maxRouteLabels {
 		// a pattern that the mux was not registered with (the mux redirect of a CONNECT request names a path of the
 		// client) can not make a series past the bound
 		return otherLabel
