@@ -28,6 +28,7 @@ import (
 
 	"github.com/blackbirdworks/huma-middleware/internal/reqlog"
 	"github.com/blackbirdworks/huma-middleware/middleware/accesslog"
+	"github.com/blackbirdworks/huma-middleware/middleware/etag"
 	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
 )
 
@@ -40,6 +41,7 @@ const (
 	wantAgent     = "test-agent"
 	wantReqID     = "req-1"
 	remoteAddr    = "192.0.2.7:1234"
+	tagV1         = `"v1"`
 )
 
 type out struct {
@@ -1029,6 +1031,7 @@ func runEarlyHintsAreNotTheStatus(t *testing.T) {
 			assert.Equal(t, tt.wantStatus, got[0].Status)
 		})
 	}
+	t.Run("validator outside", runValidatorOutside)
 }
 
 // errCopy is what the source of a copy fails with midway.
@@ -1203,4 +1206,73 @@ func headAbortedOnARealServer(t *testing.T, http2 bool) {
 	assert.Equal(t, http.MethodHead, rec.Method)
 	assert.Equal(t, [2]int64{http.StatusOK, 0}, [2]int64{int64(rec.Status), rec.Size})
 	assert.Empty(t, records, "one record")
+}
+
+// runValidatorOutside checks the order validator, access log, handler (the etag validator outside the access log): the
+// validator chooses a 304 when the first body bytes are written and drops them, through its own context, so the record
+// must still tell what the client got: the final status (an interim one the handler sent first never is) and no body
+// for a 304.
+func runValidatorOutside(t *testing.T) {
+	t.Helper()
+
+	tests := []struct {
+		name       string
+		match      string
+		interim    int
+		wantStatus int
+		wantSize   int64
+	}{
+		{name: "304 after 103", match: tagV1, interim: http.StatusEarlyHints, wantStatus: http.StatusNotModified},
+		{name: "304 after 102", match: tagV1, interim: http.StatusProcessing, wantStatus: http.StatusNotModified},
+		{name: "304 after 100", match: tagV1, interim: http.StatusContinue, wantStatus: http.StatusNotModified},
+		{name: "304", match: tagV1, wantStatus: http.StatusNotModified},
+		{name: "200 after 103", interim: http.StatusEarlyHints, wantStatus: http.StatusOK, wantSize: 5},
+		{name: "200", wantStatus: http.StatusOK, wantSize: 5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			validator, err := etag.Validator()
+			require.NoError(t, err)
+
+			var mu sync.Mutex
+			var got []accesslog.Record
+			mux := http.NewServeMux()
+			api := humago.New(mux, huma.DefaultConfig("t", "1"))
+			api.UseMiddleware(validator, accesslog.New(
+				accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+					mu.Lock()
+					defer mu.Unlock()
+					got = append(got, *r)
+				}),
+			), func(ctx huma.Context, _ func(huma.Context)) {
+				etag.Revalidate(ctx.Context(), tagV1)
+				if tt.interim != 0 {
+					ctx.SetStatus(tt.interim)
+				}
+				_, _ = ctx.BodyWriter().Write([]byte("hello"))
+			})
+			huma.Register(api, huma.Operation{OperationID: "x", Method: http.MethodGet, Path: "/x"},
+				func(context.Context, *struct{}) (*struct{}, error) { return &struct{}{}, nil })
+
+			srv := httpserver.Start(t, mux)
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/x", http.NoBody)
+			require.NoError(t, err)
+			if tt.match != "" {
+				req.Header.Set("If-None-Match", tt.match)
+			}
+			resp, err := srv.Client().Do(req)
+			require.NoError(t, err)
+			_, _ = io.Copy(io.Discard, resp.Body)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, tt.wantStatus, resp.StatusCode)
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, got, 1)
+			assert.Equal(t, tt.wantStatus, got[0].Status)
+			assert.Equal(t, tt.wantSize, got[0].Size)
+		})
+	}
 }

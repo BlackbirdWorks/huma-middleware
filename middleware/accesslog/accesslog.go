@@ -14,7 +14,10 @@
 // The response size is the bytes of the body that were sent to the client: those the next writer took (when compression
 // runs inside this middleware that is the compressed size), none for a HEAD request (net/http drops what the handler
 // writes to it; the method is the one the request came in with, so a middleware outside this one that rewrites it
-// makes the size wrong), a 204 or a 304.
+// makes the size wrong), a 204 or a 304 (also when a middleware outside this one, the etag validator, chooses the 304
+// while the body is written, and drops the bytes it reports as written). The status is the final one: an informational
+// status (100, 102, 103) is never recorded, and a status that a middleware outside this one decides later is the one
+// logged.
 //
 // # Cost
 //
@@ -228,9 +231,11 @@ func (w *wrapper) StreamBody(fn func(io.Writer)) {
 
 // accepted is the status the writer behind took: a status that it refused (net/http panics for a code outside 100 to
 // 999) is none that the client saw, though an adapter's context keeps the code it was given. A request that set no
-// status through this middleware's context gets the one the adapter reports (a status set before this middleware).
+// status through this middleware's context, or only an informational one, gets the one the context outside reports (a
+// status set before this middleware, or one that a middleware outside chose later, as the etag validator does for a 304
+// when the body starts).
 func (c *call) accepted(hctx huma.Context) int {
-	if c.status == 0 && !c.refused {
+	if (c.status == 0 || startwriter.Interim(c.status)) && !c.refused {
 		return hctx.Status()
 	}
 
@@ -304,10 +309,12 @@ func (a *accessLog) finish(hctx huma.Context, c *call, src reqlog.Source, reqID 
 	r := &c.record
 	written := c.counter.n.Load()
 	size := written
-	if c.head {
-		size = 0 // net/http takes the bytes that a handler writes to a HEAD request and sends none of them
-	}
 	status := c.accepted(hctx)
+	if c.head || status == http.StatusNoContent || status == http.StatusNotModified {
+		// net/http takes the bytes that a handler writes to a HEAD request and sends none of them; a 204 and a 304 have no
+		// body, and a middleware outside this one (the etag validator) drops them while it reports them written
+		size = 0
+	}
 	if startwriter.Interim(status) {
 		status = 0 // an early hint is not the final status: the response is a 200 unless a final status follows
 	}
