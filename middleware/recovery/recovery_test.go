@@ -222,6 +222,8 @@ func TestNew(t *testing.T) {
 		name string
 	}{
 		{name: "recovered responses", run: runRecoveredResponses},
+		{name: "recovered headers", run: runRecoveredHeaders},
+		{name: "failed write then panic", run: runFailedWriteThenPanic},
 		{name: "abort handler", run: runAbortHandlerIsRaisedAgain},
 		{name: "request logger", run: runRequestLogger},
 		{name: "tracing", run: runWithTracing},
@@ -1339,6 +1341,73 @@ func TestHijacked(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tt.want, tt.req.onARealServer(t, false))
+		})
+	}
+}
+
+// runFailedWriteThenPanic checks that a handler whose body write fails (the client is gone) and then panics gets no
+// second answer: the response counts as started, the panic is logged once, the connection is aborted the way net/http
+// does, and nothing is written over the failed write.
+func runFailedWriteThenPanic(t *testing.T) {
+	t.Helper()
+
+	tests := []struct {
+		name     string
+		huma     bool
+		readFrom bool // the body is copied through ReadFrom, which fails midway
+	}{
+		{name: "net/http write", huma: false},
+		{name: "net/http read from", readFrom: true},
+		{name: "huma write", huma: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			logger, buf := newLogger()
+			var statuses []int
+			var notified []bool
+			rec := httptest.NewRecorder()
+			w := writers.Failing{ResponseRecorder: rec, Err: io.ErrClosedPipe, Statuses: &statuses}
+			opts := []recovery.Option{
+				recovery.WithLogger(logger),
+				recovery.WithOnPanic(
+					func(_ context.Context, _ any, started bool) { notified = append(notified, started) },
+				),
+			}
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody)
+
+			var recovered any
+			var writeErr error
+			func() {
+				defer func() { recovered = recover() }()
+				if tt.huma {
+					op := &huma.Operation{OperationID: "x", Path: "/x"}
+					recovery.New(nil, opts...)(humatest.NewContext(op, req, w), func(ctx huma.Context) {
+						_, err := ctx.BodyWriter().Write([]byte("body"))
+						require.ErrorIs(t, err, io.ErrClosedPipe)
+						panic(valBoom)
+					})
+
+					return
+				}
+				recovery.Handler(opts...)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if tt.readFrom {
+						_, writeErr = io.Copy(w, strings.NewReader("body"))
+					} else {
+						_, writeErr = w.Write([]byte("body"))
+					}
+					panic(valBoom)
+				})).ServeHTTP(w, req)
+			}()
+			if !tt.huma {
+				require.ErrorIs(t, writeErr, io.ErrClosedPipe)
+			}
+
+			assert.Equal(t, http.ErrAbortHandler, recovered, "the connection is aborted, with no other panic")
+			assert.Empty(t, statuses, "no second answer is attempted")
+			assert.NotContains(t, rec.Body.String(), "Internal Server Error")
+			assert.Equal(t, []bool{true}, notified)
+			assert.Len(t, buf.records(t), 1, "the panic is logged once")
 		})
 	}
 }

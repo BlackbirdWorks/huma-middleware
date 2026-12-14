@@ -67,3 +67,30 @@ func copyThrough(dst io.Writer, src io.Reader, calls *int) (int64, error) {
 
 	return io.Copy(struct{ io.Writer }{dst}, struct{ io.Reader }{src})
 }
+
+// Failing is a recorder whose body writes fail, as a write to a client that went away does: Write reports Err and
+// takes nothing, ReadFrom takes the first byte of src and then reports Err. It notes every status it is given.
+type Failing struct {
+	*httptest.ResponseRecorder
+
+	// Err is what Write and ReadFrom return.
+	Err error
+	// Statuses is every status given to WriteHeader, in order.
+	Statuses *[]int
+}
+
+// WriteHeader notes the status and passes it on.
+func (f Failing) WriteHeader(code int) {
+	*f.Statuses = append(*f.Statuses, code)
+	f.ResponseRecorder.WriteHeader(code)
+}
+
+// Write fails.
+func (f Failing) Write([]byte) (int, error) { return 0, f.Err }
+
+// ReadFrom copies one byte of src, then fails midway.
+func (f Failing) ReadFrom(src io.Reader) (int64, error) {
+	n, _ := io.CopyN(f.ResponseRecorder, src, 1)
+
+	return n, f.Err
+}

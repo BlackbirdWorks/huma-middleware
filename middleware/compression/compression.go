@@ -519,6 +519,16 @@ func (r *response) StreamBody(fn func(io.Writer)) {
 // (humago.Unwrap, humachi.Unwrap) follow to reach the request and the writer.
 func (r *response) Unwrap() huma.Context { return r.base }
 
+// ForgetHeaders drops the headers noted from the handler side of the chain, for the recovery middleware, which
+// answers a panic with a response of its own: a Content-Length or an ETag held back for a body that never came, and the
+// content type, encoding and cache policy that would decide how the answer that follows is compressed. It is called
+// only while nothing was written, so the decision is still open.
+func (r *response) ForgetHeaders() {
+	r.contentLength, r.hasLength = "", false
+	r.etag, r.hasETag = "", false
+	r.cacheControl, r.contentType, r.contentEncoding = "", "", ""
+}
+
 // SetWriteDeadline forwards to the writer under the response, so huma's SSE
 // support can still apply its per-send write timeout through the compressed body writer.
 func (r *response) SetWriteDeadline(t time.Time) error {

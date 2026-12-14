@@ -505,6 +505,8 @@ func TestHandler(t *testing.T) {
 		{name: "panic", run: runHandlerPanicIsRecorded},
 		{name: "read from", run: runHandlerReadFrom},
 		{name: "head method changed by the handler", run: runHandlerHeadMethodChanged},
+		{name: "head aborted after a write over http1", run: runHandlerHeadAbortedOverHTTP1},
+		{name: "head aborted after a write over http2", run: runHandlerHeadAbortedOverHTTP2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1164,4 +1166,41 @@ func runHandlerReadFrom(t *testing.T) {
 			assert.Equal(t, tt.wantLogged, recs[0].Size, "the record keeps the bytes the client got")
 		})
 	}
+}
+
+// runHandlerHeadAbortedOverHTTP1 is [runHandlerHeadAbortedOverHTTP2] on HTTP/1.1.
+func runHandlerHeadAbortedOverHTTP1(t *testing.T) {
+	t.Helper()
+	headAbortedOnARealServer(t, false)
+}
+
+// runHandlerHeadAbortedOverHTTP2 checks, on a real HTTP/2 server, that a HEAD answer the handler wrote to before it
+// aborted is logged by the plain form with the 200 that was begun and a size of 0 (a HEAD has no body).
+func runHandlerHeadAbortedOverHTTP2(t *testing.T) {
+	t.Helper()
+	headAbortedOnARealServer(t, true)
+}
+
+func headAbortedOnARealServer(t *testing.T, http2 bool) {
+	t.Helper()
+
+	records := make(chan accesslog.Record, 2)
+	emit := accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) { records <- *r })
+	h := accesslog.Handler(emit)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("a"))
+		panic(http.ErrAbortHandler)
+	}))
+	srv := httpserver.StartWith(t, h, httpserver.Options{HTTP2: http2})
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodHead, srv.URL+"/x", http.NoBody)
+	require.NoError(t, err)
+	res, err := srv.Client().Do(req)
+	if err == nil {
+		require.NoError(t, res.Body.Close())
+	}
+	rec := <-records
+
+	assert.Equal(t, http.MethodHead, rec.Method)
+	assert.Equal(t, [2]int64{http.StatusOK, 0}, [2]int64{int64(rec.Status), rec.Size})
+	assert.Empty(t, records, "one record")
 }
