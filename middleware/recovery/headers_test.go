@@ -773,9 +773,10 @@ func runEntryHeadersSingleValued(t *testing.T) {
 			for i := range tt.n {
 				entry[outerName(i)] = []string{"outer-" + strconv.Itoa(i)}
 			}
-			maps.Copy(entry, tt.add)
+			// the rows share their header maps: the handler changes values in place, so each request gets its own copy
+			maps.Copy(entry, tt.add.Clone())
 			want := entry.Clone()
-			maps.Copy(want, tt.add)
+			maps.Copy(want, tt.add.Clone())
 			want[headerCacheControl] = []string{"no-store"}
 			want["X-Content-Type-Options"] = []string{"nosniff"}
 			for k, v := range want {
