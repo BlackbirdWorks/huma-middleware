@@ -342,7 +342,7 @@ func compressionCases() []perfCase {
 		{
 			name:   "compression/zstd-20k",
 			target: pathBig,
-			ae:     "zstd",
+			ae:     zstdName,
 			build:  compressed(),
 		},
 	}

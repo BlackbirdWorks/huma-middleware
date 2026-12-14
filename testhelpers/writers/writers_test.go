@@ -102,3 +102,77 @@ func TestBoth_ReadFrom(t *testing.T) {
 		})
 	}
 }
+
+var errGone = errors.New("client gone")
+
+func TestFailing_WriteHeader(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		codes []int
+	}{
+		{name: "none"},
+		{name: "one", codes: []int{http.StatusTeapot}},
+		{name: "two in order", codes: []int{http.StatusContinue, http.StatusOK}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var got []int
+			f := writers.Failing{ResponseRecorder: httptest.NewRecorder(), Err: errGone, Statuses: &got}
+			for _, c := range tt.codes {
+				f.WriteHeader(c)
+			}
+			assert.Equal(t, tt.codes, got)
+		})
+	}
+}
+
+func TestFailing_Write(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "empty"},
+		{name: "bytes", body: "hello"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			rec := httptest.NewRecorder()
+			f := writers.Failing{ResponseRecorder: rec, Err: errGone, Statuses: new([]int)}
+			n, err := f.Write([]byte(tt.body))
+			require.ErrorIs(t, err, errGone)
+			assert.Zero(t, n)
+			assert.Empty(t, rec.Body.String())
+		})
+	}
+}
+
+func TestFailing_ReadFrom(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		src   string
+		want  string
+		wantN int64
+	}{
+		{name: "empty source", wantN: 0, want: ""},
+		{name: "one byte then the failure", src: "hello", wantN: 1, want: "h"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			rec := httptest.NewRecorder()
+			f := writers.Failing{ResponseRecorder: rec, Err: errGone, Statuses: new([]int)}
+			n, err := f.ReadFrom(strings.NewReader(tt.src))
+			require.ErrorIs(t, err, errGone)
+			assert.Equal(t, tt.wantN, n)
+			assert.Equal(t, tt.want, rec.Body.String())
+		})
+	}
+}

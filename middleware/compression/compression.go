@@ -375,13 +375,20 @@ type response struct {
 	varyListed      bool
 }
 
+// maxStatus is the highest status code net/http takes.
+const maxStatus = 999
+
 // SetStatus records the status; it is sent when the body starts.
 //
 // Informational statuses such as 103 Early Hints are sent at once with the
 // headers set so far: they are not the final status, and the final one is
 // still to come.
+//
+// A status outside 100 to 999 is given to the writer behind at once: net/http refuses it by a panic, and that must
+// happen before any header (Content-Encoding) is set for an answer that then goes out under another status.
 func (r *response) SetStatus(code int) {
-	if code >= http.StatusContinue && code < http.StatusOK && code != http.StatusSwitchingProtocols {
+	if code < http.StatusContinue || code > maxStatus ||
+		code >= http.StatusContinue && code < http.StatusOK && code != http.StatusSwitchingProtocols {
 		r.base.SetStatus(code)
 
 		return
@@ -511,6 +518,18 @@ func (r *response) StreamBody(fn func(io.Writer)) {
 // Unwrap returns the context this one wraps, which adapters' Unwrap helpers
 // (humago.Unwrap, humachi.Unwrap) follow to reach the request and the writer.
 func (r *response) Unwrap() huma.Context { return r.base }
+
+// ForgetHeaders drops the headers noted from the handler side of the chain, for the recovery middleware, which
+// answers a panic with a response of its own: a Content-Length or an ETag held back for a body that never came, and the
+// content type, encoding and cache policy that would decide how the answer that follows is compressed. It is called
+// only while nothing was written, so the decision is still open.
+func (r *response) ForgetHeaders() {
+	r.contentLength, r.hasLength = "", false
+	r.etag, r.hasETag = "", false
+	r.cacheControl, r.contentType, r.contentEncoding = "", "", ""
+	// the Vary the handler listed is gone from the response with the other headers: the answer lists Accept-Encoding again
+	r.varyListed = false
+}
 
 // SetWriteDeadline forwards to the writer under the response, so huma's SSE
 // support can still apply its per-send write timeout through the compressed body writer.

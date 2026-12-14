@@ -30,18 +30,28 @@
 // namespace and subsystem of [WithNamespace] and [WithSubsystem] in front; the labels are `code`, `method`, `host` and
 // `url`.
 //
-// A request that ends by a panic is counted when its response had started (the status that was sent, the bytes
-// written), because the client saw an answer, cut short; a panic that sent nothing is not counted. The panic is not
-// recovered here: it goes on to the recovery middleware or to the server. A panic after the connection was hijacked
+// A request that ends by a panic is counted when its response had started (a status was set, a byte written or a
+// flush made): it is counted with the status and the bytes that were handed to net/http. A panic that handed nothing
+// over is not counted. net/http drops an answer that it still holds in its buffer (nothing was flushed) when the
+// handler panics, and the client then gets no response at all: the middleware cannot see that, so such a request is
+// counted with the status that was set although no client received it. There is no honest label for it, and none is
+// made up. The panic is not recovered here: it goes on to the recovery middleware or to the server. A panic after the
+// connection was hijacked
 // (a websocket upgrade) is not counted either: no status was sent to the client, and the middleware does not invent
 // one; a hijacked connection that ends normally is counted with the status 200.
+//
+// The response size is the bytes of the body that were sent: none for a HEAD request (net/http drops what the handler
+// writes to it), a 204 or a 304, and the bytes after compression when a compression middleware is inside this one.
 //
 // # Cost
 //
 // The series of a request are found without a lock and without building a label: the label values are resolved to the
 // children of the vectors once for each combination of status, method, host and route, and kept in a copy-on-write
 // snapshot (at most 1024 combinations; past that the vectors are used directly). A request allocates its writer
-// wrapper and nothing else once its series are cached.
+// wrapper and nothing else once its series are cached. Each new entry copies the snapshot (and the one of the route
+// labels), so the first 1024 distinct routes, and as many combinations, allocate about 160 KB each (some 157 MB of
+// garbage in all, once, which the garbage collector takes back): a client that can make new routes (a path with
+// [WithUnmatchedPaths]) pays this once for the life of the process, never again.
 //
 // The package imports the Prometheus client; an application that does not import it does not link it.
 package metrics
@@ -198,7 +208,12 @@ func (c *collector) observe(w *respwriter.Slot, r *http.Request, reqSize float64
 		url:    routeValue(r, c.routes, c.paths, admit),
 	}
 
+	// net/http takes the bytes that a handler writes to a HEAD request and sends none of them: the response size is what
+	// the client can read, so a HEAD answer has none
 	size := float64(w.Size())
+	if r.Method == http.MethodHead {
+		size = 0
+	}
 
 	if entry, ok := c.series.get(key); ok {
 		entry.duration.Observe(elapsed)

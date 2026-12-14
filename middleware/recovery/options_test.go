@@ -14,6 +14,7 @@ import (
 	"github.com/danielgtaylor/huma/v2/humatest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -236,6 +237,8 @@ const (
 	valAbcde    = "abcde"
 	formHandler = "handler"
 	attrStatus  = "http.response.status_code"
+	// panicErrType is the type of the error that recovery records for a panic.
+	panicErrType = "*recovery.PanicError"
 )
 
 // hookCall is one call of the hook, with what was visible when it was made.
@@ -441,12 +444,11 @@ func TestWithOnPanic(t *testing.T) {
 			assert.Equal(t, http.StatusAccepted, c.recorderSet)
 			require.Len(t, out.records, 1)
 			assert.Equal(t, codes.Error, out.span.Status.Code, "the span is still an error")
-			// the SDK adds the event of the abort that crosses the span when it ends (stock SDK behaviour)
-			assert.Equal(t, []string{"*recovery.PanicError", "*errors.errorString"}, exceptionTypes(out.span))
-			for _, kv := range out.span.Attributes {
-				if string(kv.Key) == attrStatus {
-					assert.Equal(t, int64(http.StatusAccepted), kv.Value.AsInt64())
-				}
+			// the abort that crosses the span is an exception of its own in both forms (the SDK adds it in the net/http
+			// form, tracing records it in the huma form), and the span has the status that was sent
+			assert.Equal(t, []string{panicErrType, "*errors.errorString"}, exceptionTypes(out.span))
+			if form != formHandler {
+				assert.Contains(t, out.span.Attributes, attribute.Int(attrStatus, http.StatusAccepted))
 			}
 		}},
 		{name: "client gone", run: runHookContextOfAGoneClient},

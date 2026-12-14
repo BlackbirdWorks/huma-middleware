@@ -8,11 +8,16 @@
 // record entirely, for applications with an established log format.
 //
 // A request that ends by a panic (an aborted response, or a handler with no recovery in the chain) gets its record
-// too, written while the panic goes on: the status is the one that was sent, or 0 when nothing was, and the size is
-// what was written.
+// too, written while the panic goes on: the status is the one that was sent, or 0 when nothing was (the record is then
+// at the level of [Levels].ServerError: the client got nothing), and the size is what was written.
 //
-// The response size counts the bytes handed to the next writer. When compression runs inside this middleware that is
-// the compressed size.
+// The response size is the bytes of the body that were sent to the client: those the next writer took (when compression
+// runs inside this middleware that is the compressed size), none for a HEAD request (net/http drops what the handler
+// writes to it; the method is the one the request came in with, so a middleware outside this one that rewrites it
+// makes the size wrong), a 204 or a 304 (also when a middleware outside this one, the etag validator, chooses the 304
+// while the body is written, and drops the bytes it reports as written). The status is the final one: an informational
+// status (100, 102, 103) is never recorded, and a status that a middleware outside this one decides later is the one
+// logged.
 //
 // # Cost
 //
@@ -129,6 +134,13 @@ type call struct {
 	idHeader string
 	respID   string
 	record   Record
+	// status is the last status that the context behind took; refused is true while one is being given, and stays true
+	// when the writer behind refused it
+	status  int
+	refused bool
+	// head is whether the request was a HEAD request when it came in: net/http drops the body of its answer, whatever
+	// method a handler gives the request later
+	head bool
 }
 
 // output is the log record that is written, and the attributes it is made of. A [slog.Record] holds five attributes
@@ -173,6 +185,15 @@ type wrapper struct {
 // to reach the request and the writer.
 func (w *wrapper) Unwrap() huma.Context { return w.base }
 
+// SetStatus sets the status, noting it only once the next context took it: a status that the writer behind refuses
+// (by a panic) was not sent, whatever the adapter's context keeps.
+func (w *wrapper) SetStatus(code int) {
+	w.c.refused = true
+	w.base.SetStatus(code)
+	w.c.refused = false
+	w.c.status = code
+}
+
 // SetHeader sets a response header, watching the one that carries the request ID.
 func (w *wrapper) SetHeader(name, value string) {
 	w.c.watch(name, value)
@@ -208,6 +229,19 @@ func (w *wrapper) StreamBody(fn func(io.Writer)) {
 	})
 }
 
+// accepted is the status the writer behind took: a status that it refused (net/http panics for a code outside 100 to
+// 999) is none that the client saw, though an adapter's context keeps the code it was given. A request that set no
+// status through this middleware's context, or only an informational one, gets the one the context outside reports (a
+// status set before this middleware, or one that a middleware outside chose later, as the etag validator does for a 304
+// when the body starts).
+func (c *call) accepted(hctx huma.Context) int {
+	if (c.status == 0 || startwriter.Interim(c.status)) && !c.refused {
+		return hctx.Status()
+	}
+
+	return c.status
+}
+
 func (c *call) watch(name, value string) {
 	if c.idHeader != "" && strings.EqualFold(name, c.idHeader) {
 		c.respID = value
@@ -235,6 +269,7 @@ func (a *accessLog) serve(hctx huma.Context, next func(huma.Context)) {
 	ctx := hctx.Context()
 	src, _ := ctx.Value(reqlog.Key{}).(reqlog.Source)
 	c := a.acquire(hctx)
+	c.head = hctx.Method() == http.MethodHead
 	start := cfg.clock()
 	if reqID == "" && cfg.requestID != "" && cfg.idGen != nil {
 		// A generated ID lives on the response: what the handlers leave there is what is logged.
@@ -272,8 +307,14 @@ func (a *accessLog) finish(hctx huma.Context, c *call, src reqlog.Source, reqID 
 	}
 	u := hctx.URL()
 	r := &c.record
-	size := c.counter.n.Load()
-	status := hctx.Status()
+	written := c.counter.n.Load()
+	size := written
+	status := c.accepted(hctx)
+	if c.head || status == http.StatusNoContent || status == http.StatusNotModified {
+		// net/http takes the bytes that a handler writes to a HEAD request and sends none of them; a 204 and a 304 have no
+		// body, and a middleware outside this one (the etag validator) drops them while it reports them written
+		size = 0
+	}
 	if startwriter.Interim(status) {
 		status = 0 // an early hint is not the final status: the response is a 200 unless a final status follows
 	}
@@ -287,7 +328,7 @@ func (a *accessLog) finish(hctx huma.Context, c *call, src reqlog.Source, reqID 
 		RequestID:  reqID,
 		Duration:   max(0, cfg.clock().Sub(start)), // a clock that went backwards gives zero, not a negative time
 		Size:       size,
-		Status:     statusOf(status, aborted && size == 0),
+		Status:     statusOf(status, aborted && written == 0), // a HEAD answer that was written to was begun
 	}
 	if op := hctx.Operation(); op != nil {
 		r.Route, r.OperationID = op.Path, op.OperationID

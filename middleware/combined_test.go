@@ -68,7 +68,7 @@ func TestCombined(t *testing.T) {
 		wantSpanCode codes.Code
 	}{
 		{
-			name: "a normal request", target: "//items/../items/7", wantEncoding: "zstd", wantRoute: "/items/{id}",
+			name: "a normal request", target: "//items/../items/7", wantEncoding: zstdName, wantRoute: "/items/{id}",
 			wantPath: "/items/7", wantSpanCode: codes.Unset, wantStatus: http.StatusOK, wantLevel: "INFO",
 		},
 		{

@@ -23,6 +23,7 @@ metric http.server.request.duration count=1 [http.request.method=POST http.respo
 === request-logger-own-level / panic /boom
 client err: true
 logs:
+{"level":"ERROR","msg":"request","own":"yes","method":"GET","path":"/boom","status":0,"duration":1000000,"response_size":0,"remote_addr":"ADDR","user_agent":"df/1","route":"/boom","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
 span: "GET /boom" kind=server trace=0af7651916cd43dd8448eb211c80319c parentValid=true status=Error/"panic: boom" events=[exception exception] attrs=[http.request.method=GET http.response.status_code=500 http.route=/boom url.path=/boom url.scheme=http user_agent.original=df/1]
 === request-logger-own-level / panic-late /boom-late
 client err: true
@@ -31,7 +32,8 @@ span: "GET /boom-late" kind=server trace=0af7651916cd43dd8448eb211c80319c parent
 === request-logger-own-level / abort /abort
 client err: true
 logs:
-span: "GET /abort" kind=server trace=0af7651916cd43dd8448eb211c80319c parentValid=true status=Unset/"" events=[exception] attrs=[http.request.method=GET http.route=/abort url.path=/abort url.scheme=http user_agent.original=df/1]
+{"level":"ERROR","msg":"request","own":"yes","method":"GET","path":"/abort","status":0,"duration":1000000,"response_size":0,"remote_addr":"ADDR","user_agent":"df/1","route":"/abort","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
+span: "GET /abort" kind=server trace=0af7651916cd43dd8448eb211c80319c parentValid=true status=Error/"net/http: abort Handler" events=[exception] attrs=[http.request.method=GET http.route=/abort url.path=/abort url.scheme=http user_agent.original=df/1]
 === request-logger-own-level / hints /hints
 client: 202 len=5 err=false tp="" ct="text/plain; charset=utf-8"
 logs:

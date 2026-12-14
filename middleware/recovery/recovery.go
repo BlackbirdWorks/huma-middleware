@@ -27,6 +27,38 @@
 // [http.ErrAbortHandler] is not recovered or logged: it is the standard way for a handler
 // to abort a response, and it is raised again as the net/http contract says.
 //
+// # What the 500 carries
+//
+// The 500 is the answer of this middleware, not the one the handler meant to send, so it carries only the headers that
+// were on the response when the request entered the middleware (what the middleware outside it set: a request ID, CORS,
+// security headers, the Vary of a compressor) and the ones of the answer itself: its Content-Type, its own
+// Content-Length (or none, and the server frames it), Cache-Control: no-store (it replaces the policy an outer
+// middleware set: an error is never cached) and X-Content-Type-Options: nosniff. Every header that the handler, or a
+// middleware inside this one, set before it panicked is dropped: the Content-Length, Content-Encoding, Content-Range,
+// ETag, Last-Modified and Cache-Control of a representation that never came (a shared cache would store the error
+// under the policy of the success), Set-Cookie, Location, declared trailers, and the rest. A header of the outer
+// middleware that the handler changed is given back as it was at entry. This is exact and needs no list of header
+// names: the entry set is recorded without an allocation for up to eight headers, and copied once for more. The
+// function given with [WithHandler] or [WithRequestHandler] runs after this cleaning, so what it sets stays. A
+// response that had already started is not touched.
+//
+// [New] reaches the header map of the response through the contexts it wraps (they offer Unwrap, as the adapters'
+// Unwrap helpers need) and the body writer of the adapter's context, which is its [net/http.ResponseWriter] for humago,
+// humachi and humatest. A compressor outside it is told to forget the Content-Length and ETag it held back. When a
+// context in the chain hides the writer, huma gives no way to remove a header, and the fallback overwrites
+// Cache-Control with no-store and Content-Encoding with identity; a Set-Cookie, an ETag or a Content-Length that the
+// handler set then stays on the 500 (no-store keeps a cache from storing it). Content-Encoding is set to identity in
+// that case, though RFC 9110 section 8.4.1 says a sender should not send that value: the plain body must not be
+// labelled with the encoding the handler chose, and no header can be removed. None of the adapters this library is
+// tested under (humatest, humago, humachi) takes the fallback. The walk through the wrapped contexts stops after 256
+// of them, so that a context whose Unwrap returns itself cannot hang a request.
+//
+// A middleware inside recovery that sets headers of its own (CORS, security headers, a request ID) loses them on the
+// 500, as every header that was not on the response when the request entered recovery. A browser application then
+// cannot read the status or the body of that error (the missing Access-Control-Allow-Origin makes it a network error):
+// no header is safer than a stale or widened one. Put the middleware whose headers the 500 must carry (request ID,
+// CORS, security headers) outside recovery; the 500 itself always carries X-Content-Type-Options: nosniff.
+//
 // # Order
 //
 // Put recovery inside tracing and logging, outside the handlers and the other
@@ -259,6 +291,7 @@ func New(api huma.API, opts ...Option) Middleware {
 		g := &guard{ctxBase: ctx}
 		g.body.g = g
 		g.body.W = ctx.BodyWriter()
+		g.entry.take(headerMap(ctx))
 		defer func() {
 			v := recover()
 			if v == nil {
@@ -278,6 +311,12 @@ func New(api huma.API, opts ...Option) Middleware {
 				panic(http.ErrAbortHandler)
 			}
 			defer cfg.notify(ctx.Context(), v, started)
+			forgetHeaders(ctx)
+			if g.entry.reachable() {
+				g.entry.reset()
+			} else {
+				overwrite(ctx)
+			}
 			switch {
 			case cfg.handler != nil:
 				cfg.handler(ctx, v)
@@ -310,6 +349,7 @@ type guard struct {
 
 	body  tracker
 	conn  atomic.Pointer[net.Conn] // the connection given to [Hijacked]
+	entry entryHeaders             // the response headers when the request entered
 	wrote atomic.Bool
 }
 
@@ -391,10 +431,13 @@ func (t *tracker) FlushError() error {
 
 // SetStatus notes the status; an informational one (103 Early Hints) does not start the final response.
 func (g *guard) SetStatus(code int) {
+	// the writer behind takes the status first: net/http panics for a code outside 100 to 999, and a status that was
+	// refused started nothing, so the panic can still be answered with a 500
+	g.ctxBase.SetStatus(code)
+
 	if !startwriter.Interim(code) {
 		g.wrote.Store(true)
 	}
-	g.ctxBase.SetStatus(code)
 }
 
 // BodyWriter returns the tracking body writer.
@@ -435,6 +478,8 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 				return
 			}
 			out, slot := reqlog.WrapStart(r.Context(), w)
+			var entry entryHeaders
+			entry.take(w.Header())
 			defer func() {
 				v := recover()
 				if v == nil {
@@ -454,6 +499,7 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 					panic(http.ErrAbortHandler)
 				}
 				defer cfg.notify(r.Context(), v, started)
+				entry.reset()
 				switch {
 				case cfg.reqHandler != nil:
 					cfg.reqHandler(out, r, v)

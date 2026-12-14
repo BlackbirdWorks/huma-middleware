@@ -28,6 +28,7 @@ import (
 
 	"github.com/blackbirdworks/huma-middleware/internal/reqlog"
 	"github.com/blackbirdworks/huma-middleware/middleware/accesslog"
+	"github.com/blackbirdworks/huma-middleware/middleware/etag"
 	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
 )
 
@@ -40,6 +41,7 @@ const (
 	wantAgent     = "test-agent"
 	wantReqID     = "req-1"
 	remoteAddr    = "192.0.2.7:1234"
+	tagV1         = `"v1"`
 )
 
 type out struct {
@@ -201,6 +203,7 @@ func TestNew(t *testing.T) {
 		{name: "adapter unwrap", run: runAdapterUnwrapSeesThroughTheWrapper},
 		{name: "panic", run: runPanicIsRecorded},
 		{name: "early hints", run: runEarlyHintsAreNotTheStatus},
+		{name: "head aborted after a write", run: runHeadAbortedAfterAWrite},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -208,6 +211,27 @@ func TestNew(t *testing.T) {
 			tt.run(t)
 		})
 	}
+}
+
+// runHeadAbortedAfterAWrite checks that a HEAD answer the handler wrote to before it aborted (so a 200 was begun) is
+// logged with status 200 and size 0, not as an answer that was never begun.
+func runHeadAbortedAfterAWrite(t *testing.T) {
+	t.Helper()
+
+	var got []accesslog.Record
+	mw := accesslog.New(accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+		got = append(got, *r)
+	}))
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodHead, "/x", http.NoBody)
+	hctx := humatest.NewContext(&huma.Operation{OperationID: "x", Path: "/x"}, req, httptest.NewRecorder())
+	assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
+		mw(hctx, func(c huma.Context) {
+			_, _ = c.BodyWriter().Write([]byte("a"))
+			panic(http.ErrAbortHandler)
+		})
+	})
+	require.Len(t, got, 1)
+	assert.Equal(t, [2]int64{http.StatusOK, 0}, [2]int64{int64(got[0].Status), got[0].Size})
 }
 
 func runAccessLogDefault(t *testing.T) {
@@ -221,7 +245,7 @@ func runAccessLogDefault(t *testing.T) {
 	}{
 		{"ok", "/users/1", "INFO", 200},
 		{"client error", "/users/missing", "WARN", 404},
-		{"server error", "/users/boom", "ERROR", 500},
+		{"server error", "/users/boom", levelError, 500},
 	}
 	for an, b := range builders() {
 		for _, tt := range tests {
@@ -482,6 +506,9 @@ func TestHandler(t *testing.T) {
 		{name: "status and hijack", run: runHandlerStatusAndHijack},
 		{name: "panic", run: runHandlerPanicIsRecorded},
 		{name: "read from", run: runHandlerReadFrom},
+		{name: "head method changed by the handler", run: runHandlerHeadMethodChanged},
+		{name: "head aborted after a write over http1", run: runHandlerHeadAbortedOverHTTP1},
+		{name: "head aborted after a write over http2", run: runHandlerHeadAbortedOverHTTP2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -858,6 +885,15 @@ type panicCase struct {
 	name       string
 	wantSize   int64
 	wantStatus int
+	// refuse is a handler that sets a status the writer refuses (net/http panics for 1000), and then aborts.
+	refuse bool
+}
+
+// refused sets a status that net/http refuses by a panic, which the caller swallows: nothing was sent.
+func refused(set func(code int)) {
+	defer func() { _ = recover() }()
+
+	set(1000)
 }
 
 func panicCases() []panicCase {
@@ -880,6 +916,11 @@ func panicCases() []panicCase {
 			},
 		},
 		{name: "before anything was sent", wantStatus: 0, send: func(http.ResponseWriter) {}},
+		{
+			// the adapter's context keeps the code it was given, but the writer refused it: no status was sent
+			name: "a status the writer refused", wantStatus: 0, refuse: true,
+			send: func(w http.ResponseWriter) { refused(w.WriteHeader) },
+		},
 	}
 }
 
@@ -903,6 +944,9 @@ func runPanicIsRecorded(t *testing.T) {
 					// status and body through the context, as a handler does
 					if tt.wantStatus == http.StatusAccepted {
 						c.SetStatus(tt.wantStatus)
+					}
+					if tt.refuse {
+						refused(c.SetStatus)
 					}
 					if tt.wantSize > 0 {
 						_, _ = c.BodyWriter().Write(make([]byte, tt.wantSize))
@@ -987,6 +1031,7 @@ func runEarlyHintsAreNotTheStatus(t *testing.T) {
 			assert.Equal(t, tt.wantStatus, got[0].Status)
 		})
 	}
+	t.Run("validator outside", runValidatorOutside)
 }
 
 // errCopy is what the source of a copy fails with midway.
@@ -1008,26 +1053,63 @@ func (r *failingReader) Read(p []byte) (int, error) {
 // runHandlerReadFrom serves a body copied with [io.Copy] from a source without WriterTo (so the ReadFrom of the writer
 // is used, the sendfile path) from a real server, and checks the access record: the writer of the access log must stay
 // an [io.ReaderFrom] and still record the status and the bytes.
+// runHandlerHeadMethodChanged checks that the size of a HEAD answer is 0 whatever method a handler gives the request
+// after it came in: net/http still sends no body, and the record says what the client got.
+func runHandlerHeadMethodChanged(t *testing.T) {
+	t.Helper()
+
+	var mu sync.Mutex
+	var recs []accesslog.Record
+	h := accesslog.Handler(
+		accesslog.WithLogger(slog.New(slog.DiscardHandler)),
+		accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+			mu.Lock()
+			defer mu.Unlock()
+			recs = append(recs, *r)
+		}),
+	)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Method = http.MethodGet
+		_, _ = w.Write(make([]byte, 100))
+	}))
+	srv := httpserver.Start(t, h)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodHead, srv.URL, http.NoBody)
+	require.NoError(t, err)
+	res, err := srv.Client().Do(req)
+	require.NoError(t, err)
+	body, _ := io.ReadAll(res.Body)
+	require.NoError(t, res.Body.Close())
+	srv.Close() // waits for the handler and so for the record
+
+	assert.Empty(t, body)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, recs, 1)
+	assert.Equal(t, int64(0), recs[0].Size, "the record keeps the bytes the client got")
+}
+
 func runHandlerReadFrom(t *testing.T) {
 	t.Helper()
 
 	const size = 4096
 	tests := []struct {
-		serve      func(w http.ResponseWriter) (int64, error)
-		wantErr    error
-		name       string
-		method     string
-		wantSize   int64
+		serve    func(w http.ResponseWriter) (int64, error)
+		wantErr  error
+		name     string
+		method   string
+		wantSize int64
+		// wantLogged is the size of the record: the bytes the client got, none for a HEAD request
+		wantLogged int64
 		wantStatus int
 	}{
 		{
-			name: "only write", method: http.MethodGet, wantStatus: http.StatusOK, wantSize: size,
+			name: "only write", method: http.MethodGet, wantStatus: http.StatusOK, wantSize: size, wantLogged: size,
 			serve: func(w http.ResponseWriter) (int64, error) {
 				return io.Copy(w, struct{ io.Reader }{bytes.NewReader(make([]byte, size))})
 			},
 		},
 		{
-			name: "after a status", method: http.MethodGet, wantStatus: http.StatusPartialContent, wantSize: size,
+			name: "after a status", method: http.MethodGet, wantStatus: http.StatusPartialContent,
+			wantSize: size, wantLogged: size,
 			serve: func(w http.ResponseWriter) (int64, error) {
 				w.WriteHeader(http.StatusPartialContent)
 
@@ -1035,11 +1117,12 @@ func runHandlerReadFrom(t *testing.T) {
 			},
 		},
 		{
-			name: "fails midway", method: http.MethodGet, wantStatus: http.StatusOK, wantSize: 1000, wantErr: errCopy,
-			serve: func(w http.ResponseWriter) (int64, error) { return io.Copy(w, &failingReader{n: 1000}) },
+			name: "fails midway", method: http.MethodGet, wantStatus: http.StatusOK, wantSize: 1000, wantLogged: 1000,
+			wantErr: errCopy,
+			serve:   func(w http.ResponseWriter) (int64, error) { return io.Copy(w, &failingReader{n: 1000}) },
 		},
 		{
-			name: "head", method: http.MethodHead, wantStatus: http.StatusOK, wantSize: size,
+			name: "head", method: http.MethodHead, wantStatus: http.StatusOK, wantSize: size, wantLogged: 0,
 			serve: func(w http.ResponseWriter) (int64, error) {
 				return io.Copy(w, struct{ io.Reader }{bytes.NewReader(make([]byte, size))})
 			},
@@ -1083,7 +1166,113 @@ func runHandlerReadFrom(t *testing.T) {
 			defer mu.Unlock()
 			require.Len(t, recs, 1)
 			assert.Equal(t, tt.wantStatus, recs[0].Status)
-			assert.Equal(t, tt.wantSize, recs[0].Size, "the record keeps the bytes actually copied")
+			assert.Equal(t, tt.wantLogged, recs[0].Size, "the record keeps the bytes the client got")
+		})
+	}
+}
+
+// runHandlerHeadAbortedOverHTTP1 is [runHandlerHeadAbortedOverHTTP2] on HTTP/1.1.
+func runHandlerHeadAbortedOverHTTP1(t *testing.T) {
+	t.Helper()
+	headAbortedOnARealServer(t, false)
+}
+
+// runHandlerHeadAbortedOverHTTP2 checks, on a real HTTP/2 server, that a HEAD answer the handler wrote to before it
+// aborted is logged by the plain form with the 200 that was begun and a size of 0 (a HEAD has no body).
+func runHandlerHeadAbortedOverHTTP2(t *testing.T) {
+	t.Helper()
+	headAbortedOnARealServer(t, true)
+}
+
+func headAbortedOnARealServer(t *testing.T, http2 bool) {
+	t.Helper()
+
+	records := make(chan accesslog.Record, 2)
+	emit := accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) { records <- *r })
+	h := accesslog.Handler(emit)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("a"))
+		panic(http.ErrAbortHandler)
+	}))
+	srv := httpserver.StartWith(t, h, httpserver.Options{HTTP2: http2})
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodHead, srv.URL+"/x", http.NoBody)
+	require.NoError(t, err)
+	res, err := srv.Client().Do(req)
+	if err == nil {
+		require.NoError(t, res.Body.Close())
+	}
+	rec := <-records
+
+	assert.Equal(t, http.MethodHead, rec.Method)
+	assert.Equal(t, [2]int64{http.StatusOK, 0}, [2]int64{int64(rec.Status), rec.Size})
+	assert.Empty(t, records, "one record")
+}
+
+// runValidatorOutside checks the order validator, access log, handler (the etag validator outside the access log): the
+// validator chooses a 304 when the first body bytes are written and drops them, through its own context, so the record
+// must still tell what the client got: the final status (an interim one the handler sent first never is) and no body
+// for a 304.
+func runValidatorOutside(t *testing.T) {
+	t.Helper()
+
+	tests := []struct {
+		name       string
+		match      string
+		interim    int
+		wantStatus int
+		wantSize   int64
+	}{
+		{name: "304 after 103", match: tagV1, interim: http.StatusEarlyHints, wantStatus: http.StatusNotModified},
+		{name: "304 after 102", match: tagV1, interim: http.StatusProcessing, wantStatus: http.StatusNotModified},
+		{name: "304 after 100", match: tagV1, interim: http.StatusContinue, wantStatus: http.StatusNotModified},
+		{name: "304", match: tagV1, wantStatus: http.StatusNotModified},
+		{name: "200 after 103", interim: http.StatusEarlyHints, wantStatus: http.StatusOK, wantSize: 5},
+		{name: "200", wantStatus: http.StatusOK, wantSize: 5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			validator, err := etag.Validator()
+			require.NoError(t, err)
+
+			var mu sync.Mutex
+			var got []accesslog.Record
+			mux := http.NewServeMux()
+			api := humago.New(mux, huma.DefaultConfig("t", "1"))
+			api.UseMiddleware(validator, accesslog.New(
+				accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+					mu.Lock()
+					defer mu.Unlock()
+					got = append(got, *r)
+				}),
+			), func(ctx huma.Context, _ func(huma.Context)) {
+				etag.Revalidate(ctx.Context(), tagV1)
+				if tt.interim != 0 {
+					ctx.SetStatus(tt.interim)
+				}
+				_, _ = ctx.BodyWriter().Write([]byte("hello"))
+			})
+			huma.Register(api, huma.Operation{OperationID: "x", Method: http.MethodGet, Path: "/x"},
+				func(context.Context, *struct{}) (*struct{}, error) { return &struct{}{}, nil })
+
+			srv := httpserver.Start(t, mux)
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/x", http.NoBody)
+			require.NoError(t, err)
+			if tt.match != "" {
+				req.Header.Set("If-None-Match", tt.match)
+			}
+			resp, err := srv.Client().Do(req)
+			require.NoError(t, err)
+			_, _ = io.Copy(io.Discard, resp.Body)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, tt.wantStatus, resp.StatusCode)
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, got, 1)
+			assert.Equal(t, tt.wantStatus, got[0].Status)
+			assert.Equal(t, tt.wantSize, got[0].Size)
 		})
 	}
 }

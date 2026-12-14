@@ -59,29 +59,38 @@ func (a *accessLog) servePlain(w http.ResponseWriter, r *http.Request, next http
 	if respID != "" && src != nil {
 		src.SetRequestID(respID)
 	}
-	start := cfg.clock()
+	sv := served{start: cfg.clock(), reqID: reqID, head: r.Method == http.MethodHead}
 
 	// The record is written when the chain ends by a panic too: see serve.
 	ended := false
 	defer func() {
 		if !ended {
-			a.finishPlain(ctx, src, slot, rec, reqID, start, w, r, true)
+			a.finishPlain(ctx, src, slot, rec, sv, w, r, true)
 		}
 	}()
 	next.ServeHTTP(slot.Wrap(w), r)
 	ended = true
-	a.finishPlain(ctx, src, slot, rec, reqID, start, w, r, false)
+	a.finishPlain(ctx, src, slot, rec, sv, w, r, false)
+}
+
+// served is what is known of a request of the net/http form when it starts. head is whether the request is a HEAD
+// request as net/http saw it: a handler can change the method of the request later, and net/http still drops the body.
+type served struct {
+	start time.Time
+	reqID string
+	head  bool
 }
 
 // finishPlain writes the record of a request of the net/http form, unless the skip function says no.
 func (a *accessLog) finishPlain(
-	ctx context.Context, src reqlog.Source, slot *respwriter.Slot, rec *Record, reqID string, start time.Time,
+	ctx context.Context, src reqlog.Source, slot *respwriter.Slot, rec *Record, sv served,
 	w http.ResponseWriter, r *http.Request, aborted bool,
 ) {
 	cfg := a.cfg
 	if cfg.reqSkip != nil && cfg.reqSkip(r) {
 		return
 	}
+	reqID := sv.reqID
 	if reqID == "" && cfg.requestID != "" {
 		reqID = w.Header().Get(cfg.idKey)
 	}
@@ -109,8 +118,8 @@ func (a *accessLog) finishPlain(
 		RemoteAddr: r.RemoteAddr,
 		UserAgent:  r.UserAgent(),
 		RequestID:  reqID,
-		Duration:   max(0, cfg.clock().Sub(start)), // a clock that went backwards gives zero, not a negative time
-		Size:       slot.Size(),
+		Duration:   max(0, cfg.clock().Sub(sv.start)), // a clock that went backwards gives zero, not a negative time
+		Size:       sizeSent(sv.head, slot.Size()),
 		Status:     status,
 	}
 	a.write(ctx, src, rec, out)
@@ -142,4 +151,14 @@ func routePart(pattern string) string {
 	}
 
 	return ""
+}
+
+// sizeSent is the number of body bytes the client got: net/http takes what a handler writes to a HEAD request and sends
+// none of it.
+func sizeSent(head bool, written int64) int64 {
+	if head {
+		return 0
+	}
+
+	return written
 }

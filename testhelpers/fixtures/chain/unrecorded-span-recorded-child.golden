@@ -7,7 +7,7 @@ metric http.server.request.duration count=1 [http.request.method=GET http.respon
 === unrecorded-span-recorded-child / head /items/7
 client: 200 len=0 err=false tp="" ct="application/json"
 logs:
-{"level":"INFO","msg":"request","method":"HEAD","path":"/items/7","status":200,"duration":1000000,"response_size":7,"remote_addr":"ADDR","user_agent":"df/1","route":"/items/{id}","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","during":"d","after":"a"}
+{"level":"INFO","msg":"request","method":"HEAD","path":"/items/7","status":200,"duration":1000000,"response_size":0,"remote_addr":"ADDR","user_agent":"df/1","route":"/items/{id}","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","during":"d","after":"a"}
 span: "child" kind=internal trace=0af7651916cd43dd8448eb211c80319c parentValid=true status=Unset/"" events=[] attrs=[]
 metric http.server.request.duration count=1 [http.request.method=HEAD http.response.status_code=200 http.route=/items/{id} network.protocol.name=http network.protocol.version=1.1 url.scheme=http]
 === unrecorded-span-recorded-child / 404 /nope
@@ -23,7 +23,7 @@ metric http.server.request.duration count=1 [http.request.method=POST http.respo
 === unrecorded-span-recorded-child / panic /boom
 client err: true
 logs:
-{"level":"INFO","msg":"request","method":"GET","path":"/boom","status":0,"duration":1000000,"response_size":0,"remote_addr":"ADDR","user_agent":"df/1","route":"/boom","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
+{"level":"ERROR","msg":"request","method":"GET","path":"/boom","status":0,"duration":1000000,"response_size":0,"remote_addr":"ADDR","user_agent":"df/1","route":"/boom","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
 === unrecorded-span-recorded-child / panic-late /boom-late
 client err: true
 logs:
@@ -31,7 +31,7 @@ logs:
 === unrecorded-span-recorded-child / abort /abort
 client err: true
 logs:
-{"level":"INFO","msg":"request","method":"GET","path":"/abort","status":0,"duration":1000000,"response_size":0,"remote_addr":"ADDR","user_agent":"df/1","route":"/abort","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
+{"level":"ERROR","msg":"request","method":"GET","path":"/abort","status":0,"duration":1000000,"response_size":0,"remote_addr":"ADDR","user_agent":"df/1","route":"/abort","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","after":"a"}
 === unrecorded-span-recorded-child / hints /hints
 client: 202 len=5 err=false tp="" ct="text/plain; charset=utf-8"
 logs:
