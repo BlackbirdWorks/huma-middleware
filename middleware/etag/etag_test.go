@@ -207,6 +207,8 @@ type validatorCase struct {
 	h2 bool
 	// switching ends the stream's answer with status 101 and writes the body after it.
 	switching bool
+	// empty makes the stream callback return without writing or setting a status.
+	empty bool
 	// unwrap makes the stream try every way to the writer behind the validator, and write what it reached.
 	unwrap bool
 	// again names a second tag after the first call of the handler (second).
@@ -392,6 +394,17 @@ func tagGrammarCases() []validatorCase {
 			// 101 is the final status of the exchange: the validator starts no answer of its own after it
 			name: "a stream that switches protocols", tag: tagV1, stream: true, switching: true,
 			ifNoneMatch: []string{tagV1}, wantStatus: 101, wantBuilt: 1,
+		},
+		{
+			name: "an empty stream with a tag", tag: tagV1, stream: true, empty: true, wantStatus: 200, wantETag: tagV1,
+			wantBuilt: 1,
+		},
+		{
+			name: "an empty stream with a held tag", tag: tagV1, stream: true, empty: true,
+			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1, wantBuilt: 1,
+		},
+		{
+			name: "an empty stream with no tag", stream: true, empty: true, wantStatus: 200, wantBuilt: 1,
 		},
 		{
 			name: "a stream that cannot reach the writer behind", tag: tagV1, stream: true, unwrap: true,
@@ -920,6 +933,10 @@ func streamAPI(adapter, method string, mws huma.Middlewares, tt validatorCase) h
 		etag.Revalidate(ctx, tt.tag)
 
 		return &huma.StreamResponse{Body: func(hc huma.Context) {
+			if tt.empty {
+				return
+			}
+
 			if tt.early {
 				hc.SetStatus(http.StatusProcessing)
 				hc.SetStatus(http.StatusEarlyHints)

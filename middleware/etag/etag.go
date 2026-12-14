@@ -400,8 +400,13 @@ func Validator(opts ...Option) (Middleware, error) {
 // a huma operation copies the request).
 func (p Policy) Serve(ctx context.Context, hctx huma.Context, next func(huma.Context)) {
 	slot := &validatorSlot{request: hctx, methods: p.allowed()}
+	vctx := &validatorContext{hctx: huma.WithContext(hctx, context.WithValue(ctx, validatorKey{}, slot)), slot: slot}
 
-	next(&validatorContext{hctx: huma.WithContext(hctx, context.WithValue(ctx, validatorKey{}, slot)), slot: slot})
+	next(vctx)
+
+	// a handler that named a tag and returned having sent nothing (an empty stream) still answers with it: the answer is
+	// a 200 or a 304 as for any other. A final status that was set, or an answer that started, is left as it is.
+	vctx.beginFlush()
 }
 
 // Revalidate names tag as the ETag of the answer that the handler sends if it succeeds, and reports whether the

@@ -340,6 +340,15 @@ func hostRows() []row {
 			want: outcome{err: metrics.ErrHosts.Error() + ": \"\""},
 		},
 		{
+			// the label of every unlisted host: a host of that name could not be told from them
+			name: "the fallback label as a host", opts: []metrics.Option{metrics.WithHosts("OTHER.")},
+			want: outcome{err: metrics.ErrHosts.Error() + ": \"OTHER.\""},
+		},
+		{
+			name: "the fallback label with a port is a host", opts: []metrics.Option{metrics.WithHosts("other:80")},
+			want: outcome{built: true, series: map[string]int{}},
+		},
+		{
 			name: "a host over the cap", opts: []metrics.Option{metrics.WithHosts(strings.Repeat("h", 257))},
 			want: outcome{err: metrics.ErrHosts.Error() + ": \"" + strings.Repeat("h", 257) + "\""},
 		},
@@ -946,11 +955,14 @@ func h2Rows() []row {
 			want: served("200", "GET", "/h2"),
 		},
 		{
+			// the client gets the headers from the flush alone (no byte of the body is written until the stream is reset)
 			name: "h2 flush first",
 			wire: &wireRequest{
-				h2: true, path: "/h2flush",
-				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) {
-					_ = http.NewResponseController(w).Flush()
+				h2: true, drops: true, path: "/h2flush",
+				handle: func(w http.ResponseWriter, r *http.Request, flushed chan<- error) {
+					flushed <- http.NewResponseController(w).Flush()
+
+					<-r.Context().Done()
 					_, _ = io.WriteString(w, "late")
 				},
 			},
@@ -1408,23 +1420,24 @@ func serveWire(t *testing.T, mw metrics.Middleware, wr *wireRequest) string {
 	}
 
 	switch {
-	case wr.drops || wr.h2:
+	case wr.drops && wr.h2:
+		dropH2(t, srv, method, wr.path, flushed, &inflight)
+	case wr.h2:
+		req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+wr.path, http.NoBody)
+		require.NoError(t, err)
+
+		// a stream that is reset after its headers: the client sees the headers, or an error for the cut
+		if res, derr := srv.Client().Do(req); derr == nil {
+			_, _ = io.Copy(io.Discard, res.Body)
+			require.NoError(t, res.Body.Close())
+		}
+
+		srv.Close() // waits for the handler
+	case wr.drops:
 		req, err := http.NewRequestWithContext(context.Background(), method, srv.URL+wr.path, http.NoBody)
 		require.NoError(t, err)
 
 		res, err := srv.Client().Do(req)
-		if wr.h2 && !wr.drops {
-			// a stream that is reset after its headers: the client sees the headers, or an error for the cut
-			if err == nil {
-				_, _ = io.Copy(io.Discard, res.Body)
-				require.NoError(t, res.Body.Close())
-			}
-
-			srv.Close() // waits for the handler
-
-			break
-		}
-
 		require.NoError(t, err)
 		require.NoError(t, <-flushed)
 		require.NoError(t, res.Body.Close())
@@ -1438,4 +1451,53 @@ func serveWire(t *testing.T, mw metrics.Middleware, wr *wireRequest) string {
 	inflight.Wait()
 
 	return addr
+}
+
+// dropH2 sends the request over HTTP/2 and closes the body once the handler has flushed: the client resets the
+// stream, and the handler ends only when it sees the reset (the connection is never closed from here, so a reset that
+// did not come is a row that does not end). A flush that failed ends the request from here: no headers would ever
+// arrive.
+func dropH2(t *testing.T, srv *httptest.Server, method, path string, flushed <-chan error, inflight *sync.WaitGroup) {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, method, srv.URL+path, http.NoBody)
+	require.NoError(t, err)
+
+	var (
+		headers = make(chan error, 1)
+		release = make(chan struct{})
+		closed  = make(chan error, 1)
+	)
+
+	go func() {
+		res, derr := srv.Client().Do(req)
+		headers <- derr
+
+		if derr != nil {
+			closed <- nil
+
+			return
+		}
+
+		<-release
+		closed <- res.Body.Close() // the reset of the stream
+	}()
+
+	flushErr := <-flushed
+	if flushErr != nil {
+		cancel()
+	}
+
+	derr := <-headers
+
+	close(release)
+	require.NoError(t, <-closed)
+	require.NoError(t, flushErr)
+	require.NoError(t, derr)
+
+	inflight.Wait() // the handler ends when it sees the reset
+	srv.Close()
 }

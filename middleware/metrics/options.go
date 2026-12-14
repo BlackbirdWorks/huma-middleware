@@ -81,7 +81,8 @@ func WithClock(now func() time.Time) Option {
 // every other host is "other". No host that the client chooses takes a slot, so a client can not fill the slots
 // before the real hosts arrive. This is what a server on the internet should pass: without it the first 64 distinct
 // hosts of served requests take a slot each, in the order they arrive. An empty list, an empty host or a host over 256
-// bytes is [ErrHosts]. A name that has a trailing dot or capitals is folded before it is kept.
+// bytes is [ErrHosts], and so is the name "other", the label of every host that is not listed. A name that has a
+// trailing dot or capitals is folded before it is kept.
 func WithHosts(hosts ...string) Option {
 	return func(c *config) error {
 		if len(hosts) == 0 {
@@ -96,7 +97,7 @@ func WithHosts(hosts ...string) Option {
 			}
 
 			label := foldHost(host)
-			if !validHost(label) {
+			if label == otherLabel || !validHost(label) {
 				return fmt.Errorf("%w: %q", ErrHosts, host)
 			}
 
