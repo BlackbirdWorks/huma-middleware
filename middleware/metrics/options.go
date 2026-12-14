@@ -64,7 +64,8 @@ func WithHistogramOpts(fn func(prometheus.HistogramOpts) prometheus.HistogramOpt
 	}
 }
 
-// WithClock sets the time source used for the duration of a request (default [time.Now]). A nil function is ignored.
+// WithClock sets the time source used for the duration of a request (default [time.Now]). A nil function is ignored. A
+// duration is never negative: a clock that goes backwards observes zero.
 func WithClock(now func() time.Time) Option {
 	return func(c *config) error {
 		if now != nil {

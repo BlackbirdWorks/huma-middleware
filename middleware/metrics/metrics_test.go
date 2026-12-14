@@ -27,6 +27,8 @@ import (
 )
 
 const (
+	// routeX is the pattern the handlers of the rows are routed with.
+	routeX   = "GET /x"
 	items200 = `code="200",host="example.com",method="GET",url="/items/:id"`
 	tea      = "tea"
 	maxHost  = 64
@@ -65,7 +67,7 @@ func abort(script func(w http.ResponseWriter)) http.Handler {
 // writing is a routed handler that writes its response with write.
 func writing(write func(w http.ResponseWriter)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Pattern = "GET /x"
+		r.Pattern = routeX
 
 		write(w)
 	})
@@ -93,7 +95,10 @@ type request struct {
 type wireRequest struct {
 	handle func(w http.ResponseWriter, r *http.Request, flushed chan<- error)
 	path   string
-	drops  bool
+	method string
+	// h2 serves TLS with HTTP/2 and sends the request through its client.
+	h2    bool
+	drops bool
 }
 
 // hist is what the histograms observed: the count, the sum of the durations, of the response sizes and of the
@@ -137,8 +142,11 @@ type row struct {
 	fixture  string
 	want     outcome
 	workers  int
-	held     bool
-	twice    bool
+	// step is how far the clock of the row moves on each read (zero: one second); a negative step is a clock that goes
+	// backwards.
+	step  time.Duration
+	held  bool
+	twice bool
 }
 
 // seriesRow is a request and the series it makes.
@@ -365,6 +373,22 @@ func sizeRows() []row {
 			5,
 			fixed+float64(math.MaxInt64),
 		),
+		{
+			// a duration is never negative: a clock that goes backwards observes 0, not a sum that shrinks
+			name: "a clock that goes backwards", step: -time.Second,
+			requests: []request{{status: http.StatusOK, handler: routed(routeX, 0, "")}},
+			want: outcome{
+				built:    true,
+				distinct: 1,
+				total:    1,
+				hist: &hist{
+					count:    1,
+					duration: 0,
+					response: 0,
+					request:  float64(len("/x") + len("GET") + len("HTTP/1.1") + len("example.com")),
+				},
+			},
+		},
 		sizeRow("write", func(w http.ResponseWriter) { _, _ = w.Write([]byte("hello")) }, 0, 5, fixed+3),
 		sizeRow("write string", func(w http.ResponseWriter) { _, _ = io.WriteString(w, "hello!") }, 0, 6, fixed+3),
 		sizeRow("read from", func(w http.ResponseWriter) {
@@ -663,6 +687,95 @@ func raceRows() []row {
 	}
 }
 
+// fullStateRows are the guard of the host label with every slot taken and every spelling kept, under requests that
+// come at once: a mix of the host that holds a slot, a new spelling of it, a new host and a new spelling of a new
+// host. Each request is counted once, a slot host keeps its own label, any other host is "other", and nothing else is
+// made.
+func fullStateRows() []row {
+	const (
+		workers = 64
+		each    = 16
+	)
+
+	slotHost := func(n int) string { return "host" + strconv.Itoa(n%maxHost) }
+	spellings := []func(string) string{
+		strings.ToUpper,
+		func(h string) string { return h + "." },
+		func(h string) string { return strings.ToUpper(h) + "." },
+	}
+
+	// warm: the 64 slots, and three spellings of each (the aliases are full: 4 x 64)
+	warm := make([]request, 0, 1+len(spellings))
+	warm = append(
+		warm,
+		request{status: http.StatusOK, times: maxHost, vary: func(req *http.Request, i int) { req.Host = slotHost(i) }},
+	)
+	for _, spell := range spellings {
+		warm = append(
+			warm,
+			request{
+				status: http.StatusOK,
+				times:  maxHost,
+				vary:   func(req *http.Request, i int) { req.Host = spell(slotHost(i)) },
+			},
+		)
+	}
+
+	// what each request of the mix is, by its index
+	hostOf := func(g int) (string, string) {
+		switch g % 4 {
+		case 0:
+			return slotHost(g), slotHost(g)
+		case 1:
+			return strings.ReplaceAll(slotHost(g), "o", "O"), slotHost(g) // hOst7: a spelling the cache has not seen
+		case 2:
+			return "new" + strconv.Itoa(g), otherValue
+		default:
+			return "NEW" + strconv.Itoa(g) + ".", otherValue
+		}
+	}
+
+	want := map[string]int{}
+
+	for i := range maxHost {
+		want[key("200", slotHost(i), "GET", "/x")] = 4 // the warm requests: canonical and three spellings
+	}
+
+	for g := range workers * each {
+		_, label := hostOf(g)
+		want[key("200", label, "GET", "/x")]++
+	}
+
+	mix := request{
+		status: http.StatusOK, times: each, pattern: func(int) string { return routeX },
+		vary: func(req *http.Request, g int) { req.Host, _ = hostOf(g) },
+	}
+
+	for i := range warm {
+		warm[i].pattern = func(int) string { return routeX }
+	}
+
+	named := make([]string, maxHost)
+	for i := range named {
+		named[i] = slotHost(i)
+	}
+
+	return []row{
+		{
+			name: "a mix of hosts at once when slots and spellings are full", workers: workers, warm: warm,
+			requests: []request{mix}, want: outcome{built: true, series: want},
+		},
+		{
+			name:     "a mix of hosts at once with named hosts",
+			workers:  workers,
+			warm:     warm,
+			opts:     []metrics.Option{metrics.WithHosts(named...)},
+			requests: []request{mix},
+			want:     outcome{built: true, series: want},
+		},
+	}
+}
+
 // wireRows are the answers that need the real writer: a stream that flushes, a hijacked connection, a cut response, and
 // a client that goes away. Each is counted once, with the status that was sent.
 func wireRows() []row {
@@ -809,6 +922,169 @@ func statusWireRows() []row {
 	}
 }
 
+// h2Rows are the answers over HTTP/2, which has no hijack: a stream is reset where HTTP/1 closes the connection.
+// Each is counted once, with the status that was sent.
+func h2Rows() []row {
+	served := func(code, method, path string) outcome {
+		return outcome{built: true, series: map[string]int{key(code, hostMark, method, path): 1}}
+	}
+
+	return []row{
+		{
+			name: "h2 answer",
+			wire: &wireRequest{
+				h2: true, path: "/h2",
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) { _, _ = io.WriteString(w, "hi") },
+			},
+			want: served("200", "GET", "/h2"),
+		},
+		{
+			name: "h2 flush first",
+			wire: &wireRequest{
+				h2: true, path: "/h2flush",
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) {
+					_ = http.NewResponseController(w).Flush()
+					_, _ = io.WriteString(w, "late")
+				},
+			},
+			want: served("200", "GET", "/h2flush"),
+		},
+		{
+			name: "h2 head",
+			wire: &wireRequest{
+				h2: true, path: "/h2head", method: http.MethodHead,
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) { _, _ = io.WriteString(w, "hi") },
+			},
+			want: served("200", "HEAD", "/h2head"),
+		},
+		{
+			name: "h2 not modified",
+			wire: &wireRequest{
+				h2:     true,
+				path:   "/h2304",
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) { w.WriteHeader(http.StatusNotModified) },
+			},
+			want: served("304", "GET", "/h2304"),
+		},
+		{
+			name: "h2 panic after the headers",
+			wire: &wireRequest{
+				h2: true, path: "/h2cut",
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) {
+					w.WriteHeader(http.StatusAccepted)
+					_ = http.NewResponseController(w).Flush()
+
+					panic(http.ErrAbortHandler)
+				},
+			},
+			want: served("202", "GET", "/h2cut"),
+		},
+		{
+			name: "h2 panic before anything",
+			wire: &wireRequest{
+				h2: true, path: "/h2boom",
+				handle: func(http.ResponseWriter, *http.Request, chan<- error) { panic(http.ErrAbortHandler) },
+			},
+			want: outcome{built: true, series: map[string]int{}},
+		},
+		{
+			// the client resets the stream in the middle of the response: one count, with the status sent
+			name: "h2 client reset",
+			wire: &wireRequest{
+				h2: true, drops: true, path: "/h2slow",
+				handle: func(w http.ResponseWriter, r *http.Request, flushed chan<- error) {
+					w.WriteHeader(http.StatusCreated)
+					_, _ = io.WriteString(w, "first;")
+					flushed <- http.NewResponseController(w).Flush()
+
+					<-r.Context().Done()
+					_, _ = io.WriteString(w, strings.Repeat("x", 1<<20))
+				},
+			},
+			want: served("201", "GET", "/h2slow"),
+		},
+		{
+			// there is no hijack over HTTP/2: the handler is told so, and the answer it sends instead is the one counted
+			name: "h2 no hijack",
+			wire: &wireRequest{
+				h2: true, path: "/h2hijack",
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) {
+					if _, _, err := http.NewResponseController(w).Hijack(); err != nil {
+						w.WriteHeader(http.StatusAccepted)
+					}
+				},
+			},
+			want: served("202", "GET", "/h2hijack"),
+		},
+		{
+			// the refused status is a panic that the handler recovers: nothing was sent, so the 500 it writes is the answer
+			name: "h2 refused status then 500",
+			wire: &wireRequest{h2: true, path: "/h2refused", handle: refusedThen500},
+			want: outcome{built: true, series: map[string]int{key("500", other, "GET", "/h2refused"): 1}},
+		},
+	}
+}
+
+// refusedThen500 is a handler that is hurt by a status net/http refuses, and answers 500 as the recovery does.
+func refusedThen500(w http.ResponseWriter, _ *http.Request, _ chan<- error) {
+	defer func() {
+		_ = recover()
+
+		w.WriteHeader(http.StatusInternalServerError)
+	}()
+
+	w.WriteHeader(1000)
+}
+
+// statusEdgeRows are the statuses that the real writer decides over HTTP/1: the end of the exchange (101), a status
+// that is refused and then replaced, a failed write after a valid status and a second status after a body.
+func statusEdgeRows() []row {
+	return []row{
+		{
+			// 101 is the final status of the exchange: it is counted, with its own code
+			name: "switching protocols",
+			wire: &wireRequest{
+				path: "/upgrade",
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) {
+					w.WriteHeader(http.StatusSwitchingProtocols)
+				},
+			},
+			want: outcome{built: true, series: map[string]int{key("101", hostMark, "GET", "/upgrade"): 1}},
+		},
+		{
+			name: "refused status then 500",
+			wire: &wireRequest{path: "/refused500", handle: refusedThen500},
+			want: outcome{built: true, series: map[string]int{key("500", other, "GET", "/refused500"): 1}},
+		},
+		{
+			// a failed write does not change the status that was sent
+			name: "failed write after a status",
+			wire: &wireRequest{
+				path: "/failed", drops: true,
+				handle: func(w http.ResponseWriter, r *http.Request, flushed chan<- error) {
+					w.WriteHeader(http.StatusCreated)
+					flushed <- http.NewResponseController(w).Flush()
+
+					<-r.Context().Done()
+					_, _ = io.WriteString(w, strings.Repeat("x", 1<<20))
+				},
+			},
+			want: outcome{built: true, series: map[string]int{key("201", hostMark, "GET", "/failed"): 1}},
+		},
+		{
+			name: "a status after the body is not the one sent",
+			wire: &wireRequest{
+				path: "/late",
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) {
+					_, _ = io.WriteString(w, "body")
+					w.WriteHeader(http.StatusInternalServerError)
+				},
+			},
+			want: outcome{built: true, series: map[string]int{key("200", hostMark, "GET", "/late"): 1}},
+		},
+	}
+}
+
 // TestHandler is the table of what the middleware counts: the series of a request, the sizes, the registration, the
 // bounds of the labels, concurrent requests, the requests that need a real server (streams, hijack, aborts, a client
 // that goes away) and the output of a known consumer configuration.
@@ -816,8 +1092,18 @@ func TestHandler(t *testing.T) {
 	t.Parallel()
 
 	tests := slices.Concat(
-		seriesRows(), hostRows(), sizeRows(), registrationRows(), cardinalityRows(), raceRows(), wireRows(),
-		statusWireRows(), goldenRows(),
+		seriesRows(),
+		hostRows(),
+		sizeRows(),
+		registrationRows(),
+		cardinalityRows(),
+		raceRows(),
+		fullStateRows(),
+		wireRows(),
+		statusWireRows(),
+		h2Rows(),
+		statusEdgeRows(),
+		goldenRows(),
 	)
 
 	for _, tt := range tests {
@@ -894,6 +1180,10 @@ func produce(t *testing.T, tt row) outcome {
 }
 
 func clockFor(tt row) func() time.Time {
+	if tt.step != 0 {
+		return stepClockBy(tt.step)
+	}
+
 	if tt.workers > 0 {
 		return atomicClock()
 	}
@@ -1102,21 +1392,39 @@ func serveWire(t *testing.T, mw metrics.Middleware, wr *wireRequest) string {
 		defer inflight.Done()
 
 		chain.ServeHTTP(w, r)
-	}), httpserver.Options{ErrorHandler: slog.DiscardHandler})
+	}), httpserver.Options{ErrorHandler: slog.DiscardHandler, HTTP2: wr.h2})
 	addr := srv.Listener.Addr().String()
 
-	if wr.drops {
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+wr.path, http.NoBody)
+	method := http.MethodGet
+	if wr.method != "" {
+		method = wr.method
+	}
+
+	switch {
+	case wr.drops || wr.h2:
+		req, err := http.NewRequestWithContext(context.Background(), method, srv.URL+wr.path, http.NoBody)
 		require.NoError(t, err)
 
 		res, err := srv.Client().Do(req)
+		if wr.h2 && !wr.drops {
+			// a stream that is reset after its headers: the client sees the headers, or an error for the cut
+			if err == nil {
+				_, _ = io.Copy(io.Discard, res.Body)
+				require.NoError(t, res.Body.Close())
+			}
+
+			srv.Close() // waits for the handler
+
+			break
+		}
+
 		require.NoError(t, err)
 		require.NoError(t, <-flushed)
 		require.NoError(t, res.Body.Close())
 		srv.CloseClientConnections()
 		srv.Close() // waits for the handler
-	} else {
-		conn := httpserver.Raw(t, srv, "GET "+wr.path+" HTTP/1.1\r\nHost: "+addr+"\r\nConnection: close\r\n\r\n")
+	default:
+		conn := httpserver.Raw(t, srv, method+" "+wr.path+" HTTP/1.1\r\nHost: "+addr+"\r\nConnection: close\r\n\r\n")
 		_, _ = io.ReadAll(conn)
 	}
 

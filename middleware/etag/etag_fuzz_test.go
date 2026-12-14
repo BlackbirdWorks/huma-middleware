@@ -9,6 +9,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
+	"github.com/danielgtaylor/huma/v2/humatest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -312,4 +313,38 @@ func entityTag(tag string) bool {
 	}
 
 	return !strings.ContainsFunc(body, func(r rune) bool { return r <= ' ' || r == '"' || r == 0x7f })
+}
+
+// FuzzBodyTag checks that the tag of any body is an entity tag by the grammar of RFC 9110 section 8.8.3 written apart
+// from the code (a double quote, bytes of 0x21, 0x23 to 0x7E and 0x80 to 0xFF, a double quote), and that a validator
+// takes it as the tag of an answer: a request that holds it gets a 304.
+func FuzzBodyTag(f *testing.F) {
+	f.Add([]byte(""))
+	f.Add([]byte("body"))
+	f.Add([]byte("\"\r\n,*W/"))
+
+	f.Fuzz(func(t *testing.T, body []byte) {
+		tag := etag.BodyTag(body)
+
+		require.GreaterOrEqual(t, len(tag), 2)
+		assert.Equal(t, byte('"'), tag[0])
+		assert.Equal(t, byte('"'), tag[len(tag)-1])
+
+		for i := 1; i < len(tag)-1; i++ {
+			c := tag[i]
+			assert.True(t, c == 0x21 || (c >= 0x23 && c <= 0x7e) || c >= 0x80, "byte %#x at %d", c, i)
+		}
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody)
+		req.Header.Set("If-None-Match", tag)
+
+		policy, err := etag.NewPolicy()
+		require.NoError(t, err)
+
+		hctx := humatest.NewContext(&huma.Operation{OperationID: "x", Path: "/x"}, req, httptest.NewRecorder())
+		held := false
+
+		policy.Serve(hctx.Context(), hctx, func(c huma.Context) { held = etag.Revalidate(c.Context(), tag) })
+		assert.True(t, held)
+	})
 }

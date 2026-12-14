@@ -17,6 +17,12 @@
 //
 //	etag.Validator(etag.WithMethods(http.MethodGet, http.MethodHead, http.MethodPost))
 //
+// The validator is a huma middleware and has no [net/http] form: its context hides the writer behind it, so that a
+// handler can not reach [io.ReaderFrom], [http.Hijacker] or `http.ServeContent` on it (the unwrap of an adapter does
+// not get through, it panics) and write an answer that the validator did not see. A tag may be as long as the handler
+// wants (net/http limits no response header, a proxy may). A call of [Revalidate] with no valid tag takes the earlier
+// tag back: a handler bug then sends no ETag, and never one for other content.
+//
 // The package imports huma only: it has no OpenTelemetry, compression or Prometheus dependency.
 package etag
 

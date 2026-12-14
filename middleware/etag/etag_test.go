@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -27,10 +28,14 @@ import (
 const (
 	// eventBody is what a stream writes.
 	eventBody = "event"
-	tag       = `"12-abc"`
-	tagA      = `"a"`
-	tagB      = `"b"`
-	tagV1     = `"v1"`
+	// flushController is the row that flushes first through [http.NewResponseController], flushPlain the one that
+	// flushes first through [http.Flusher].
+	flushController = "controller"
+	flushPlain      = "plain"
+	tag             = `"12-abc"`
+	tagA            = `"a"`
+	tagB            = `"b"`
+	tagV1           = `"v1"`
 	// tagComma is an entity tag whose opaque part holds a comma.
 	tagComma = `"a,b"`
 	docPath  = "/doc"
@@ -179,10 +184,11 @@ type validatorCase struct {
 	name     string
 	method   string
 	tag      string
+	second   string
 	wantBody string
 	wantETag string
-	// flush is how a stream starts: "" writes and then flushes, "plain" flushes first through http.Flusher,
-	// "controller" flushes first through http.NewResponseController.
+	// flush is how a stream starts: "" writes and then flushes, flushPlain flushes first through http.Flusher,
+	// flushController flushes first through http.NewResponseController.
 	flush string
 	// compress puts the compression middleware "outside" the validator, or "inside" it; "" has none.
 	compress    string
@@ -194,88 +200,204 @@ type validatorCase struct {
 	failing     bool
 	probe       bool
 	stream      bool
-	// early sends 103 Early Hints through the context before the stream starts its answer.
+	// early sends 102 and 103 informational statuses (the last twice) through the context before the stream starts its
+	// answer.
 	early bool
+	// h2 serves the stream over TLS with HTTP/2.
+	h2 bool
+	// switching ends the stream's answer with status 101 and writes the body after it.
+	switching bool
+	// unwrap makes the stream try every way to the writer behind the validator, and write what it reached.
+	unwrap bool
+	// again names a second tag after the first call of the handler (second).
+	again bool
 }
 
 // validatorCases are the rows of [TestValidator].
 func validatorCases() []validatorCase {
-	return slices.Concat(streamStartCases(), refusedTagCases(), earlyHintCases(), []validatorCase{
-		{name: "no condition", tag: tagV1, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1},
-		{name: "matching", tag: tagV1, ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1},
-		{name: "matching weak", tag: tagV1, ifNoneMatch: []string{"W/" + tagV1}, wantStatus: 304, wantETag: tagV1},
-		{
-			name:        "matching in a list",
-			tag:         tagV1,
-			ifNoneMatch: []string{`"a", ` + tagV1},
-			wantStatus:  304,
-			wantETag:    tagV1,
+	return slices.Concat(
+		streamStartCases(),
+		h2Cases(),
+		refusedTagCases(),
+		tagGrammarCases(),
+		earlyHintCases(),
+		[]validatorCase{
+			{name: "no condition", tag: tagV1, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1},
+			{name: "matching", tag: tagV1, ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1},
+			{name: "matching weak", tag: tagV1, ifNoneMatch: []string{"W/" + tagV1}, wantStatus: 304, wantETag: tagV1},
+			{
+				name:        "matching in a list",
+				tag:         tagV1,
+				ifNoneMatch: []string{`"a", ` + tagV1},
+				wantStatus:  304,
+				wantETag:    tagV1,
+			},
+			{
+				name:        "matching on the second line",
+				tag:         tagV1,
+				ifNoneMatch: []string{tagA, tagV1},
+				wantStatus:  304,
+				wantETag:    tagV1,
+			},
+			{
+				name:        "a tag with a comma",
+				tag:         tagComma,
+				ifNoneMatch: []string{tagComma},
+				wantStatus:  304,
+				wantETag:    tagComma,
+			},
+			{
+				name: "a comma that is no separator", tag: tagV1, ifNoneMatch: []string{`"a,*,b"`}, wantStatus: 200,
+				wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
+			},
+			{name: "star", tag: tagV1, ifNoneMatch: []string{"*"}, wantStatus: 304, wantETag: tagV1},
+			{
+				name: "another tag", tag: tagV1, ifNoneMatch: []string{`"v0"`}, wantStatus: 200, wantBody: docBody,
+				wantETag: tagV1, wantBuilt: 1,
+			},
+			{name: "no tag named", ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantBuilt: 1},
+			{
+				name: "an error answer carries no tag", tag: tagV1, failing: true, wantStatus: 418,
+				wantBody: `{"title":"I'm a teapot","status":418,"detail":"tea"}` + "\n", wantBuilt: 1,
+			},
+			{
+				name: "another status carries no tag", tag: tagV1, status: 202, wantStatus: 202, wantBody: docBody,
+				wantBuilt: 1,
+			},
+			{
+				name: "a post that holds the tag is no 304", method: http.MethodPost, tag: tagV1,
+				ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
+			},
+			{
+				name: "a put with star is no 304", method: http.MethodPut, tag: tagV1,
+				ifNoneMatch: []string{"*"}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
+			},
+			{
+				name: "a delete is no 304", method: http.MethodDelete, tag: tagV1,
+				ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
+			},
+			{
+				name: "a patch is no 304", method: http.MethodPatch, tag: tagV1,
+				ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
+			},
+			{
+				name: "a head that holds the tag", method: http.MethodHead, tag: tagV1, ifNoneMatch: []string{tagV1},
+				wantStatus: 304, wantETag: tagV1,
+			},
+			{
+				name: "a stream that writes before any status carries the tag and flushes", tag: tagV1, stream: true,
+				wantStatus: 200, wantBody: eventBody, wantETag: tagV1, wantBuilt: 1,
+			},
+			{
+				name: "a stream that writes before any status, no tag", stream: true,
+				wantStatus: 200, wantBody: eventBody, wantBuilt: 1,
+			},
+			{
+				name: "a context derived before the status, and a body writer taken before it", tag: tagV1,
+				ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1, probe: true,
+			},
 		},
-		{
-			name:        "matching on the second line",
-			tag:         tagV1,
-			ifNoneMatch: []string{tagA, tagV1},
-			wantStatus:  304,
-			wantETag:    tagV1,
-		},
-		{
-			name:        "a tag with a comma",
-			tag:         tagComma,
-			ifNoneMatch: []string{tagComma},
-			wantStatus:  304,
-			wantETag:    tagComma,
-		},
-		{
-			name: "a comma that is no separator", tag: tagV1, ifNoneMatch: []string{`"a,*,b"`}, wantStatus: 200,
-			wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
-		},
-		{name: "star", tag: tagV1, ifNoneMatch: []string{"*"}, wantStatus: 304, wantETag: tagV1},
-		{
-			name: "another tag", tag: tagV1, ifNoneMatch: []string{`"v0"`}, wantStatus: 200, wantBody: docBody,
-			wantETag: tagV1, wantBuilt: 1,
-		},
-		{name: "no tag named", ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantBuilt: 1},
-		{
-			name: "an error answer carries no tag", tag: tagV1, failing: true, wantStatus: 418,
-			wantBody: `{"title":"I'm a teapot","status":418,"detail":"tea"}` + "\n", wantBuilt: 1,
-		},
-		{
-			name: "another status carries no tag", tag: tagV1, status: 202, wantStatus: 202, wantBody: docBody,
-			wantBuilt: 1,
-		},
-		{
-			name: "a post that holds the tag is no 304", method: http.MethodPost, tag: tagV1,
-			ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
-		},
-		{
-			name: "a put with star is no 304", method: http.MethodPut, tag: tagV1,
-			ifNoneMatch: []string{"*"}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
-		},
-		{
-			name: "a delete is no 304", method: http.MethodDelete, tag: tagV1,
-			ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
-		},
-		{
-			name: "a patch is no 304", method: http.MethodPatch, tag: tagV1,
-			ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1,
-		},
-		{
-			name: "a head that holds the tag", method: http.MethodHead, tag: tagV1, ifNoneMatch: []string{tagV1},
-			wantStatus: 304, wantETag: tagV1,
-		},
-		{
-			name: "a stream that writes before any status carries the tag and flushes", tag: tagV1, stream: true,
-			wantStatus: 200, wantBody: eventBody, wantETag: tagV1, wantBuilt: 1,
-		},
-		{
-			name: "a stream that writes before any status, no tag", stream: true,
-			wantStatus: 200, wantBody: eventBody, wantBuilt: 1,
-		},
-		{
-			name: "a context derived before the status, and a body writer taken before it", tag: tagV1,
-			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1, probe: true,
-		},
+	)
+}
+
+// h2Cases are the stream rows over HTTP/2: every way to start, for GET and HEAD, held and not held. A 304 is the
+// headers with the end of the stream on them, no data frame and no length of the body that is not sent.
+func h2Cases() []validatorCase {
+	cases := make([]validatorCase, 0, 12)
+
+	for _, flush := range []string{"", flushPlain, flushController} {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			for _, held := range []bool{false, true} {
+				row := validatorCase{
+					name:   "h2 stream " + method + " flush " + flush,
+					method: method, tag: tagV1, stream: true, flush: flush, h2: true,
+					wantStatus: http.StatusOK, wantETag: tagV1, wantBuilt: 1,
+				}
+				if method == http.MethodGet {
+					row.wantBody = eventBody
+				}
+
+				if held {
+					row.name += " held"
+					row.ifNoneMatch = []string{tagV1}
+					row.wantStatus, row.wantBody = http.StatusNotModified, ""
+				}
+
+				cases = append(cases, row)
+			}
+		}
+	}
+
+	return append(cases, validatorCase{
+		name: "h2 early hints then the tag", tag: tagV1, stream: true, h2: true, early: true,
+		ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1, wantBuilt: 1,
 	})
+}
+
+// tagGrammarCases are the rows of the entity tag of RFC 9110 section 8.8.3, the one that a later call names, and the
+// statuses that end the answer or start nothing.
+func tagGrammarCases() []validatorCase {
+	obsText := "\"caf\xe9\xff\""
+	long := `"` + strings.Repeat("a", 8<<10) + `"`
+
+	refused := func(name, tag string) validatorCase {
+		return validatorCase{
+			name:        "refused " + name,
+			tag:         tag,
+			ifNoneMatch: []string{"*"},
+			wantStatus:  200,
+			wantBody:    docBody,
+			wantBuilt:   1,
+		}
+	}
+
+	return []validatorCase{
+		{
+			name: "a tag of obs-text goes out as it is", tag: obsText, ifNoneMatch: []string{obsText}, wantStatus: 304,
+			wantETag: obsText,
+		},
+		{
+			name: "a weak tag of obs-text", tag: "W/" + obsText, ifNoneMatch: []string{obsText}, wantStatus: 304,
+			wantETag: "W/" + obsText,
+		},
+		{
+			name: "a tag of 8 KB is accepted", tag: long, ifNoneMatch: []string{long}, wantStatus: 304, wantETag: long,
+		},
+		{
+			name: "the empty tag is a tag", tag: `""`, ifNoneMatch: []string{`""`}, wantStatus: 304, wantETag: `""`,
+		},
+		refused("a lower case weak mark", `w/"a"`),
+		refused("a doubled weak mark", `W/W/"a"`),
+		refused("a space after the weak mark", `W/ "a"`),
+		refused("a tab inside", "\"a\tb\""),
+		refused("a quote that is not the last byte", `"a"b`),
+		{
+			// a handler bug (a second call with no valid tag) must not keep the earlier tag for another content
+			name: "an invalid second call takes the earlier tag back", tag: tagV1, again: true, second: "oops",
+			ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantBuilt: 1,
+		},
+		{
+			name: "an empty second call takes the earlier tag back", tag: tagV1, again: true, second: "",
+			ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantBuilt: 1,
+		},
+		{
+			name: "a second tag replaces the first, the first held", tag: tagV1, again: true, second: tagA,
+			ifNoneMatch: []string{tagV1}, wantStatus: 200, wantBody: docBody, wantETag: tagA, wantBuilt: 1,
+		},
+		{
+			name: "a second tag replaces the first, the second held", tag: tagV1, again: true, second: tagA,
+			ifNoneMatch: []string{tagA}, wantStatus: 304, wantETag: tagA,
+		},
+		{
+			// 101 is the final status of the exchange: the validator starts no answer of its own after it
+			name: "a stream that switches protocols", tag: tagV1, stream: true, switching: true,
+			ifNoneMatch: []string{tagV1}, wantStatus: 101, wantBuilt: 1,
+		},
+		{
+			name: "a stream that cannot reach the writer behind", tag: tagV1, stream: true, unwrap: true,
+			wantStatus: 200, wantBody: "false", wantETag: tagV1, wantBuilt: 1,
+		},
+	}
 }
 
 // refusedTagCases are the rows of a handler that names something that is no entity tag: it goes out as no header, and a
@@ -337,7 +459,7 @@ func earlyHintCases() []validatorCase {
 func streamStartCases() []validatorCase {
 	cases := make([]validatorCase, 0, 36)
 
-	for _, flush := range []string{"", "plain", "controller"} {
+	for _, flush := range []string{"", flushPlain, flushController} {
 		for _, compress := range []string{"", "outside", "inside"} {
 			for _, method := range []string{http.MethodGet, http.MethodHead} {
 				for _, held := range []bool{false, true} {
@@ -482,7 +604,10 @@ func checkValidatorCase(t *testing.T, adapter string, tt validatorCase) {
 		return
 	}
 
-	run := script{method: tt.method, tag: tt.tag, status: tt.status, failing: tt.failing, methods: tt.methods}
+	run := script{
+		method: tt.method, tag: tt.tag, status: tt.status, failing: tt.failing, methods: tt.methods, again: tt.again,
+		second: tt.second,
+	}
 	if tt.probe {
 		run.seen = new(int)
 	}
@@ -537,10 +662,12 @@ type script struct {
 	seen    *int
 	method  string
 	tag     string
+	second  string
 	methods []string
 	status  int
 	built   int
 	failing bool
+	again   bool
 }
 
 // scriptedAPI serves a handler that names the tag, answers 304 when the request holds it, and else builds its answer
@@ -575,7 +702,12 @@ func scriptedAPI(adapter string, sc *script) http.Handler {
 
 	return newAPI(adapter, method, func(ctx context.Context, _ *struct{}) (*document, error) {
 		// a handler that fails after it named the tag: the error answer must not carry it
-		if etag.Revalidate(ctx, sc.tag) && !sc.failing {
+		held := etag.Revalidate(ctx, sc.tag)
+		if sc.again {
+			held = etag.Revalidate(ctx, sc.second)
+		}
+
+		if held && !sc.failing {
 			return &document{Status: http.StatusNotModified}, nil
 		}
 
@@ -778,6 +910,49 @@ func TestNewPolicy(t *testing.T) {
 	}
 }
 
+// streamAPI serves the stream operation of the row under the adapter, behind the middlewares.
+func streamAPI(adapter, method string, mws huma.Middlewares, tt validatorCase) http.Handler {
+	cfg := huma.DefaultConfig("test", "1.0.0")
+	cfg.OpenAPIPath, cfg.DocsPath, cfg.SchemasPath = "", "", ""
+
+	op := huma.Operation{OperationID: opID, Method: method, Path: docPath, Middlewares: mws}
+	stream := func(ctx context.Context, _ *struct{}) (*huma.StreamResponse, error) {
+		etag.Revalidate(ctx, tt.tag)
+
+		return &huma.StreamResponse{Body: func(hc huma.Context) {
+			if tt.early {
+				hc.SetStatus(http.StatusProcessing)
+				hc.SetStatus(http.StatusEarlyHints)
+				hc.SetStatus(http.StatusEarlyHints)
+			}
+
+			if tt.switching {
+				hc.SetStatus(http.StatusSwitchingProtocols)
+			}
+
+			if tt.unwrap {
+				_, _ = io.WriteString(hc.BodyWriter(), strconv.FormatBool(reachesWriter(adapter, hc)))
+
+				return
+			}
+
+			streamBody(hc.BodyWriter(), tt.flush)
+		}}, nil
+	}
+
+	if adapter == adapterChi {
+		router := chi.NewMux()
+		huma.Register(humachi.New(router, cfg), op, stream)
+
+		return router
+	}
+
+	mux := http.NewServeMux()
+	huma.Register(humago.New(mux, cfg), op, stream)
+
+	return mux
+}
+
 // checkStreamCase serves a stream over a real server under the adapter of the row: the callback starts the answer as
 // the row says without setting a status, and the client must get the headers that were committed (the tag, the 304 of
 // a request that holds it, no body for it).
@@ -799,42 +974,14 @@ func checkStreamCase(t *testing.T, adapter string, tt validatorCase) {
 		mws = huma.Middlewares{validator, compressor}
 	}
 
-	cfg := huma.DefaultConfig("test", "1.0.0")
-	cfg.OpenAPIPath, cfg.DocsPath, cfg.SchemasPath = "", "", ""
-
 	method := tt.method
 	if method == "" {
 		method = http.MethodGet
 	}
 
-	var handler http.Handler
+	handler := streamAPI(adapter, method, mws, tt)
 
-	op := huma.Operation{OperationID: opID, Method: method, Path: docPath, Middlewares: mws}
-	stream := func(ctx context.Context, _ *struct{}) (*huma.StreamResponse, error) {
-		etag.Revalidate(ctx, tt.tag)
-
-		return &huma.StreamResponse{Body: func(hc huma.Context) {
-			if tt.early {
-				hc.SetStatus(http.StatusEarlyHints)
-			}
-
-			streamBody(hc.BodyWriter(), tt.flush)
-		}}, nil
-	}
-
-	if adapter == adapterChi {
-		router := chi.NewMux()
-		huma.Register(humachi.New(router, cfg), op, stream)
-
-		handler = router
-	} else {
-		mux := http.NewServeMux()
-		huma.Register(humago.New(mux, cfg), op, stream)
-
-		handler = mux
-	}
-
-	srv := httpserver.Start(t, handler)
+	srv := httpserver.StartWith(t, handler, httpserver.Options{HTTP2: tt.h2})
 
 	req, err := http.NewRequestWithContext(t.Context(), method, srv.URL+docPath, http.NoBody)
 	require.NoError(t, err)
@@ -848,6 +995,10 @@ func checkStreamCase(t *testing.T, adapter string, tt validatorCase) {
 	}
 
 	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	if tt.h2 {
+		client = srv.Client()
+	}
+
 	t.Cleanup(client.CloseIdleConnections)
 
 	resp, err := client.Do(req)
@@ -876,9 +1027,53 @@ func checkStreamCase(t *testing.T, adapter string, tt validatorCase) {
 		answer{status: resp.StatusCode, body: string(raw), etag: gotTag, built: 1},
 	)
 
+	checkHead(t, tt, resp)
+}
+
+// reachesWriter says whether a stream can reach the writer behind the validator by any road: the body writer is no
+// response writer, hijacker or reader from, and the unwrap of the adapter does not get through the context.
+func reachesWriter(adapter string, hc huma.Context) bool {
+	w := hc.BodyWriter()
+	_, readerFrom := w.(io.ReaderFrom)
+	_, hijacker := w.(http.Hijacker)
+	_, writer := w.(http.ResponseWriter)
+
+	return readerFrom || hijacker || writer || unwraps(adapter, hc)
+}
+
+// unwraps says whether the unwrap of the adapter gets through the context (it panics when it does not).
+func unwraps(adapter string, hc huma.Context) bool {
+	got := false
+
+	func() {
+		defer func() { _ = recover() }()
+
+		if adapter == adapterChi {
+			_, _ = humachi.Unwrap(hc)
+		} else {
+			_, _ = humago.Unwrap(hc)
+		}
+
+		got = true
+	}()
+
+	return got
+}
+
+// checkHead checks what the headers say about the body: the protocol, and for a 304 no message body at all.
+func checkHead(t *testing.T, tt validatorCase, resp *http.Response) {
+	t.Helper()
+
+	if tt.h2 {
+		assert.Equal(t, 2, resp.ProtoMajor)
+	}
+
 	if tt.wantStatus == http.StatusNotModified {
-		// a 304 has no message body, so it is not chunked either: no chunk terminator follows its headers
+		// a 304 has no message body, so it is not chunked either: no chunk terminator follows its headers, and no
+		// length of a body that is not sent (a length of the 200 would be a promise of bytes that never come)
 		assert.Empty(t, resp.TransferEncoding)
+		assert.Empty(t, resp.Header.Get("Content-Length"))
+		assert.LessOrEqual(t, resp.ContentLength, int64(0))
 	}
 }
 
@@ -887,9 +1082,9 @@ func streamBody(w io.Writer, flush string) {
 	flusher, _ := w.(http.Flusher)
 
 	switch flush {
-	case "plain":
+	case flushPlain:
 		flusher.Flush()
-	case "controller":
+	case flushController:
 		_ = http.NewResponseController(controlled{w: w}).Flush()
 	}
 

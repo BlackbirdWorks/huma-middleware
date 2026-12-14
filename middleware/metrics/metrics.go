@@ -178,7 +178,9 @@ func (c *collector) serve(w http.ResponseWriter, r *http.Request, next http.Hand
 
 // observe counts a request that ended: the code, the route and the sizes are the ones of the response as it was sent.
 func (c *collector) observe(w *respwriter.Slot, r *http.Request, reqSize float64, start time.Time) {
-	elapsed := c.clock().Sub(start).Seconds()
+	// a clock that went backwards (an injected one: the default reads a monotonic clock) gives zero, not a negative
+	// duration that would shrink the sum of the histogram
+	elapsed := max(0, c.clock().Sub(start)).Seconds()
 
 	status := w.Status()
 	if status == 0 {
