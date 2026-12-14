@@ -13,8 +13,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Counts returns the series of the counter family, each as its sorted "name=value" labels joined by commas, with the
-// value of the counter. A family that does not exist gives an empty map.
+// Counts returns the series of the counter family, each as its sorted name="value" labels joined by commas (the value
+// quoted and escaped as [strconv.Quote] does, so that two different label sets never give the same key, whatever a
+// value holds), with the value of the counter. A family that does not exist gives an empty map.
 func Counts(tb testing.TB, reg *prometheus.Registry, family string) map[string]int {
 	tb.Helper()
 
@@ -26,7 +27,7 @@ func Counts(tb testing.TB, reg *prometheus.Registry, family string) map[string]i
 		}
 
 		for _, m := range f.GetMetric() {
-			out[labelSet(m, "=", ",")] = int(m.GetCounter().GetValue())
+			out[labelSetQuoted(m)] = int(m.GetCounter().GetValue())
 		}
 	}
 
@@ -135,17 +136,6 @@ func gather(tb testing.TB, reg *prometheus.Registry) []*dto.MetricFamily {
 	require.NoError(tb, err)
 
 	return families
-}
-
-func labelSet(m *dto.Metric, equals, sep string) string {
-	labels := make([]string, 0, len(m.GetLabel()))
-	for _, l := range m.GetLabel() {
-		labels = append(labels, l.GetName()+equals+l.GetValue())
-	}
-
-	sort.Strings(labels)
-
-	return strings.Join(labels, sep)
 }
 
 func labelSetQuoted(m *dto.Metric) string {

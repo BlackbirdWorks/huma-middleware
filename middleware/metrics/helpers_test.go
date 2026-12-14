@@ -18,7 +18,7 @@ const (
 	brewMethod   = "BREW"
 	nowhere      = "/nowhere"
 	aExample     = "a.example"
-	otherHostURL = "code=200,host=other,method=GET,url=/s"
+	otherHostURL = `code="200",host="other",method="GET",url="/s"`
 )
 
 // stepClock is a clock that moves one second each time it is read.

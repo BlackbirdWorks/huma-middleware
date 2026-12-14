@@ -26,7 +26,22 @@ func registry(t *testing.T) *prometheus.Registry {
 	counter.WithLabelValues("200", "/a").Add(2)
 	counter.WithLabelValues("200", "/b").Inc()
 	counter.WithLabelValues("500", "/a").Inc()
+
 	hist.Observe(3)
+
+	return reg
+}
+
+// collidingRegistry has three series whose joined label text would be the same if the values were not quoted.
+func collidingRegistry(t *testing.T) *prometheus.Registry {
+	t.Helper()
+
+	reg := prometheus.NewRegistry()
+	pairs := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "pairs_total", Help: "Pairs."}, []string{"a", "b"})
+	reg.MustRegister(pairs)
+	pairs.WithLabelValues("x,b=y", "z").Inc()
+	pairs.WithLabelValues("x", "y,b=z").Inc()
+	pairs.WithLabelValues(`x",b="y`, "z").Inc()
 
 	return reg
 }
@@ -35,23 +50,35 @@ func TestCounts(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
+		reg    func(t *testing.T) *prometheus.Registry
 		want   map[string]int
 		name   string
 		family string
 	}{
 		{
 			name:   "one entry per label set",
+			reg:    registry,
 			family: "hits_total",
-			want:   map[string]int{"code=200,path=/a": 2, "code=200,path=/b": 1, "code=500,path=/a": 1},
+			want: map[string]int{
+				`code="200",path="/a"`: 2,
+				`code="200",path="/b"`: 1,
+				`code="500",path="/a"`: 1,
+			},
 		},
-		{name: "a family that does not exist", family: "nope", want: map[string]int{}},
+		{
+			name:   "label sets that differ only by a separator inside a value stay apart",
+			reg:    collidingRegistry,
+			family: "pairs_total",
+			want:   map[string]int{`a="x,b=y",b="z"`: 1, `a="x",b="y,b=z"`: 1, `a="x\",b=\"y",b="z"`: 1},
+		},
+		{name: "a family that does not exist", reg: registry, family: "nope", want: map[string]int{}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			assert.Equal(t, tt.want, promtest.Counts(t, registry(t), tt.family))
+			assert.Equal(t, tt.want, promtest.Counts(t, tt.reg(t), tt.family))
 		})
 	}
 }

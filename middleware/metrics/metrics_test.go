@@ -2,6 +2,7 @@ package metrics_test
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -24,7 +25,7 @@ import (
 )
 
 const (
-	items200 = "code=200,host=example.com,method=GET,url=/items/:id"
+	items200 = `code="200",host="example.com",method="GET",url="/items/:id"`
 	tea      = "tea"
 	maxHost  = 64
 	// maxRoutes is how many route labels are kept; a pattern past it is "other".
@@ -141,12 +142,12 @@ func seriesRowOpts(name string, rq request, series map[string]int, opts ...metri
 
 // oneSeries is the series of a served request of GET on the route.
 func oneSeries(code, route string) map[string]int {
-	return map[string]int{"code=" + code + ",host=example.com,method=GET,url=" + route: 1}
+	return map[string]int{key(code, "example.com", "GET", route): 1}
 }
 
 // otherHostURLeries is the series of a refused request: its host is "other".
 func otherHostURLeries(code string) map[string]int {
-	return map[string]int{"code=" + code + ",host=other,method=GET,url=/s": 1}
+	return map[string]int{key(code, "other", "GET", "/s"): 1}
 }
 
 // seriesRows are the requests that make one series each, or none.
@@ -162,44 +163,44 @@ func seriesRows() []row {
 			map[string]int{items200: 1}),
 		seriesRow("a refused status without a label of its own",
 			request{handler: routed("GET /items/{id}", http.StatusTeapot, tea), path: items42},
-			map[string]int{"code=418,host=other,method=GET,url=/items/:id": 1}),
+			map[string]int{key("418", "other", "GET", "/items/:id"): 1}),
 		seriesRow(
 			"no route, a served path is unmatched",
 			request{handler: routed("/", http.StatusOK, tea), path: nowhere},
-			map[string]int{"code=200,host=example.com,method=GET,url=" + metrics.UnmatchedLabel: 1},
+			map[string]int{key("200", "example.com", "GET", metrics.UnmatchedLabel): 1},
 		),
 		seriesRow("no route, a refused path is unmatched",
 			request{handler: routed("/", http.StatusNotFound, ""), path: nowhere},
-			map[string]int{"code=404,host=other,method=GET,url=" + metrics.UnmatchedLabel: 1}),
+			map[string]int{key("404", "other", "GET", metrics.UnmatchedLabel): 1}),
 		seriesRowOpts("no route, a served path, labelled by path",
 			request{handler: routed("/", http.StatusOK, tea), path: nowhere},
-			map[string]int{"code=200,host=example.com,method=GET,url=/nowhere": 1}, metrics.WithUnmatchedPaths()),
+			map[string]int{key("200", "example.com", "GET", "/nowhere"): 1}, metrics.WithUnmatchedPaths()),
 		seriesRowOpts("no route, a refused path is other, labelled by path",
 			request{handler: routed("/", http.StatusNotFound, ""), path: nowhere},
-			map[string]int{"code=404,host=other,method=GET,url=other": 1}, metrics.WithUnmatchedPaths()),
+			map[string]int{key("404", "other", "GET", "other"): 1}, metrics.WithUnmatchedPaths()),
 		seriesRowOpts("a path that is not utf-8 is repaired, labelled by path",
 			request{handler: routed("/", http.StatusOK, ""), path: "/%ff"},
-			map[string]int{"code=200,host=example.com,method=GET,url=/\uFFFD": 1}, metrics.WithUnmatchedPaths()),
+			map[string]int{key("200", "example.com", "GET", "/\uFFFD"): 1}, metrics.WithUnmatchedPaths()),
 		seriesRowOpts("a path too long is other, labelled by path",
 			request{handler: routed("/", http.StatusOK, ""), path: "/" + strings.Repeat("p", 256)},
-			map[string]int{"code=200,host=example.com,method=GET,url=other": 1}, metrics.WithUnmatchedPaths()),
+			map[string]int{key("200", "example.com", "GET", "other"): 1}, metrics.WithUnmatchedPaths()),
 		seriesRow("a path too long is unmatched",
 			request{handler: routed("/", http.StatusOK, ""), path: "/" + strings.Repeat("p", 256)},
-			map[string]int{"code=200,host=example.com,method=GET,url=" + metrics.UnmatchedLabel: 1}),
+			map[string]int{key("200", "example.com", "GET", metrics.UnmatchedLabel): 1}),
 		seriesRow(
 			"a pattern that names no route is unmatched",
 			request{handler: routed("", http.StatusOK, ""), path: "/a"},
-			map[string]int{"code=200,host=example.com,method=GET,url=" + metrics.UnmatchedLabel: 1},
+			map[string]int{key("200", "example.com", "GET", metrics.UnmatchedLabel): 1},
 		),
 		seriesRow("a method the client made up",
 			request{handler: routed("/", http.StatusOK, ""), method: brewMethod, path: "/x"},
-			map[string]int{"code=200,host=example.com,method=other,url=" + metrics.UnmatchedLabel: 1}),
+			map[string]int{key("200", "example.com", "other", metrics.UnmatchedLabel): 1}),
 		seriesRow("an invalid host is repaired",
 			request{handler: routed("GET /items/{id}", http.StatusOK, ""), path: item1, host: "\xff.example"},
-			map[string]int{"code=200,host=\uFFFD.example,method=GET,url=/items/:id": 1}),
+			map[string]int{key("200", "\uFFFD.example", "GET", "/items/:id"): 1}),
 		seriesRow("a host too long is other",
 			request{handler: routed("GET /items/{id}", http.StatusOK, ""), path: item1, host: strings.Repeat("h", 257)},
-			map[string]int{"code=200,host=other,method=GET,url=/items/:id": 1}),
+			map[string]int{key("200", "other", "GET", "/items/:id"): 1}),
 		seriesRow("a tab after the method",
 			request{handler: routed("GET\t/items/{id}", http.StatusOK, tea), path: items42},
 			map[string]int{items200: 1}),
@@ -213,13 +214,13 @@ func seriesRows() []row {
 				handler: abort(func(w http.ResponseWriter) { w.WriteHeader(http.StatusAccepted) }), path: abortURL,
 				panics: true,
 			},
-			map[string]int{"code=202,host=example.com,method=GET,url=/abort": 1}),
+			map[string]int{key("202", "example.com", "GET", "/abort"): 1}),
 		seriesRow("a panic after a body is counted as a 200",
 			request{
 				handler: abort(func(w http.ResponseWriter) { _, _ = io.WriteString(w, "part") }), path: abortURL,
 				panics: true,
 			},
-			map[string]int{"code=200,host=example.com,method=GET,url=/abort": 1}),
+			map[string]int{key("200", "example.com", "GET", "/abort"): 1}),
 		seriesRow("an early hint is not the status",
 			request{
 				handler: abort(func(w http.ResponseWriter) { w.WriteHeader(http.StatusEarlyHints) }), path: abortURL,
@@ -227,11 +228,11 @@ func seriesRows() []row {
 			},
 			map[string]int{}),
 		seriesRow("a code of 999 has its label", request{handler: routed("GET /s", 999, ""), path: "/s", lenient: true},
-			map[string]int{"code=999,host=other,method=GET,url=/s": 1}),
+			map[string]int{key("999", "other", "GET", "/s"): 1}),
 		seriesRow("a code above 999 is other", request{handler: routed("GET /s", 1000, ""), path: "/s", lenient: true},
-			map[string]int{"code=other,host=other,method=GET,url=/s": 1}),
+			map[string]int{key("other", "other", "GET", "/s"): 1}),
 		seriesRow("a code below 100 is other", request{handler: routed("GET /s", 99, ""), path: "/s", lenient: true},
-			map[string]int{"code=other,host=example.com,method=GET,url=/s": 1}),
+			map[string]int{key("other", "example.com", "GET", "/s"): 1}),
 		seriesRow("204", status(http.StatusNoContent), oneSeries("204", "/s")),
 		seriesRow("304", status(http.StatusNotModified), oneSeries("304", "/s")),
 		seriesRow("400", status(http.StatusBadRequest), otherHostURLeries("400")),
@@ -250,7 +251,7 @@ func hostRows() []row {
 		return request{handler: routed("GET /s", http.StatusOK, ""), path: "/s", host: host}
 	}
 	one := func(host string) map[string]int {
-		return map[string]int{"code=200,host=" + host + ",method=GET,url=/s": 1}
+		return map[string]int{key("200", host, "GET", "/s"): 1}
 	}
 	hosts := metrics.WithHosts(aExample, "B.Example.:8080")
 
@@ -258,14 +259,14 @@ func hostRows() []row {
 		{
 			name:     "spellings of one host are one series",
 			requests: []request{at("Example.COM"), at("example.com"), at("example.com."), at("EXAMPLE.com")},
-			want:     outcome{built: true, series: map[string]int{"code=200,host=example.com,method=GET,url=/s": 4}},
+			want:     outcome{built: true, series: map[string]int{key("200", "example.com", "GET", "/s"): 4}},
 		},
 		{
 			name: "a spelling that is seen again comes from the cache",
 			requests: []request{
 				{handler: routed("GET /s", http.StatusOK, ""), path: "/s", host: "Example.COM", times: 3},
 			},
-			want: outcome{built: true, series: map[string]int{"code=200,host=example.com,method=GET,url=/s": 3}},
+			want: outcome{built: true, series: map[string]int{key("200", "example.com", "GET", "/s"): 3}},
 		},
 		seriesRow("the port stays", at("Example.COM.:8080"), one("example.com:8080")),
 		seriesRow("another port is another host", at("example.com:9090"), one("example.com:9090")),
@@ -292,7 +293,7 @@ func hostRows() []row {
 			map[string]int{otherHostURL: 1}, hosts),
 		seriesRowOpts("a refused request of a named host keeps its label",
 			request{handler: routed("GET /s", http.StatusNotFound, ""), path: "/s", host: aExample},
-			map[string]int{"code=404,host=a.example,method=GET,url=/s": 1}, hosts),
+			map[string]int{key("404", "a.example", "GET", "/s"): 1}, hosts),
 		{
 			name: "no host that is not named takes a slot",
 			opts: []metrics.Option{metrics.WithHosts(aExample)},
@@ -305,8 +306,8 @@ func hostRows() []row {
 				{status: http.StatusOK, host: aExample},
 			},
 			want: outcome{built: true, series: map[string]int{
-				"code=200,host=other,method=GET,url=unmatched":     200,
-				"code=200,host=a.example,method=GET,url=unmatched": 1,
+				key("200", "other", "GET", "unmatched"):     200,
+				key("200", "a.example", "GET", "unmatched"): 1,
 			}},
 		},
 		{
@@ -563,7 +564,7 @@ func cardinalityRows() []row {
 // a client that goes away. Each is counted once, with the status that was sent.
 func wireRows() []row {
 	served := func(path string) outcome {
-		return outcome{built: true, series: map[string]int{"code=200,host=" + hostMark + ",method=GET,url=" + path: 1}}
+		return outcome{built: true, series: map[string]int{key("200", hostMark, "GET", path): 1}}
 	}
 
 	return []row{
@@ -785,6 +786,11 @@ func familyNames(t *testing.T, reg *prometheus.Registry) []string {
 	return names
 }
 
+// key is the key of promtest.Counts for the labels of a request.
+func key(code, host, method, url string) string {
+	return fmt.Sprintf("code=%q,host=%q,method=%q,url=%q", code, host, method, url)
+}
+
 // gather adds to got what the registry holds of the series, the histograms and the text, for what want names.
 func gather(t *testing.T, reg *prometheus.Registry, want outcome, host string, got outcome) outcome {
 	t.Helper()
@@ -798,7 +804,7 @@ func gather(t *testing.T, reg *prometheus.Registry, want outcome, host string, g
 	if want.series != nil {
 		got.series = map[string]int{}
 		for k, n := range counts {
-			got.series[strings.Replace(k, "host="+host+",", "host="+hostMark+",", 1)] = n
+			got.series[strings.Replace(k, `host="`+host+`",`, `host="`+hostMark+`",`, 1)] = n
 		}
 	} else {
 		got.distinct = len(counts)
