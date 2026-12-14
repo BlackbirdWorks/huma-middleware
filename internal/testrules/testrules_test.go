@@ -26,6 +26,9 @@ const (
 	whyTable    = "p_test.go: TestNew: not a table test: no range loop whose body calls t.Run"
 )
 
+// renamedHelper is a file of the testhelpers tree with a renamed import: allowed there.
+const renamedHelper = "package h_test\n\nimport ht \"net/http/httptest\"\n\nfunc helper() { _ = ht.NewRecorder() }\n"
+
 const serverKey = "p_test.go:httptest.NewServer"
 
 const (
@@ -346,7 +349,9 @@ func importCases() []checkCase {
 				srcName:  srcNew,
 				testName: withImport("\""+httptestPath+"\"", serverCall),
 			},
-			want: []string{"p_test.go: httptest.NewServer: starts a server or listens itself: use testhelpers/httpserver"},
+			want: []string{
+				"p_test.go: httptest.NewServer: starts a server or listens itself: use testhelpers/httpserver",
+			},
 		},
 		{
 			name: "plain import and no server call",
@@ -360,7 +365,7 @@ func importCases() []checkCase {
 			files: map[string]string{
 				srcName:                   srcNew,
 				testName:                  passTest,
-				"testhelpers/h/h_test.go": "package h_test\n\nimport ht \"net/http/httptest\"\n\nfunc helper() { _ = ht.NewRecorder() }\n",
+				"testhelpers/h/h_test.go": renamedHelper,
 			},
 		},
 	}

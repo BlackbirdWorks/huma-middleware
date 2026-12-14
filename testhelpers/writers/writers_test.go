@@ -28,9 +28,9 @@ func TestHijacker_Hijack(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name    string
 		err     error
 		wantErr error
+		name    string
 	}{
 		{name: "no error"},
 		{name: "error given", err: http.ErrNotSupported, wantErr: http.ErrNotSupported},
@@ -53,13 +53,13 @@ func TestReaderFrom_ReadFrom(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
+		src       io.Reader
 		name      string
-		src       func() io.Reader
 		wantBody  string
 		wantCalls int
 	}{
-		{name: "plain reader", src: func() io.Reader { return struct{ io.Reader }{strings.NewReader("abc")} }, wantBody: "abc", wantCalls: 1},
-		{name: "source with write to", src: func() io.Reader { return writeToSource{strings.NewReader("read")} }, wantBody: "read", wantCalls: 1},
+		{name: "plain reader", src: struct{ io.Reader }{strings.NewReader("abc")}, wantBody: "abc", wantCalls: 1},
+		{name: "source with write to", src: writeToSource{strings.NewReader("read")}, wantBody: "read", wantCalls: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -67,7 +67,7 @@ func TestReaderFrom_ReadFrom(t *testing.T) {
 
 			var calls int
 			rec := httptest.NewRecorder()
-			n, err := writers.ReaderFrom{ResponseRecorder: rec, Calls: &calls}.ReadFrom(tt.src())
+			n, err := writers.ReaderFrom{ResponseRecorder: rec, Calls: &calls}.ReadFrom(tt.src)
 			require.NoError(t, err)
 			assert.Equal(t, int64(len(tt.wantBody)), n)
 			assert.Equal(t, tt.wantBody, rec.Body.String())

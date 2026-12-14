@@ -250,10 +250,22 @@ func runAbortsMetrics(t *testing.T) {
 	}
 	orders := map[string]func(mw func(http.Handler) http.Handler, h http.Handler) http.Handler{
 		"metrics outside": func(mw func(http.Handler) http.Handler, h http.Handler) http.Handler {
-			return mw(accesslog.Handler(accesslog.WithLogger(quiet), accesslog.WithClock(fixedClock))(recovery.Handler(recovery.WithLogger(quiet))(h)))
+			return mw(
+				accesslog.Handler(
+					accesslog.WithLogger(quiet),
+					accesslog.WithClock(fixedClock),
+				)(
+					recovery.Handler(recovery.WithLogger(quiet))(h),
+				),
+			)
 		},
 		"metrics inside": func(mw func(http.Handler) http.Handler, h http.Handler) http.Handler {
-			return accesslog.Handler(accesslog.WithLogger(quiet), accesslog.WithClock(fixedClock))(recovery.Handler(recovery.WithLogger(quiet))(mw(h)))
+			return accesslog.Handler(
+				accesslog.WithLogger(quiet),
+				accesslog.WithClock(fixedClock),
+			)(
+				recovery.Handler(recovery.WithLogger(quiet))(mw(h)),
+			)
 		},
 	}
 	// what the client is answered, and what is counted, for each script and order

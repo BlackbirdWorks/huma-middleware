@@ -307,9 +307,9 @@ func serverCalls(file *ast.File) []string {
 		}
 		name := id.Name + "." + sel.Sel.Name
 		switch {
-		case id.Name == "httptest" && strings.HasPrefix(sel.Sel.Name, "New") && strings.HasSuffix(sel.Sel.Name, "Server"):
+		case id.Name == pkgHTTPTest && strings.HasPrefix(sel.Sel.Name, "New") && strings.HasSuffix(sel.Sel.Name, "Server"):
 			out = append(out, name)
-		case id.Name == "net" && strings.HasPrefix(sel.Sel.Name, "Listen"):
+		case id.Name == pkgNet && strings.HasPrefix(sel.Sel.Name, "Listen"):
 			out = append(out, name)
 		}
 
@@ -319,8 +319,22 @@ func serverCalls(file *ast.File) []string {
 	return out
 }
 
-// guardedImports are the packages whose calls the server rule looks for, by the name of the package.
-var guardedImports = map[string]string{"net/http/httptest": "httptest", "net": "net"}
+const (
+	pkgHTTPTest = "httptest"
+	pkgNet      = "net"
+)
+
+// guardedName is the name of the package at path when the server rule looks for its calls, else "".
+func guardedName(path string) string {
+	switch path {
+	case "net/http/httptest":
+		return pkgHTTPTest
+	case pkgNet:
+		return pkgNet
+	}
+
+	return ""
+}
 
 // renamedImports are the imports of a guarded package under another name or with a dot: the server rule would not see
 // a call through them, so they are refused instead of resolved. A blank import has no call to see.
@@ -328,8 +342,8 @@ func renamedImports(file *ast.File, rel string) []Violation {
 	var out []Violation
 	for _, imp := range file.Imports {
 		path := strings.Trim(imp.Path.Value, "\"`")
-		name, ok := guardedImports[path]
-		if !ok || imp.Name == nil || imp.Name.Name == "_" || imp.Name.Name == name {
+		name := guardedName(path)
+		if name == "" || imp.Name == nil || imp.Name.Name == "_" || imp.Name.Name == name {
 			continue
 		}
 		how := "under the name " + imp.Name.Name
