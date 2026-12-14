@@ -32,6 +32,8 @@ import (
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
+
+	"github.com/blackbirdworks/huma-middleware/internal/startwriter"
 )
 
 // Middleware is the huma middleware signature.
@@ -325,7 +327,8 @@ func (c *validatorContext) Write(p []byte) (int, error) {
 // 304, any other is a 200, and both carry the tag. An answer that named no tag and flushes first commits nothing: the
 // writer behind decides, as it would without the validator.
 func (c *validatorContext) begin() {
-	if c.slot.status != 0 {
+	// an informational status (103 Early Hints) starts nothing: the final status is still to come
+	if c.slot.status != 0 && !startwriter.Interim(c.slot.status) {
 		return
 	}
 
@@ -398,17 +401,27 @@ func (p Policy) Serve(ctx context.Context, hctx huma.Context, next func(huma.Con
 // Revalidate names tag as the ETag of the answer that the handler sends if it succeeds, and reports whether the
 // request holds it in If-None-Match: the handler then answers 304 (the status the middleware sends the tag with) and
 // builds nothing. The handler calls it after every check that can refuse the request, and only with the tag of the
-// answer it would send now. Without [Validator] in the operation (or with an empty tag) it names nothing and reports
-// false. Only a request whose method the [Validator] was given can hold the tag, GET and HEAD unless [WithMethods]
-// says otherwise (RFC 9110 section 13.1.2): for another method it names the tag and reports false.
+// answer it would send now. Without [Validator] in the operation, or with an empty tag or one that is not an entity tag
+// (a double quoted run of printable characters, `W/` first when weak), it names nothing and reports false; a later call
+// replaces the tag of an earlier one, so a call with no valid tag takes the earlier tag back. Only a request whose
+// method the [Validator] was given can hold the tag, GET and HEAD unless [WithMethods] says otherwise (RFC 9110
+// section 13.1.2): for another method it names the tag and reports false.
 func Revalidate(ctx context.Context, tag string) bool {
 	slot, ok := ctx.Value(validatorKey{}).(*validatorSlot)
-	if !ok || tag == "" {
+	if !ok {
+		return false
+	}
+
+	// the last call names the tag of the answer: an empty tag, or one that is no entity tag (it would go out as an ETag
+	// header that a cache or a proxy can not read), names nothing
+	slot.tag = ""
+	slot.matched = false
+
+	if !validTag(tag) {
 		return false
 	}
 
 	slot.tag = tag
-	slot.matched = false
 
 	if methodBits(slot.request.Method())&slot.methods == 0 {
 		return false
@@ -418,6 +431,24 @@ func Revalidate(ctx context.Context, tag string) bool {
 	slot.request.EachHeader(slot.match)
 
 	return slot.matched
+}
+
+// validTag says whether tag is an entity tag as RFC 9110 section 8.8.3 writes it: an optional `W/`, then a double
+// quoted run of bytes that are not a double quote, a control character, a space or DEL (a tag that holds a line break
+// could otherwise split the header it is sent in).
+func validTag(tag string) bool {
+	tag = strings.TrimPrefix(tag, "W/")
+	if len(tag) < len(`""`) || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return false
+	}
+
+	for i := 1; i < len(tag)-1; i++ {
+		if c := tag[i]; c <= ' ' || c == '"' || c == 0x7f {
+			return false
+		}
+	}
+
+	return true
 }
 
 // match is the visitor of the headers of the request: it reports in the slot whether one If-None-Match line holds the

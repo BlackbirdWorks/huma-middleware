@@ -51,11 +51,14 @@ type writer struct {
 }
 
 func (w *writer) WriteHeader(code int) {
+	// the status is noted once the writer behind took it: net/http panics for a code outside 100 to 999, and a status
+	// that was never sent is none the client saw
+	w.ResponseWriter.WriteHeader(code)
+
 	// Informational statuses (103 Early Hints) are not the final one.
 	if w.status == 0 && !startwriter.Interim(code) {
 		w.status = code
 	}
-	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *writer) Write(p []byte) (int, error) {

@@ -338,12 +338,17 @@ func (g *labelGuard) value(raw string, admit bool) string {
 	st := g.snap.Load()
 
 	if _, ok := st.labels[label]; ok {
-		g.remember(raw, label)
+		// with the spellings full there is nothing to remember: no lock for a spelling that can not be kept
+		if len(st.resolve) < maxAliases {
+			g.remember(raw, label)
+		}
 
 		return label
 	}
 
-	if !admit || g.fixed {
+	// the slots are full (or the list is fixed, or the request was refused): a new value is "other" without the lock, so
+	// a flood of random values costs no contention once the slots are taken
+	if !admit || g.fixed || len(st.labels) >= g.limit {
 		return otherLabel
 	}
 

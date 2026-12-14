@@ -69,9 +69,12 @@ type writer struct {
 }
 
 func (w *writer) WriteHeader(code int) {
+	// The writer behind takes the status first: net/http panics for a code outside 100 to 999, and a response that was
+	// refused is not one that started.
+	w.ResponseWriter.WriteHeader(code)
+
 	// An informational status (103 Early Hints) does not start the final response.
 	w.wrote = w.wrote || !Interim(code)
-	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *writer) Write(p []byte) (int, error) {

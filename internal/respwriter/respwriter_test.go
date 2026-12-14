@@ -78,6 +78,13 @@ func TestSlot_Status(t *testing.T) {
 			w.WriteHeader(http.StatusPartialContent)
 			copyTo(w, "x")
 		}, want: http.StatusPartialContent},
+		{name: "status past 999 refused", use: refused(1000), want: 0},
+		{name: "status zero refused", use: refused(0), want: 0},
+		{name: "negative status refused", use: refused(-200), want: 0},
+		{name: "status refused then a real one", use: func(w http.ResponseWriter) {
+			refused(99)(w)
+			w.WriteHeader(http.StatusAccepted)
+		}, want: http.StatusAccepted},
 		{
 			name: "string implies ok",
 			use:  func(w http.ResponseWriter) { _, _ = io.WriteString(w, "x") },
@@ -97,6 +104,15 @@ func TestSlot_Status(t *testing.T) {
 			tt.use(s.Wrap(writers.ReaderFrom{ResponseRecorder: httptest.NewRecorder()}))
 			assert.Equal(t, tt.want, s.Status())
 		})
+	}
+}
+
+// refused writes a status that net/http panics for, and recovers from the panic.
+func refused(code int) func(http.ResponseWriter) {
+	return func(w http.ResponseWriter) {
+		defer func() { _ = recover() }()
+
+		w.WriteHeader(code)
 	}
 }
 

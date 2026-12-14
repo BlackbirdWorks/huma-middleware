@@ -38,6 +38,15 @@ func TestInterim(t *testing.T) {
 	}
 }
 
+// refused writes a status that net/http panics for, and recovers from the panic.
+func refused(code int) func(http.ResponseWriter) {
+	return func(w http.ResponseWriter) {
+		defer func() { _ = recover() }()
+
+		w.WriteHeader(code)
+	}
+}
+
 // TestWrap checks when the response counts as started and that the capabilities of the writer stay reachable.
 func TestWrap(t *testing.T) {
 	t.Parallel()
@@ -50,6 +59,9 @@ func TestWrap(t *testing.T) {
 		{name: "nothing", use: func(http.ResponseWriter) {}},
 		{name: nameEarlyHints, use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusEarlyHints) }},
 		{name: "status", use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusAccepted) }, wantStarted: true},
+		{name: "status past 999 refused", use: refused(1000)},
+		{name: "status zero refused", use: refused(0)},
+		{name: "negative status refused", use: refused(-1)},
 		{name: "body", use: func(w http.ResponseWriter) { _, _ = w.Write([]byte("x")) }, wantStarted: true},
 		{name: "flush", use: func(w http.ResponseWriter) { f, _ := w.(http.Flusher); f.Flush() }, wantStarted: true},
 		{

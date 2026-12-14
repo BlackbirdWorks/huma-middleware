@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"math"
 	"net/http"
@@ -761,6 +762,53 @@ func wireRows() []row {
 	}
 }
 
+// statusWireRows are the answers whose status the real writer decides: a status that net/http refuses, early hints and
+// a second status. Each is counted once with the status that was sent, or not at all when nothing was sent.
+func statusWireRows() []row {
+	return []row{
+		{
+			// net/http panics for a code outside 100 to 999: nothing was sent, so nothing is counted, and no label is made
+			// of the number
+			name: "refused status before anything",
+			wire: &wireRequest{
+				path:   "/refused",
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) { w.WriteHeader(1000) },
+			},
+			want: outcome{built: true, series: map[string]int{}},
+		},
+		{
+			name: "refused status zero before anything",
+			wire: &wireRequest{
+				path:   "/zero",
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) { w.WriteHeader(0) },
+			},
+			want: outcome{built: true, series: map[string]int{}},
+		},
+		{
+			name: "early hints then the final status",
+			wire: &wireRequest{
+				path: "/hints",
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) {
+					w.WriteHeader(http.StatusEarlyHints)
+					w.WriteHeader(http.StatusNotFound)
+				},
+			},
+			want: outcome{built: true, series: map[string]int{key("404", other, "GET", "/hints"): 1}},
+		},
+		{
+			name: "the second status is not the one sent",
+			wire: &wireRequest{
+				path: "/twice",
+				handle: func(w http.ResponseWriter, _ *http.Request, _ chan<- error) {
+					w.WriteHeader(http.StatusCreated)
+					w.WriteHeader(http.StatusInternalServerError)
+				},
+			},
+			want: outcome{built: true, series: map[string]int{key("201", hostMark, "GET", "/twice"): 1}},
+		},
+	}
+}
+
 // TestHandler is the table of what the middleware counts: the series of a request, the sizes, the registration, the
 // bounds of the labels, concurrent requests, the requests that need a real server (streams, hijack, aborts, a client
 // that goes away) and the output of a known consumer configuration.
@@ -769,7 +817,7 @@ func TestHandler(t *testing.T) {
 
 	tests := slices.Concat(
 		seriesRows(), hostRows(), sizeRows(), registrationRows(), cardinalityRows(), raceRows(), wireRows(),
-		goldenRows(),
+		statusWireRows(), goldenRows(),
 	)
 
 	for _, tt := range tests {
@@ -1048,12 +1096,13 @@ func serveWire(t *testing.T, mw metrics.Middleware, wr *wireRequest) string {
 		r.Pattern = "GET " + wr.path
 		wr.handle(w, r, flushed)
 	}))
-	srv := httpserver.Start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// a refused status is a panic that the server logs: the log is dropped
+	srv := httpserver.StartWith(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		inflight.Add(1)
 		defer inflight.Done()
 
 		chain.ServeHTTP(w, r)
-	}))
+	}), httpserver.Options{ErrorHandler: slog.DiscardHandler})
 	addr := srv.Listener.Addr().String()
 
 	if wr.drops {

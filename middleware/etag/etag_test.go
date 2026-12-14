@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -193,11 +194,13 @@ type validatorCase struct {
 	failing     bool
 	probe       bool
 	stream      bool
+	// early sends 103 Early Hints through the context before the stream starts its answer.
+	early bool
 }
 
 // validatorCases are the rows of [TestValidator].
 func validatorCases() []validatorCase {
-	return append(streamStartCases(), []validatorCase{
+	return slices.Concat(streamStartCases(), refusedTagCases(), earlyHintCases(), []validatorCase{
 		{name: "no condition", tag: tagV1, wantStatus: 200, wantBody: docBody, wantETag: tagV1, wantBuilt: 1},
 		{name: "matching", tag: tagV1, ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1},
 		{name: "matching weak", tag: tagV1, ifNoneMatch: []string{"W/" + tagV1}, wantStatus: 304, wantETag: tagV1},
@@ -272,7 +275,60 @@ func validatorCases() []validatorCase {
 			name: "a context derived before the status, and a body writer taken before it", tag: tagV1,
 			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1, probe: true,
 		},
-	}...)
+	})
+}
+
+// refusedTagCases are the rows of a handler that names something that is no entity tag: it goes out as no header, and a
+// request that holds "anything" ("*") gets the 200 of the handler (a weak tag is one, and the one valid row here).
+func refusedTagCases() []validatorCase {
+	refused := func(name, tag string) validatorCase {
+		return validatorCase{
+			name: "refused " + name, tag: tag, ifNoneMatch: []string{"*"},
+			wantStatus: 200, wantBody: docBody, wantBuilt: 1,
+		}
+	}
+
+	return []validatorCase{
+		refused("a tag with a line break", "\"a\r\nX-Evil: 1\""),
+		refused("a tag with a bare line feed", "\"a\nb\""),
+		refused("a tag with a quote inside", `"a"b"`),
+		refused("a tag with no quotes", "abc"),
+		refused("a tag with a space", `"a b"`),
+		refused("a tag with a control byte", "\"a\x00b\""),
+		refused("a tag with DEL", "\"a\x7fb\""),
+		refused("a lone quote", `"`),
+		refused("a weak mark only", "W/"),
+		refused("a weak mark and no quotes", "W/abc"),
+		{
+			name: "weak tag", tag: `W/"v1"`, ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: `W/"v1"`,
+		},
+	}
+}
+
+// earlyHintCases are the stream rows that send 103 Early Hints through the context before the answer starts: the hints
+// start nothing, so the tag and the 304 are still decided at the first write.
+func earlyHintCases() []validatorCase {
+	return []validatorCase{
+		{
+			name: "a stream after early hints carries the tag", tag: tagV1, stream: true, early: true,
+			wantStatus: 200, wantBody: eventBody, wantETag: tagV1, wantBuilt: 1,
+		},
+		{
+			name: "a stream after early hints that holds the tag", tag: tagV1, stream: true, early: true,
+			ifNoneMatch: []string{tagV1}, wantStatus: 304, wantETag: tagV1, wantBuilt: 1,
+		},
+		{
+			name:        "a head stream after early hints that holds the tag",
+			method:      http.MethodHead,
+			tag:         tagV1,
+			stream:      true,
+			early:       true,
+			ifNoneMatch: []string{tagV1},
+			wantStatus:  304,
+			wantETag:    tagV1,
+			wantBuilt:   1,
+		},
+	}
 }
 
 // streamStartCases are the stream rows that start an answer without a status, as server-sent events do: the first
@@ -757,7 +813,13 @@ func checkStreamCase(t *testing.T, adapter string, tt validatorCase) {
 	stream := func(ctx context.Context, _ *struct{}) (*huma.StreamResponse, error) {
 		etag.Revalidate(ctx, tt.tag)
 
-		return &huma.StreamResponse{Body: func(hc huma.Context) { streamBody(hc.BodyWriter(), tt.flush) }}, nil
+		return &huma.StreamResponse{Body: func(hc huma.Context) {
+			if tt.early {
+				hc.SetStatus(http.StatusEarlyHints)
+			}
+
+			streamBody(hc.BodyWriter(), tt.flush)
+		}}, nil
 	}
 
 	if adapter == adapterChi {
@@ -813,6 +875,11 @@ func checkStreamCase(t *testing.T, adapter string, tt validatorCase) {
 		answer{status: tt.wantStatus, body: tt.wantBody, etag: tt.wantETag, built: 1},
 		answer{status: resp.StatusCode, body: string(raw), etag: gotTag, built: 1},
 	)
+
+	if tt.wantStatus == http.StatusNotModified {
+		// a 304 has no message body, so it is not chunked either: no chunk terminator follows its headers
+		assert.Empty(t, resp.TransferEncoding)
+	}
 }
 
 // streamBody is the callback of a stream: it writes eventBody and flushes, in the order the row says.

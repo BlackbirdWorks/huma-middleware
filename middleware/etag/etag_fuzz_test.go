@@ -215,6 +215,8 @@ func FuzzValidator(f *testing.F) {
 	f.Add(uint8(1), `"v1"`, `"v1"`, `"v1"`, "payload", false, uint8(0), uint8(3))
 	f.Add(uint8(0), `"v0"`, `"v1"`, `"v1"`, "payload", false, uint8(0), uint8(3))
 	f.Add(uint8(0), `"v1"`, `"v1"`, `"v1"`, "payload", false, uint8(0), uint8(1))
+	f.Add(uint8(0), "*", "\"a\r\nX-Evil: 1\"", `"v1"`, "payload", false, uint8(0), uint8(0))
+	f.Add(uint8(0), "*", `a"b`, `"v1"`, "payload", false, uint8(0), uint8(2))
 
 	methods := fuzzMethods()
 
@@ -260,6 +262,12 @@ func FuzzValidator(f *testing.F) {
 			opts = append(opts, etag.WithMethods(optedIn...))
 		}
 
+		if !entityTag(tag) {
+			// a tag that is no entity tag names nothing: no header, no 304
+			tag = ""
+			script.tag = ""
+		}
+
 		got := serve(newScriptAPI(script, true, opts...), true)
 		// with the default options no method but GET and HEAD takes a 304; with the opt-in exactly the named ones can
 		wantHeld := tag != "" && allowed[method] && etag.MatchesAny([]string{header, second}, tag)
@@ -288,4 +296,20 @@ func FuzzValidator(f *testing.F) {
 
 		assert.Empty(t, plain.Header().Get("ETag"))
 	})
+}
+
+// entityTag is the oracle of a valid entity tag of RFC 9110 section 8.8.3: an optional W/, then a double quoted run of
+// bytes that are not a quote, a space, a control character or DEL.
+func entityTag(tag string) bool {
+	body, ok := strings.CutPrefix(strings.TrimPrefix(tag, "W/"), `"`)
+	if !ok {
+		return false
+	}
+
+	body, ok = strings.CutSuffix(body, `"`)
+	if !ok {
+		return false
+	}
+
+	return !strings.ContainsFunc(body, func(r rune) bool { return r <= ' ' || r == '"' || r == 0x7f })
 }
