@@ -2,16 +2,21 @@ package recovery_test
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httptrace"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/andybalholm/brotli"
@@ -42,6 +47,14 @@ const (
 	outside     = "outside"
 	inside      = "inside"
 	identity    = "identity"
+	nosniffLine = "X-Content-Type-Options: nosniff"
+	idKey       = "X-Id"
+	ownKey      = "X-Own"
+
+	headerVary         = "Vary"
+	headerCacheControl = "Cache-Control"
+	lengthLine         = "Content-Length: 22"
+	plainType          = "Content-Type: text/plain; charset=utf-8"
 )
 
 // handlerHeaders is what a handler sets before it panics: representation and caching headers of the answer it meant
@@ -55,7 +68,7 @@ func handlerHeaders() [][2]string {
 		{"Accept-Ranges", "bytes"},
 		{"ETag", `"v1"`},
 		{"Last-Modified", "Sun, 06 Nov 1994 08:49:37 GMT"},
-		{"Cache-Control", "public, max-age=31536000"},
+		{headerCacheControl, "public, max-age=31536000"},
 		{"Expires", "Wed, 21 Oct 2099 07:28:00 GMT"},
 		{"Age", "30"},
 		{"Content-Disposition", "attachment; filename=x"},
@@ -66,7 +79,7 @@ func handlerHeaders() [][2]string {
 		{"Trailer", "X-Sum"},
 		{http.TrailerPrefix + "Late", "1"},
 		{"Link", "</a>; rel=preload"},
-		{"Vary", "Cookie"},
+		{headerVary, "Cookie"},
 		{"X-Handler", "1"},
 	}
 }
@@ -203,7 +216,7 @@ func (c chainSpec) humaHandler(t *testing.T) http.Handler {
 	for _, m := range mws {
 		api.UseMiddleware(m)
 	}
-	huma.Register(api, huma.Operation{OperationID: "boom", Method: http.MethodGet, Path: "/boom"},
+	huma.Register(api, huma.Operation{OperationID: "boom", Method: http.MethodGet, Path: pathBoom},
 		func(context.Context, *empty) (*huma.StreamResponse, error) {
 			return &huma.StreamResponse{Body: func(ctx huma.Context) {
 				for _, h := range c.set {
@@ -374,7 +387,7 @@ func problemSet(extra ...string) func(int) []string {
 	return func(n int) []string {
 		return sorted(append([]string{
 			noStore, "Content-Length: " + strconv.Itoa(n), "Content-Type: application/problem+json", dateLine,
-			linkHeader, requestID, varyOrigin,
+			linkHeader, requestID, varyOrigin, nosniffLine,
 		}, extra...)...)
 	}
 }
@@ -382,8 +395,8 @@ func problemSet(extra ...string) func(int) []string {
 func plainSet(extra ...string) func(int) []string {
 	return func(int) []string {
 		return sorted(append([]string{
-			noStore, "Content-Length: 22", "Content-Type: text/plain; charset=utf-8", dateLine,
-			requestID, varyOrigin, "X-Content-Type-Options: nosniff",
+			noStore, lengthLine, plainType, dateLine,
+			requestID, varyOrigin, nosniffLine,
 		}, extra...)...)
 	}
 }
@@ -464,8 +477,8 @@ func manyRows() []headerRow {
 // customRows are the rows of the functions that write the answer, and of the context that hides the writer.
 func customRows() []headerRow {
 	custom := func(int) []string {
-		return sorted(noStore, "Content-Length: 15", "Content-Type: text/plain; charset=utf-8", dateLine,
-			requestID, varyOrigin, "X-Custom: 1")
+		return sorted(noStore, "Content-Length: 15", plainType, dateLine,
+			requestID, varyOrigin, nosniffLine, "X-Custom: 1")
 	}
 
 	return []headerRow{
@@ -487,7 +500,7 @@ func customRows() []headerRow {
 				form:   formGo,
 				opaque: true,
 				set: [][2]string{
-					{"Cache-Control", "public, max-age=60"},
+					{headerCacheControl, "public, max-age=60"},
 					{"Content-Encoding", "gzip"},
 					{"X-Handler", "1"},
 				},
@@ -582,4 +595,479 @@ func assertCompressedAnswer(t *testing.T, tt headerRow, g got) {
 		assert.NotContains(t, g.headers, wantEnc)
 		assert.NotContains(t, g.headers, "Content-Encoding: gzip", "the label of the handler is gone")
 	}
+}
+
+// headerChange is what a handler does to the response headers before it panics.
+type headerChange struct {
+	do   func(h http.Header)
+	name string
+}
+
+func headerChanges() []headerChange {
+	each := func(f func(h http.Header, k string)) func(http.Header) {
+		return func(h http.Header) {
+			for k := range h {
+				f(h, k)
+			}
+		}
+	}
+
+	return []headerChange{
+		{name: "none", do: func(http.Header) {}},
+		{name: "add", do: each(func(h http.Header, k string) { h.Add(k, "extra") })},
+		{name: "append in place", do: each(func(h http.Header, k string) { h[k] = append(h[k], "extra") })},
+		{name: "set", do: each(func(h http.Header, k string) { h.Set(k, "set") })},
+		{name: "index", do: each(func(h http.Header, k string) {
+			for i := range h[k] {
+				h[k][i] = "changed"
+			}
+		})},
+		{name: "delete all", do: func(h http.Header) { clear(h) }},
+	}
+}
+
+// entryHeaderSet is the header map of a response at entry with n headers of an outer middleware, and the keys that a
+// map can hold that Set never makes: lower case, the trailer prefix, a nil and an empty slice, slices with spare room.
+func entryHeaderSet(n int) http.Header {
+	entry := http.Header{
+		"x-lower":                {"l"},
+		http.TrailerPrefix + "T": {"t"},
+		"X-Nil":                  nil,
+		"X-Empty":                {},
+		headerVary:               append(make([]string, 0, 4), "Origin", "Accept"),
+		reqIDKey:                 {"r-1"},
+	}
+	for i := range n {
+		entry[outerName(i)] = append(make([]string, 0, 4), "outer", strconv.Itoa(i))
+	}
+
+	return entry
+}
+
+// runEntryHeadersExact checks that the headers given back are exactly the ones of entry, whatever the handler did to
+// them: appended to a slice with spare capacity, set, deleted, changed in place, all removed; with few and many.
+func runEntryHeadersExact(t *testing.T) {
+	t.Helper()
+
+	for _, n := range []int{0, 1, 2, 3, 8, 9, 64, 1000} {
+		for _, change := range headerChanges() {
+			t.Run(strconv.Itoa(n)+" "+change.name, func(t *testing.T) {
+				t.Parallel()
+
+				entry := entryHeaderSet(n)
+				want := entry.Clone()
+				want["X-Nil"], want["X-Empty"] = nil, []string{}
+				want[headerCacheControl] = []string{"no-store"}
+				want["X-Content-Type-Options"] = []string{"nosniff"}
+				for k := range want { // what the function that writes the answer appends goes to a new array
+					want[k] = append(want[k], "late")
+				}
+				w := httptest.NewRecorder()
+				maps.Copy(w.Header(), entry)
+
+				logger, _ := newLogger()
+				h := recovery.Handler(recovery.WithLogger(logger),
+					recovery.WithRequestHandler(func(w http.ResponseWriter, _ *http.Request, _ any) {
+						for k, v := range w.Header() {
+							w.Header()[k] = append(v, "late")
+						}
+					}),
+				)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					change.do(w.Header())
+					w.Header().Set("Set-Cookie", "session=1")
+					panic(valBoom)
+				}))
+				h.ServeHTTP(w, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", http.NoBody))
+
+				assert.Equal(t, want, w.Header())
+			})
+		}
+	}
+}
+
+// selfContext is a context whose Unwrap returns itself: a loop in the chain.
+type selfContext struct{ baseCtx }
+
+func (s *selfContext) Unwrap() huma.Context { return s }
+
+// layerContext wraps a context and says so.
+type layerContext struct{ baseCtx }
+
+func (l layerContext) Unwrap() huma.Context { return l.baseCtx }
+
+// panickingWriterContext has a body writer of its own that is fine, and wraps a context whose body writer panics.
+type panickingWriterContext struct{ baseCtx }
+
+func (p panickingWriterContext) Unwrap() huma.Context { return brokenWriterContext(p) }
+
+type brokenWriterContext struct{ baseCtx }
+
+func (brokenWriterContext) BodyWriter() io.Writer { panic("no writer") }
+
+// foreignWriter is a body writer that is not an [http.ResponseWriter].
+type foreignWriterContext struct{ baseCtx }
+
+func (f foreignWriterContext) BodyWriter() io.Writer {
+	return struct{ io.Writer }{f.baseCtx.BodyWriter()}
+}
+
+// runOddContextChains checks the walk through the contexts a request is wrapped in: it ends for a loop and for a very
+// long chain, and a context whose writer cannot be reached (it hides it, or it panics) takes the fallback and still
+// gets its 500.
+func runOddContextChains(t *testing.T) {
+	t.Helper()
+
+	deep := func(c huma.Context) huma.Context {
+		for range 1000 {
+			c = layerContext{c}
+		}
+
+		return c
+	}
+	foreign := func(c huma.Context) huma.Context { return foreignWriterContext{c} }
+	panicking := func(c huma.Context) huma.Context { return panickingWriterContext{c} }
+	tests := []struct {
+		wrap       func(huma.Context) huma.Context
+		name       string
+		wantHeader []string
+	}{
+		{name: "loop", wrap: func(c huma.Context) huma.Context { return &selfContext{c} }},
+		{name: "1000 layers", wrap: deep},
+		{name: "not a response writer", wrap: foreign, wantHeader: []string{identity}},
+		{name: "panicking writer", wrap: panicking, wantHeader: []string{identity}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			logger, _ := newLogger()
+			rec := httptest.NewRecorder()
+			rec.Header().Set(reqIDKey, "r-1")
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", http.NoBody)
+			ctx := tt.wrap(humatest.NewContext(&huma.Operation{}, req, rec))
+			recovery.New(nil, recovery.WithLogger(logger))(ctx, func(c huma.Context) {
+				c.SetHeader("X-Handler", "1")
+				c.SetHeader("Content-Encoding", "gzip")
+				panic(valBoom)
+			})
+
+			assert.Equal(t, http.StatusInternalServerError, rec.Code)
+			assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+			assert.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
+			assert.Equal(t, plainBody, rec.Body.String())
+			if len(tt.wantHeader) == 0 {
+				assert.Equal(t, "r-1", rec.Header().Get(reqIDKey))
+				assert.Empty(t, rec.Header().Get("X-Handler"))
+				assert.Empty(t, rec.Header().Get("Content-Encoding"))
+
+				return
+			}
+			assert.Equal(t, tt.wantHeader, rec.Header().Values("Content-Encoding"))
+		})
+	}
+}
+
+// concurrentHandler is a server of the concurrent test: an outer middleware sets two headers of the request, and the
+// handler of a request with boom set changes one of them and panics.
+func concurrentHandler(t *testing.T, form string) http.Handler {
+	t.Helper()
+
+	logger, _ := newLogger()
+	if form == formNetHTTP {
+		inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("boom") != "" {
+				w.Header().Set(idKey, "handler")
+				panic(valBoom)
+			}
+			_, _ = io.WriteString(w, "ok")
+		})
+
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id := r.URL.Query().Get("id")
+			w.Header().Set(idKey, id)
+			w.Header().Set(ownKey, id+"-own")
+			recovery.Handler(recovery.WithLogger(logger))(inner).ServeHTTP(w, r)
+		})
+	}
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("t", "1"))
+	api.UseMiddleware(func(ctx huma.Context, next func(huma.Context)) {
+		id := ctx.Query("id")
+		ctx.SetHeader(idKey, id)
+		ctx.SetHeader(ownKey, id+"-own")
+		next(ctx)
+	}, recovery.New(api, recovery.WithLogger(logger)))
+	huma.Register(api, huma.Operation{OperationID: "x", Method: http.MethodGet, Path: "/x"},
+		func(_ context.Context, in *struct {
+			Boom string `query:"boom"`
+		},
+		) (*huma.StreamResponse, error) {
+			return &huma.StreamResponse{Body: func(ctx huma.Context) {
+				if in.Boom != "" {
+					ctx.SetHeader(idKey, "handler")
+					panic(valBoom)
+				}
+				_, _ = io.WriteString(ctx.BodyWriter(), "ok")
+			}}, nil
+		})
+
+	return mux
+}
+
+// concurrentRequest sends request i and reports whether the answer is the one of that request: its status, and the
+// two outer headers of its own.
+func concurrentRequest(srv *httptest.Server, i int) bool {
+	id := "id-" + strconv.Itoa(i)
+	url := srv.URL + "/x?id=" + id
+	wantStatus := http.StatusOK
+	if i%3 == 0 {
+		url += "&boom=1"
+		wantStatus = http.StatusInternalServerError
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return false
+	}
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = res.Body.Close() }()
+	_, _ = io.Copy(io.Discard, res.Body)
+
+	return res.StatusCode == wantStatus && res.Header.Get(idKey) == id && res.Header.Get(ownKey) == id+"-own"
+}
+
+// runHeadersOfConcurrentRequests checks that no request gets the headers of another: every answer, a panic or not, in
+// both forms, carries the outer header values of its own request, and a header the handler changed is not given back.
+func runHeadersOfConcurrentRequests(t *testing.T) {
+	t.Helper()
+
+	const requests = 5000
+	for _, form := range []string{formNetHTTP, formGo} {
+		t.Run(form, func(t *testing.T) {
+			t.Parallel()
+
+			srv := httpserver.Start(t, concurrentHandler(t, form))
+			sem := make(chan struct{}, 64)
+			var wg sync.WaitGroup
+			var bad atomic.Int64
+			for i := range requests {
+				wg.Add(1)
+				sem <- struct{}{}
+				go func() {
+					defer wg.Done()
+					defer func() { <-sem }()
+					if !concurrentRequest(srv, i) {
+						bad.Add(1)
+					}
+				}()
+			}
+			wg.Wait()
+			assert.Zero(t, bad.Load(), "answers that carry the headers of another request, or none")
+		})
+	}
+}
+
+// runRecoveredFraming checks the framing and caching headers of the answer in the cases an old client, and an outer
+// middleware, can make: a Cache-Control of the outer middleware is replaced (an error is never cached), Vary and a
+// Connection header from outside are kept, one that the handler set is dropped, and an HTTP/1.0 client, with and
+// without keep-alive, gets a well framed answer.
+func runRecoveredFraming(t *testing.T) {
+	t.Helper()
+
+	tests := []struct {
+		name    string
+		request string
+		outer   [][2]string
+		want    []string
+	}{
+		{
+			name: "outer cache control replaced", request: "GET /boom HTTP/1.1\r\nHost: t\r\n\r\n",
+			outer: [][2]string{{headerCacheControl, "public, max-age=60"}, {headerVary, "Origin"}},
+			want:  []string{noStore, lengthLine, plainType, dateLine, varyOrigin, nosniffLine},
+		},
+		{
+			name: "outer connection close kept", request: "GET /boom HTTP/1.1\r\nHost: t\r\n\r\n",
+			outer: [][2]string{{"Connection", "close"}},
+			want: []string{
+				noStore, "Connection: close", lengthLine, plainType, dateLine, nosniffLine,
+			},
+		},
+		{
+			name: "handler connection close dropped", request: "GET /boom?conn=1 HTTP/1.1\r\nHost: t\r\n\r\n",
+			want: []string{noStore, lengthLine, plainType, dateLine, nosniffLine},
+		},
+		{
+			name: "http 1.0", request: "GET /boom HTTP/1.0\r\n\r\n",
+			want: []string{noStore, lengthLine, plainType, dateLine, nosniffLine},
+		},
+		{
+			name: "http 1.0 keep alive", request: "GET /boom HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+			want: []string{noStore, "Connection: keep-alive", lengthLine, plainType, dateLine, nosniffLine},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			logger, _ := newLogger()
+			boom := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", "10")
+				if r.URL.Query().Get("conn") != "" {
+					w.Header().Set("Connection", "close")
+				}
+				panic(valBoom)
+			})
+			srv := httpserver.Start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for _, h := range tt.outer {
+					w.Header().Add(h[0], h[1])
+				}
+				recovery.Handler(recovery.WithLogger(logger))(boom).ServeHTTP(w, r)
+			}))
+			g := readRaw(t, httpserver.Raw(t, srv, tt.request), false)
+
+			assert.Contains(t, g.status, "500")
+			assert.Equal(t, sorted(tt.want...), g.headers)
+			assert.Equal(t, plainBody, g.body)
+		})
+	}
+}
+
+// decodeBody reads a body as its Content-Encoding says; the result is what the client shows.
+func decodeBody(t *testing.T, encoding string, body []byte) string {
+	t.Helper()
+
+	var r io.Reader = bytes.NewReader(body)
+	switch encoding {
+	case "":
+	case string(compression.Gzip):
+		zr, err := gzip.NewReader(r)
+		require.NoError(t, err)
+		r = zr
+	case string(compression.Brotli):
+		r = brotli.NewReader(r)
+	case string(compression.Zstd):
+		zr, err := zstd.NewReader(r)
+		require.NoError(t, err)
+		defer zr.Close()
+		r = zr
+	default:
+		require.Failf(t, "unknown encoding", "%q", encoding)
+	}
+	out, err := io.ReadAll(r)
+	require.NoError(t, err)
+
+	return string(out)
+}
+
+// runCompressedRecoveredAnswers checks the 500 under a compressor outside recovery: below the minimum size the body
+// is plain, above it compressed, and in both the headers say what the bytes are (Content-Encoding only for a
+// compressed body, Vary: Accept-Encoding always) for each encoding with a real decoder; the compressor is not hurt by
+// the panics: a few thousand of them are followed by as many good requests that all decode.
+func runCompressedRecoveredAnswers(t *testing.T) {
+	t.Helper()
+
+	const minSize = 1024
+	bigBody := strings.Repeat("a", 4096)
+	for _, enc := range []compression.Encoding{compression.Gzip, compression.Brotli, compression.Zstd} {
+		tests := []struct {
+			name     string
+			path     string
+			want     string
+			wantComp bool
+		}{
+			{name: "below the minimum", path: "/boom", want: problemBody},
+			{name: "above the minimum", path: "/boom?big=1", want: bigBody, wantComp: true},
+		}
+		for _, tt := range tests {
+			t.Run(string(enc)+" "+tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				srv := compressedServer(t, enc, minSize, bigBody)
+				for range 2000 {
+					status, header, body := fetchEncoded(t, srv, tt.path, enc)
+					assert.Equal(t, http.StatusInternalServerError, status)
+					assert.Contains(t, decodeBody(t, header.Get("Content-Encoding"), body), tt.want)
+					assert.Equal(t, tt.wantComp, header.Get("Content-Encoding") == string(enc))
+					assert.Contains(t, header.Values("Vary"), "Accept-Encoding")
+					assert.Equal(t, "no-store", header.Get("Cache-Control"))
+				}
+				for range 2000 {
+					status, header, body := fetchEncoded(t, srv, "/ok", enc)
+					assert.Equal(t, http.StatusOK, status)
+					assert.Equal(t, string(enc), header.Get("Content-Encoding"))
+					assert.Equal(t, bigBody, decodeBody(t, header.Get("Content-Encoding"), body))
+				}
+			})
+		}
+	}
+}
+
+func compressedServer(t *testing.T, enc compression.Encoding, minSize int, bigBody string) *httptest.Server {
+	t.Helper()
+
+	logger, _ := newLogger()
+	comp, err := compression.New(compression.WithDefault(compression.Config{
+		MinSize: minSize, Preference: []compression.Encoding{enc},
+	}))
+	require.NoError(t, err)
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("t", "1"))
+	api.UseMiddleware(comp, recovery.New(api, recovery.WithLogger(logger),
+		recovery.WithHandler(func(ctx huma.Context, _ any) {
+			if ctx.Query("big") == "" {
+				_ = huma.WriteErr(api, ctx, http.StatusInternalServerError, "Internal Server Error")
+
+				return
+			}
+			ctx.SetHeader("Content-Type", "text/plain")
+			ctx.SetStatus(http.StatusInternalServerError)
+			_, _ = io.WriteString(ctx.BodyWriter(), bigBody)
+		})))
+	huma.Register(api, huma.Operation{OperationID: "boom", Method: http.MethodGet, Path: "/boom"},
+		func(_ context.Context, _ *struct {
+			Big string `query:"big"`
+		},
+		) (*huma.StreamResponse, error) {
+			return &huma.StreamResponse{Body: func(ctx huma.Context) {
+				ctx.SetHeader("Content-Length", "99999")
+				ctx.SetHeader("Content-Type", "application/json")
+				panic(valBoom)
+			}}, nil
+		})
+	huma.Register(api, huma.Operation{OperationID: "ok", Method: http.MethodGet, Path: "/ok"},
+		func(context.Context, *empty) (*huma.StreamResponse, error) {
+			return &huma.StreamResponse{Body: func(ctx huma.Context) {
+				ctx.SetHeader("Content-Type", "text/plain")
+				_, _ = io.WriteString(ctx.BodyWriter(), bigBody)
+			}}, nil
+		})
+
+	return httpserver.Start(t, mux)
+}
+
+// fetchEncoded gets the path with the encoding accepted and returns the answer and its body as it came.
+func fetchEncoded(
+	t *testing.T,
+	srv *httptest.Server,
+	path string,
+	enc compression.Encoding,
+) (int, http.Header, []byte) {
+	t.Helper()
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+path, http.NoBody)
+	require.NoError(t, err)
+	req.Header.Set("Accept-Encoding", string(enc))
+	client := srv.Client()
+	tr, ok := client.Transport.(*http.Transport)
+	require.True(t, ok)
+	tr.DisableCompression = true
+	res, err := client.Do(req)
+	require.NoError(t, err)
+	body, err := io.ReadAll(res.Body)
+	require.NoError(t, err)
+	require.NoError(t, res.Body.Close())
+
+	return res.StatusCode, res.Header, body
 }

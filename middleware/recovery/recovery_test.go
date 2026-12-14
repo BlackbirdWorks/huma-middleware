@@ -223,6 +223,11 @@ func TestNew(t *testing.T) {
 	}{
 		{name: "recovered responses", run: runRecoveredResponses},
 		{name: "recovered headers", run: runRecoveredHeaders},
+		{name: "entry headers exact", run: runEntryHeadersExact},
+		{name: "unreachable wrapped contexts", run: runOddContextChains},
+		{name: "headers of concurrent requests", run: runHeadersOfConcurrentRequests},
+		{name: "framing of the recovered answer", run: runRecoveredFraming},
+		{name: "compressed recovered answers", run: runCompressedRecoveredAnswers},
 		{name: "failed write then panic", run: runFailedWriteThenPanic},
 		{name: "abort handler", run: runAbortHandlerIsRaisedAgain},
 		{name: "request logger", run: runRequestLogger},

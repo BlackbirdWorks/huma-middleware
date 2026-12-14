@@ -32,7 +32,8 @@
 // The 500 is the answer of this middleware, not the one the handler meant to send, so it carries only the headers that
 // were on the response when the request entered the middleware (what the middleware outside it set: a request ID, CORS,
 // security headers, the Vary of a compressor) and the ones of the answer itself: its Content-Type, its own
-// Content-Length (or none, and the server frames it), and Cache-Control: no-store. Every header that the handler, or a
+// Content-Length (or none, and the server frames it), Cache-Control: no-store (it replaces the policy an outer
+// middleware set: an error is never cached) and X-Content-Type-Options: nosniff. Every header that the handler, or a
 // middleware inside this one, set before it panicked is dropped: the Content-Length, Content-Encoding, Content-Range,
 // ETag, Last-Modified and Cache-Control of a representation that never came (a shared cache would store the error
 // under the policy of the success), Set-Cookie, Location, declared trailers, and the rest. A header of the outer
@@ -46,8 +47,17 @@
 // humachi and humatest. A compressor outside it is told to forget the Content-Length and ETag it held back. When a
 // context in the chain hides the writer, huma gives no way to remove a header, and the fallback overwrites
 // Cache-Control with no-store and Content-Encoding with identity; a Set-Cookie, an ETag or a Content-Length that the
-// handler set then stays on the 500 (no-store keeps a cache from storing it). None of the adapters this library is
-// tested under (humatest, humago, humachi) takes the fallback.
+// handler set then stays on the 500 (no-store keeps a cache from storing it). Content-Encoding is set to identity in
+// that case, though RFC 9110 section 8.4.1 says a sender should not send that value: the plain body must not be
+// labelled with the encoding the handler chose, and no header can be removed. None of the adapters this library is
+// tested under (humatest, humago, humachi) takes the fallback. The walk through the wrapped contexts stops after 256
+// of them, so that a context whose Unwrap returns itself cannot hang a request.
+//
+// A middleware inside recovery that sets headers of its own (CORS, security headers, a request ID) loses them on the
+// 500, as every header that was not on the response when the request entered recovery. A browser application then
+// cannot read the status or the body of that error (the missing Access-Control-Allow-Origin makes it a network error):
+// no header is safer than a stale or widened one. Put the middleware whose headers the 500 must carry (request ID,
+// CORS, security headers) outside recovery; the 500 itself always carries X-Content-Type-Options: nosniff.
 //
 // # Order
 //

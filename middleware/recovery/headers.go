@@ -3,6 +3,7 @@ package recovery
 import (
 	"maps"
 	"net/http"
+	"slices"
 
 	"github.com/danielgtaylor/huma/v2"
 )
@@ -12,28 +13,33 @@ import (
 const maxKept = 8
 
 const (
-	headerCacheControl    = "Cache-Control"
-	headerContentEncoding = "Content-Encoding"
-	headerContentLength   = "Content-Length"
-	cacheNoStore          = "no-store"
-	encodingIdentity      = "identity"
+	headerCacheControl       = "Cache-Control"
+	headerContentTypeOptions = "X-Content-Type-Options"
+	headerContentEncoding    = "Content-Encoding"
+	headerContentLength      = "Content-Length"
+	cacheNoStore             = "no-store"
+	nosniff                  = "nosniff"
+	encodingIdentity         = "identity"
 )
-
-// kept is one header that was on the response when the request entered the middleware.
-type kept struct {
-	key    string
-	values []string
-}
 
 // entryHeaders remembers the response headers present when a request enters the middleware: what the middleware
 // outside it set (request ID, CORS, security headers, Vary of a compressor). It costs no allocation for up to
-// [maxKept] headers. It lives in the guard (huma) or on the stack (net/http form) of one request.
+// [maxKept] headers holding up to [maxKept] values in all: the keys and the values are copied (a handler that changes
+// a value of the response header in place, or appends to its slice, cannot change what is given back). More are
+// copied once (a rare, one-off cost). It lives in the guard (huma, allocated for each request and never reused) or on
+// the stack (net/http form) of one request.
 type entryHeaders struct {
 	h      http.Header // the live header map of the response, nil when it cannot be reached
-	over   http.Header // a copy, when more than maxKept headers were present
-	list   [maxKept]kept
-	listed int
+	over   http.Header // a copy, when more than maxKept headers or values were present
+	keys   [maxKept]string
+	vals   [maxKept]string
+	counts [maxKept]int // the number of values of each key, noValues for a nil slice
+	nkeys  int
+	nvals  int
 }
+
+// noValues marks a header that was present with a nil slice, which is not the same as an empty one.
+const noValues = -1
 
 // take notes the headers of h, the live header map of the response (nil: unreachable, nothing is noted).
 func (e *entryHeaders) take(h http.Header) {
@@ -44,8 +50,18 @@ func (e *entryHeaders) take(h http.Header) {
 		return
 	}
 	for k, v := range h {
-		e.list[e.listed] = kept{key: k, values: v}
-		e.listed++
+		if e.nvals+len(v) > maxKept {
+			e.over = h.Clone()
+
+			return
+		}
+		e.keys[e.nkeys] = k
+		e.counts[e.nkeys] = noValues
+		if v != nil {
+			e.counts[e.nkeys] = len(v)
+		}
+		e.nkeys++
+		e.nvals += copy(e.vals[e.nvals:], v)
 	}
 }
 
@@ -65,24 +81,28 @@ func (e *entryHeaders) reset() {
 				delete(e.h, k)
 			}
 		}
-		for _, k := range e.list[:e.listed] {
-			e.h[k.key] = k.values
+		// one allocation for all the values; each slice is cut to its own length, so that an append goes to a new array
+		all := slices.Clone(e.vals[:e.nvals])
+		for i, k := range e.keys[:e.nkeys] {
+			c := e.counts[i]
+			if c == noValues {
+				e.h[k] = nil
+
+				continue
+			}
+			n := c
+			e.h[k], all = all[:n:n], all[n:]
 		}
 	}
 	// The length of the answer is the one of its own body: the server frames it; a length that an outer middleware set
 	// was the length of a body that never comes.
 	e.h.Del(headerContentLength)
 	e.h.Set(headerCacheControl, cacheNoStore)
+	e.h.Set(headerContentTypeOptions, nosniff)
 }
 
 func (e *entryHeaders) has(key string) bool {
-	for _, k := range e.list[:e.listed] {
-		if k.key == key {
-			return true
-		}
-	}
-
-	return false
+	return slices.Contains(e.keys[:e.nkeys], key)
 }
 
 // headerMap returns the live response header map behind a huma context, found without importing an adapter: the
@@ -91,6 +111,18 @@ func (e *entryHeaders) has(key string) bool {
 // that hides the writer (the validator context of the etag middleware, an adapter that is not built on a
 // [http.ResponseWriter]).
 func headerMap(ctx huma.Context) http.Header {
+	var h http.Header
+	func() {
+		// A context of another library can panic in BodyWriter; this runs before the request is guarded, and must not
+		// turn a request that the handler might answer into a failed one: no map is reached, and the fallback applies.
+		defer func() { _ = recover() }()
+		h = writerHeader(ctx)
+	}()
+
+	return h
+}
+
+func writerHeader(ctx huma.Context) http.Header {
 	var base huma.Context
 	walk(ctx, func(c huma.Context) { base = c })
 	hw, ok := base.BodyWriter().(interface{ Header() http.Header })
@@ -115,9 +147,14 @@ func forgetHeaders(ctx huma.Context) {
 	})
 }
 
-// walk calls fn for ctx and for every context that it wraps, from the outermost to the one of the adapter.
+// maxDepth bounds the walk through the wrapped contexts: a chain is a handful of middleware deep, and a context whose
+// Unwrap returns itself, or a loop of two, must not hang every request.
+const maxDepth = 256
+
+// walk calls fn for ctx and for every context that it wraps, from the outermost to the one of the adapter, at most
+// [maxDepth] of them.
 func walk(ctx huma.Context, fn func(huma.Context)) {
-	for {
+	for range maxDepth {
 		fn(ctx)
 		u, ok := ctx.(interface{ Unwrap() huma.Context })
 		if !ok {
@@ -134,8 +171,13 @@ func walk(ctx huma.Context, fn func(huma.Context)) {
 // overwrite is the fallback for a context whose header map cannot be reached: huma.Context has no way to remove a
 // header, so the headers that matter for a shared cache and for the framing of the answer are set to values that are
 // right for the 500. Set-Cookie, ETag, Last-Modified and the like stay (the no-store policy keeps a cache from storing
-// the answer under them).
+// the answer under them). Content-Encoding is set to identity because it must say something that is true of the plain
+// body of the 500: the value the handler set (gzip) would make a client fail to decode it, and an empty value goes out
+// as an empty header line (huma.Context cannot remove one). RFC 9110 section 8.4.1 says a sender SHOULD NOT send
+// identity there, but clients accept it and it is the lesser harm; this is only the fallback for a context that hides
+// its writer.
 func overwrite(ctx huma.Context) {
 	ctx.SetHeader(headerCacheControl, cacheNoStore)
 	ctx.SetHeader(headerContentEncoding, encodingIdentity)
+	ctx.SetHeader(headerContentTypeOptions, nosniff)
 }
