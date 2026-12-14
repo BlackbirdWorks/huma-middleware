@@ -302,7 +302,8 @@ func (a *accessLog) finish(hctx huma.Context, c *call, src reqlog.Source, reqID 
 	}
 	u := hctx.URL()
 	r := &c.record
-	size := c.counter.n.Load()
+	written := c.counter.n.Load()
+	size := written
 	if c.head {
 		size = 0 // net/http takes the bytes that a handler writes to a HEAD request and sends none of them
 	}
@@ -320,7 +321,7 @@ func (a *accessLog) finish(hctx huma.Context, c *call, src reqlog.Source, reqID 
 		RequestID:  reqID,
 		Duration:   max(0, cfg.clock().Sub(start)), // a clock that went backwards gives zero, not a negative time
 		Size:       size,
-		Status:     statusOf(status, aborted && size == 0),
+		Status:     statusOf(status, aborted && written == 0), // a HEAD answer that was written to was begun
 	}
 	if op := hctx.Operation(); op != nil {
 		r.Route, r.OperationID = op.Path, op.OperationID

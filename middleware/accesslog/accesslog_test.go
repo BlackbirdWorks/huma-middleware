@@ -201,6 +201,7 @@ func TestNew(t *testing.T) {
 		{name: "adapter unwrap", run: runAdapterUnwrapSeesThroughTheWrapper},
 		{name: "panic", run: runPanicIsRecorded},
 		{name: "early hints", run: runEarlyHintsAreNotTheStatus},
+		{name: "head aborted after a write", run: runHeadAbortedAfterAWrite},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -208,6 +209,27 @@ func TestNew(t *testing.T) {
 			tt.run(t)
 		})
 	}
+}
+
+// runHeadAbortedAfterAWrite checks that a HEAD answer the handler wrote to before it aborted (so a 200 was begun) is
+// logged with status 200 and size 0, not as an answer that was never begun.
+func runHeadAbortedAfterAWrite(t *testing.T) {
+	t.Helper()
+
+	var got []accesslog.Record
+	mw := accesslog.New(accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+		got = append(got, *r)
+	}))
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodHead, "/x", http.NoBody)
+	hctx := humatest.NewContext(&huma.Operation{OperationID: "x", Path: "/x"}, req, httptest.NewRecorder())
+	assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
+		mw(hctx, func(c huma.Context) {
+			_, _ = c.BodyWriter().Write([]byte("a"))
+			panic(http.ErrAbortHandler)
+		})
+	})
+	require.Len(t, got, 1)
+	assert.Equal(t, [2]int64{http.StatusOK, 0}, [2]int64{int64(got[0].Status), got[0].Size})
 }
 
 func runAccessLogDefault(t *testing.T) {

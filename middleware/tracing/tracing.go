@@ -194,7 +194,9 @@ func serveCall(w http.ResponseWriter, r *http.Request) {
 // is an abort.
 func (c *call) report(w http.ResponseWriter, r *http.Request, v any) {
 	status := c.hctx.Status()
-	started := status > 0 && !startwriter.Interim(status)
+	// a status outside 100 to 999 was refused by the writer (a handler that recovered that panic and then aborted): the
+	// context keeps it, but it was never sent
+	started := status >= http.StatusContinue && status <= maxStatus && !startwriter.Interim(status)
 
 	if isAbort(v) {
 		// The client got a cut-short answer, or none: the span is an error with the abort as its exception, and has
@@ -219,6 +221,9 @@ func (c *call) report(w http.ResponseWriter, r *http.Request, v any) {
 	recordPanic(trace.SpanFromContext(r.Context()), v, started)
 	w.WriteHeader(status)
 }
+
+// maxStatus is the highest status code net/http takes.
+const maxStatus = 999
 
 // PanicError is the error recorded on a span for a panic.
 type PanicError struct {

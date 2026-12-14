@@ -378,6 +378,8 @@ type panicRow struct {
 	wantRecorded bool
 	// late means the handler started the response (202 and a body) before it panicked.
 	late bool
+	// refused means the handler set a status that the writer refuses (and recovered that panic) before it panicked.
+	refused bool
 }
 
 // serve runs the row through the form and returns the value the panic was raised again with.
@@ -410,6 +412,12 @@ func (tt panicRow) run(form string, opts []tracing.Option) {
 	tracing.New(opts...)(hctx, func(c huma.Context) {
 		if tt.late {
 			c.SetStatus(http.StatusAccepted)
+		}
+		if tt.refused {
+			func() {
+				defer func() { _ = recover() }()
+				c.SetStatus(1000)
+			}()
 		}
 		panic(tt.value)
 	})
@@ -499,11 +507,16 @@ func runAbortMarksTheSpan(t *testing.T) {
 		code   codes.Code
 	}
 	tests := []struct {
-		name string
-		form string
-		want want
-		late bool
+		name    string
+		form    string
+		want    want
+		late    bool
+		refused bool
 	}{
+		{
+			name: "huma after a refused status", form: formHuma, refused: true,
+			want: want{code: codes.Error, types: []string{typeAbort}, status: http.StatusInternalServerError},
+		},
 		{
 			name: "huma before the response", form: formHuma,
 			want: want{code: codes.Error, types: []string{typeAbort}, status: http.StatusInternalServerError},
@@ -526,7 +539,7 @@ func runAbortMarksTheSpan(t *testing.T) {
 			t.Parallel()
 			exp := tracetest.NewInMemoryExporter()
 			tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
-			row := panicRow{name: tt.name, value: http.ErrAbortHandler, late: tt.late}
+			row := panicRow{name: tt.name, value: http.ErrAbortHandler, late: tt.late, refused: tt.refused}
 			raised := row.serve(tt.form, []tracing.Option{tracing.WithTracerProvider(tp)})
 			assert.Equal(t, http.ErrAbortHandler, raised, "the abort is raised again as it is")
 
