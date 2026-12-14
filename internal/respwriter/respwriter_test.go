@@ -129,7 +129,8 @@ func TestSlot_Size(t *testing.T) {
 			t.Parallel()
 
 			var s respwriter.Slot
-			w := s.Wrap(writers.ReaderFrom{ResponseRecorder: httptest.NewRecorder()})
+			var calls int
+			w := s.Wrap(writers.ReaderFrom{ResponseRecorder: httptest.NewRecorder(), Calls: &calls})
 			for _, p := range tt.writes {
 				_, err := w.Write([]byte(p))
 				require.NoError(t, err)
@@ -142,6 +143,7 @@ func TestSlot_Size(t *testing.T) {
 				copyTo(w, p)
 			}
 			assert.Equal(t, tt.want, s.Size())
+			assert.Equal(t, len(tt.copies), calls, "every copy goes through the ReadFrom of the writer")
 		})
 	}
 }

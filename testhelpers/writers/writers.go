@@ -32,19 +32,38 @@ func (h *Hijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 // ReaderFrom is a recorder with ReadFrom, like the writer of net/http: it copies src into the recorder.
 type ReaderFrom struct {
 	*httptest.ResponseRecorder
+
+	// Calls, when not nil, is incremented by every call of ReadFrom, so that a test can tell that the writer under
+	// test used the ReadFrom path and not a plain copy.
+	Calls *int
 }
 
-// ReadFrom copies src to the recorder, reading only through the [io.Reader] interface of src.
+// ReadFrom copies src to the recorder, reading only through the [io.Reader] interface of src: a WriteTo of src is
+// not used.
 func (r ReaderFrom) ReadFrom(src io.Reader) (int64, error) {
-	return io.Copy(struct{ io.Writer }{r.ResponseRecorder}, src)
+	return copyThrough(r.ResponseRecorder, src, r.Calls)
 }
 
 // Both is a recorder that can be hijacked and has ReadFrom.
 type Both struct {
 	*Hijacker
+
+	// Calls, when not nil, is incremented by every call of ReadFrom.
+	Calls *int
 }
 
-// ReadFrom copies src to the recorder, reading only through the [io.Reader] interface of src.
+// ReadFrom copies src to the recorder, reading only through the [io.Reader] interface of src: a WriteTo of src is
+// not used.
 func (b Both) ReadFrom(src io.Reader) (int64, error) {
-	return io.Copy(struct{ io.Writer }{b.ResponseRecorder}, src)
+	return copyThrough(b.ResponseRecorder, src, b.Calls)
+}
+
+// copyThrough counts the call, then copies src to dst with neither the ReadFrom of dst nor the WriteTo of src, so
+// that the bytes are read through Read.
+func copyThrough(dst io.Writer, src io.Reader, calls *int) (int64, error) {
+	if calls != nil {
+		*calls++
+	}
+
+	return io.Copy(struct{ io.Writer }{dst}, struct{ io.Reader }{src})
 }

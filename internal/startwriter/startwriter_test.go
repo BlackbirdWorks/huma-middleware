@@ -84,7 +84,8 @@ func TestWrap(t *testing.T) {
 
 	t.Run("read from", func(t *testing.T) {
 		t.Parallel()
-		w, started := startwriter.Wrap(writers.ReaderFrom{ResponseRecorder: httptest.NewRecorder()})
+		var calls int
+		w, started := startwriter.Wrap(writers.ReaderFrom{ResponseRecorder: httptest.NewRecorder(), Calls: &calls})
 		_, isHijacker := w.(http.Hijacker)
 		assert.False(t, isHijacker)
 		rf, ok := w.(io.ReaderFrom)
@@ -93,13 +94,15 @@ func TestWrap(t *testing.T) {
 		n, err := rf.ReadFrom(strings.NewReader("abc"))
 		require.NoError(t, err)
 		assert.Equal(t, int64(3), n)
+		assert.Equal(t, 1, calls, "the copy goes through the ReadFrom of the writer")
 		assert.True(t, started())
 	})
 
 	t.Run("hijack and read from", func(t *testing.T) {
 		t.Parallel()
+		var calls int
 		w, started := startwriter.Wrap(
-			writers.Both{Hijacker: &writers.Hijacker{ResponseRecorder: httptest.NewRecorder()}},
+			writers.Both{Hijacker: &writers.Hijacker{ResponseRecorder: httptest.NewRecorder()}, Calls: &calls},
 		)
 		h, isHijacker := w.(http.Hijacker)
 		require.True(t, isHijacker)
@@ -107,6 +110,7 @@ func TestWrap(t *testing.T) {
 		require.True(t, isReaderFrom)
 		_, err := rf.ReadFrom(strings.NewReader("abc"))
 		require.NoError(t, err)
+		assert.Equal(t, 1, calls, "the copy goes through the ReadFrom of the writer")
 		assert.True(t, started())
 		_, _, err = h.Hijack()
 		require.NoError(t, err)
