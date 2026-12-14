@@ -77,6 +77,8 @@ type chainSpec struct {
 	compress string // "", outside or inside of recovery
 	enc      compression.Encoding
 	set      [][2]string
+	many     bool // the outer middleware sets more headers than are kept without a copy; the handler changes one
+	nilWrap  bool // a wrapping context whose Unwrap returns nil
 	opaque   bool // the context given to recovery hides the response writer
 	custom   bool // WithHandler / WithRequestHandler writes the answer
 }
@@ -109,6 +111,16 @@ type baseCtx = huma.Context
 
 func (o opaqueContext) BodyWriter() io.Writer { return struct{ io.Writer }{o.baseCtx.BodyWriter()} }
 
+// nilUnwrapContext wraps a context and says it wraps none.
+type nilUnwrapContext struct{ baseCtx }
+
+func (nilUnwrapContext) Unwrap() huma.Context { return nil }
+
+// outerMany is how many headers the outer middleware sets in the rows that set many.
+const outerMany = 10
+
+func outerName(i int) string { return "X-Outer-" + strconv.Itoa(i) }
+
 func (c chainSpec) handler(t *testing.T) http.Handler {
 	t.Helper()
 
@@ -125,6 +137,11 @@ func (c chainSpec) handler(t *testing.T) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(reqIDKey, "r-1")
 			w.Header().Add("Vary", "Origin")
+			if c.many {
+				for i := range outerMany {
+					w.Header().Set(outerName(i), "outer")
+				}
+			}
 			recovery.Handler(c.options()...)(mux).ServeHTTP(w, r)
 		})
 	}
@@ -144,9 +161,17 @@ func (c chainSpec) handler(t *testing.T) http.Handler {
 	outer := func(ctx huma.Context, next func(huma.Context)) {
 		ctx.SetHeader(reqIDKey, "r-1")
 		ctx.AppendHeader("Vary", "Origin")
+		if c.many {
+			for i := range outerMany {
+				ctx.SetHeader(outerName(i), "outer")
+			}
+		}
 		next(ctx)
 	}
 	var mws []func(huma.Context, func(huma.Context))
+	if c.nilWrap {
+		mws = append(mws, func(ctx huma.Context, next func(huma.Context)) { next(nilUnwrapContext{ctx}) })
+	}
 	if c.opaque {
 		mws = append(mws, func(ctx huma.Context, next func(huma.Context)) { next(opaqueContext{ctx}) })
 	}
@@ -356,6 +381,7 @@ func plainSet(extra ...string) func(int) []string {
 func headerRows() []headerRow {
 	rows := plainFormRows()
 	rows = append(rows, customRows()...)
+	rows = append(rows, manyRows()...)
 
 	return append(rows, compressionRows()...)
 }
@@ -387,6 +413,42 @@ func plainFormRows() []headerRow {
 	}
 
 	return rows
+}
+
+// manyRows are the rows where the outer middleware set more headers than are kept without a copy, and the handler
+// changed and added to them; and where a wrapping context ends the chain with a nil Unwrap.
+func manyRows() []headerRow {
+	set := append(handlerHeaders(), [2]string{outerName(0), "handler"})
+	withOuter := func(int) []string {
+		want := plainSet()(0)
+		for i := range outerMany {
+			want = append(want, outerName(i)+": outer")
+		}
+
+		return sorted(want...)
+	}
+
+	return []headerRow{
+		{
+			name: "net/http many outer headers", method: http.MethodGet, accept: identity,
+			spec: chainSpec{form: formNetHTTP, set: set, many: true}, wantHeaders: withOuter,
+		},
+		{
+			name: "huma many outer headers", method: http.MethodGet, accept: identity,
+			spec: chainSpec{form: formGo, set: set, many: true}, wantHeaders: func(n int) []string {
+				want := problemSet()(n)
+				for i := range outerMany {
+					want = append(want, outerName(i)+": outer")
+				}
+
+				return sorted(want...)
+			},
+		},
+		{
+			name: "huma context with a nil unwrap", method: http.MethodGet, accept: identity,
+			spec: chainSpec{form: formGo, set: handlerHeaders(), nilWrap: true}, wantHeaders: problemSet(),
+		},
+	}
 }
 
 // customRows are the rows of the functions that write the answer, and of the context that hides the writer.
