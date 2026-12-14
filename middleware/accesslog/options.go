@@ -67,7 +67,7 @@ type Levels struct {
 	Success     slog.Level // 1xx and 2xx
 	Redirect    slog.Level // 3xx
 	ClientError slog.Level // 4xx
-	ServerError slog.Level // 5xx
+	ServerError slog.Level // 5xx, and a request that ended by a panic before anything was sent (status 0)
 }
 
 // DefaultLevels is Info for 1xx-3xx, Warn for 4xx and Error for 5xx.
@@ -82,7 +82,7 @@ func DefaultLevels() Levels {
 
 func (l Levels) of(status int) slog.Level {
 	switch {
-	case status >= http.StatusInternalServerError:
+	case status >= http.StatusInternalServerError || status == 0: // 0: the client got nothing, a failure of the server
 		return l.ServerError
 	case status >= http.StatusBadRequest:
 		return l.ClientError

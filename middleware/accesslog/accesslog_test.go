@@ -221,7 +221,7 @@ func runAccessLogDefault(t *testing.T) {
 	}{
 		{"ok", "/users/1", "INFO", 200},
 		{"client error", "/users/missing", "WARN", 404},
-		{"server error", "/users/boom", "ERROR", 500},
+		{"server error", "/users/boom", levelError, 500},
 	}
 	for an, b := range builders() {
 		for _, tt := range tests {
@@ -482,6 +482,7 @@ func TestHandler(t *testing.T) {
 		{name: "status and hijack", run: runHandlerStatusAndHijack},
 		{name: "panic", run: runHandlerPanicIsRecorded},
 		{name: "read from", run: runHandlerReadFrom},
+		{name: "head method changed by the handler", run: runHandlerHeadMethodChanged},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1025,6 +1026,40 @@ func (r *failingReader) Read(p []byte) (int, error) {
 // runHandlerReadFrom serves a body copied with [io.Copy] from a source without WriterTo (so the ReadFrom of the writer
 // is used, the sendfile path) from a real server, and checks the access record: the writer of the access log must stay
 // an [io.ReaderFrom] and still record the status and the bytes.
+// runHandlerHeadMethodChanged checks that the size of a HEAD answer is 0 whatever method a handler gives the request
+// after it came in: net/http still sends no body, and the record says what the client got.
+func runHandlerHeadMethodChanged(t *testing.T) {
+	t.Helper()
+
+	var mu sync.Mutex
+	var recs []accesslog.Record
+	h := accesslog.Handler(
+		accesslog.WithLogger(slog.New(slog.DiscardHandler)),
+		accesslog.WithRecordFunc(func(_ context.Context, _ *slog.Logger, r *accesslog.Record) {
+			mu.Lock()
+			defer mu.Unlock()
+			recs = append(recs, *r)
+		}),
+	)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Method = http.MethodGet
+		_, _ = w.Write(make([]byte, 100))
+	}))
+	srv := httpserver.Start(t, h)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodHead, srv.URL, http.NoBody)
+	require.NoError(t, err)
+	res, err := srv.Client().Do(req)
+	require.NoError(t, err)
+	body, _ := io.ReadAll(res.Body)
+	require.NoError(t, res.Body.Close())
+	srv.Close() // waits for the handler and so for the record
+
+	assert.Empty(t, body)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, recs, 1)
+	assert.Equal(t, int64(0), recs[0].Size, "the record keeps the bytes the client got")
+}
+
 func runHandlerReadFrom(t *testing.T) {
 	t.Helper()
 

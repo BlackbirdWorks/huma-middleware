@@ -184,6 +184,7 @@ func TestNew(t *testing.T) {
 		{name: "default propagator", run: runDefaultPropagatorAndNoOperation},
 		{name: "unshared views", run: runViewsAreNeverShared},
 		{name: "panic", run: runPanicIsRecordedAndRaisedAgain},
+		{name: "abort", run: runAbortMarksTheSpan},
 		{name: "clean views after a panic", run: runViewsAreCleanAfterAPanic},
 		{name: "recovery outside", run: runRecoveryOutsideTracing},
 	}
@@ -481,6 +482,70 @@ func runPanicIsRecordedAndRaisedAgain(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// typeAbort is the type of the exception that an abort leaves on a span.
+const typeAbort = "*errors.errorString"
+
+// runAbortMarksTheSpan checks that an abort ([http.ErrAbortHandler]) is raised again as it is, and leaves a span that
+// is an error with one exception: the client got a cut-short answer or none, which must not look like a clean 200.
+func runAbortMarksTheSpan(t *testing.T) {
+	t.Helper()
+
+	type want struct {
+		types  []string
+		status int64
+		code   codes.Code
+	}
+	tests := []struct {
+		name string
+		form string
+		want want
+		late bool
+	}{
+		{
+			name: "huma before the response", form: formHuma,
+			want: want{code: codes.Error, types: []string{typeAbort}, status: http.StatusInternalServerError},
+		},
+		{
+			name: "huma after the response started", form: formHuma, late: true,
+			want: want{code: codes.Error, types: []string{typeAbort}, status: http.StatusAccepted},
+		},
+		{
+			name: "handler before the response", form: formHandler,
+			want: want{code: codes.Error, types: []string{typeAbort}},
+		},
+		{
+			name: "handler after the response started", form: formHandler, late: true,
+			want: want{code: codes.Error, types: []string{typeAbort}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			exp := tracetest.NewInMemoryExporter()
+			tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+			row := panicRow{name: tt.name, value: http.ErrAbortHandler, late: tt.late}
+			raised := row.serve(tt.form, []tracing.Option{tracing.WithTracerProvider(tp)})
+			assert.Equal(t, http.ErrAbortHandler, raised, "the abort is raised again as it is")
+
+			spans := exp.GetSpans()
+			require.Len(t, spans, 1, "the span is ended")
+			var types []string
+			for _, ev := range spans[0].Events {
+				for _, kv := range ev.Attributes {
+					if kv.Key == "exception.type" {
+						types = append(types, kv.Value.AsString())
+					}
+				}
+			}
+			var status int64
+			if v, ok := attr(spans[0].Attributes, "http.response.status_code"); ok {
+				status = v.AsInt64()
+			}
+			assert.Equal(t, tt.want, want{code: spans[0].Status.Code, types: types, status: status})
+		})
 	}
 }
 

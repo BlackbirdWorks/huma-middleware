@@ -117,7 +117,9 @@ func (c *call) WriteHeader(code int) { c.status = code }
 // span, and reported to otelhttp for its metrics, only when the response had
 // not started; otherwise the real status stays. Here "started" means that a
 // final status was set on the huma context: a body written without setting a
-// status is not seen (use [Handler] around the router when that matters).
+// status is not seen (use [Handler] around the router when that matters). An [http.ErrAbortHandler] is not a panic of
+// the handler: the span is an error with the abort as its one exception, and has the status that was sent (500 when
+// none was), and the abort is raised again as it is.
 func New(opts ...Option) Middleware {
 	cfg := newConfig(opts)
 	if cfg.disabled() {
@@ -195,12 +197,17 @@ func (c *call) report(w http.ResponseWriter, r *http.Request, v any) {
 	started := status > 0 && !startwriter.Interim(status)
 
 	if isAbort(v) {
-		// the response went out (with the status that was set) and was cut short: the span says so, as the access log
-		// and the metrics do. otelhttp reads the status only when the handler returns, so the abort is raised again by
-		// New, as every panic is.
-		if started {
-			w.WriteHeader(status)
+		// The client got a cut-short answer, or none: the span is an error with the abort as its exception, and has
+		// the status that was sent (a 500 when nothing was, as for any panic). otelhttp reads the status only when the
+		// handler returns, so the abort is raised again by New, as every panic is.
+		abortErr, _ := v.(error)
+		span := trace.SpanFromContext(r.Context())
+		span.RecordError(abortErr, trace.WithStackTrace(true))
+		span.SetStatus(codes.Error, abortErr.Error())
+		if !started {
+			status = http.StatusInternalServerError
 		}
+		w.WriteHeader(status)
 
 		return
 	}
@@ -238,7 +245,7 @@ func (e *PanicError) Error() string {
 }
 
 // isAbort reports whether the panic value is [http.ErrAbortHandler], a deliberate
-// abort of the response rather than a failure: it is not recorded and goes
+// abort of the response rather than a failure: it is not recorded as a panic and goes
 // straight through.
 func isAbort(v any) bool {
 	err, ok := v.(error)
@@ -347,7 +354,11 @@ func recordingHandler(next http.Handler, formatter func(method, route string) st
 			if v := recover(); v != nil {
 				// otelhttp names the span after the handler returns, not after it panicked or aborted.
 				nameSpan(trace.SpanFromContext(r.Context()), r, formatter)
-				if !isAbort(v) {
+				if isAbort(v) {
+					// the SDK adds the exception event when the span ends; the status is the error of a cut-short answer
+					abortErr, _ := v.(error)
+					trace.SpanFromContext(r.Context()).SetStatus(codes.Error, abortErr.Error())
+				} else {
 					recordPanic(trace.SpanFromContext(r.Context()), v, slot.Started())
 				}
 				panic(v)

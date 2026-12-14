@@ -8,12 +8,13 @@
 // record entirely, for applications with an established log format.
 //
 // A request that ends by a panic (an aborted response, or a handler with no recovery in the chain) gets its record
-// too, written while the panic goes on: the status is the one that was sent, or 0 when nothing was, and the size is
-// what was written.
+// too, written while the panic goes on: the status is the one that was sent, or 0 when nothing was (the record is then
+// at the level of [Levels].ServerError: the client got nothing), and the size is what was written.
 //
 // The response size is the bytes of the body that were sent to the client: those the next writer took (when compression
 // runs inside this middleware that is the compressed size), none for a HEAD request (net/http drops what the handler
-// writes to it), a 204 or a 304.
+// writes to it; the method is the one the request came in with, so a middleware outside this one that rewrites it
+// makes the size wrong), a 204 or a 304.
 //
 // # Cost
 //
@@ -134,6 +135,9 @@ type call struct {
 	// when the writer behind refused it
 	status  int
 	refused bool
+	// head is whether the request was a HEAD request when it came in: net/http drops the body of its answer, whatever
+	// method a handler gives the request later
+	head bool
 }
 
 // output is the log record that is written, and the attributes it is made of. A [slog.Record] holds five attributes
@@ -260,6 +264,7 @@ func (a *accessLog) serve(hctx huma.Context, next func(huma.Context)) {
 	ctx := hctx.Context()
 	src, _ := ctx.Value(reqlog.Key{}).(reqlog.Source)
 	c := a.acquire(hctx)
+	c.head = hctx.Method() == http.MethodHead
 	start := cfg.clock()
 	if reqID == "" && cfg.requestID != "" && cfg.idGen != nil {
 		// A generated ID lives on the response: what the handlers leave there is what is logged.
@@ -298,7 +303,7 @@ func (a *accessLog) finish(hctx huma.Context, c *call, src reqlog.Source, reqID 
 	u := hctx.URL()
 	r := &c.record
 	size := c.counter.n.Load()
-	if hctx.Method() == http.MethodHead {
+	if c.head {
 		size = 0 // net/http takes the bytes that a handler writes to a HEAD request and sends none of them
 	}
 	status := c.accepted(hctx)

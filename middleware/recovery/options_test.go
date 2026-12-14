@@ -444,16 +444,12 @@ func TestWithOnPanic(t *testing.T) {
 			assert.Equal(t, http.StatusAccepted, c.recorderSet)
 			require.Len(t, out.records, 1)
 			assert.Equal(t, codes.Error, out.span.Status.Code, "the span is still an error")
-			if form == formHandler {
-				// the SDK adds the event of the abort that crosses the span when it ends (stock SDK behaviour of otelhttp)
-				assert.Equal(t, []string{panicErrType, "*errors.errorString"}, exceptionTypes(out.span))
-
-				return
+			// the abort that crosses the span is an exception of its own in both forms (the SDK adds it in the net/http
+			// form, tracing records it in the huma form), and the span has the status that was sent
+			assert.Equal(t, []string{panicErrType, "*errors.errorString"}, exceptionTypes(out.span))
+			if form != formHandler {
+				assert.Contains(t, out.span.Attributes, attribute.Int(attrStatus, http.StatusAccepted))
 			}
-
-			// the abort is not an error of its own: the one event is the panic, and the span has the status that was sent
-			assert.Equal(t, []string{panicErrType}, exceptionTypes(out.span))
-			assert.Contains(t, out.span.Attributes, attribute.Int(attrStatus, http.StatusAccepted))
 		}},
 		{name: "client gone", run: runHookContextOfAGoneClient},
 		{name: "client gone after the response started", run: runHookContextAfterAStartedResponse},

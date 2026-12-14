@@ -28,6 +28,8 @@ const (
 	idTrace        = "t-1"
 	idOuter        = "outer-1"
 	idInner        = "inner-1"
+	levelError     = "ERROR"
+	keyStatus      = "status"
 )
 
 type idCase struct {

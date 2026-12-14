@@ -70,6 +70,7 @@ func TestWithLevels(t *testing.T) {
 	}{
 		{name: "by class", run: runLevelsByClass},
 		{name: "disabled level", run: runLevelsDisabled},
+		{name: "nothing sent", run: runLevelsNothingSent},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -107,6 +108,46 @@ func runLevelsDisabled(t *testing.T) {
 	assert.Empty(t, buf.lines(t))
 	serve(h, "/users/boom")
 	assert.Len(t, buf.lines(t), 1)
+}
+
+// runLevelsNothingSent checks that a request that ended by a panic before anything was sent (status 0 on the record:
+// the client got nothing) is logged at the server error level, not as a success, in both forms.
+func runLevelsNothingSent(t *testing.T) {
+	t.Helper()
+
+	tests := []struct {
+		serve func(l *slog.Logger)
+		name  string
+	}{
+		{
+			name: "net/http form",
+			serve: func(l *slog.Logger) {
+				h := accesslog.Handler(accesslog.WithLogger(l))(
+					http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }),
+				)
+				serve(h, "/x")
+			},
+		},
+		{
+			name: "huma form",
+			serve: func(l *slog.Logger) {
+				req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody)
+				hctx := humatest.NewContext(&huma.Operation{OperationID: "x", Path: "/x"}, req, httptest.NewRecorder())
+				accesslog.New(accesslog.WithLogger(l))(hctx, func(huma.Context) { panic(http.ErrAbortHandler) })
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			l, buf := newLogger(slog.LevelDebug)
+			assert.PanicsWithValue(t, http.ErrAbortHandler, func() { tt.serve(l) })
+			rec := find(buf.lines(t), msgRequest)
+			require.NotNil(t, rec)
+			assert.Equal(t, levelError, rec["level"])
+			assert.InDelta(t, 0, rec[keyStatus], 0)
+		})
+	}
 }
 
 // TestWithRecordFunc covers the replaced access log record.
