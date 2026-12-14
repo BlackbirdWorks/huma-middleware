@@ -117,9 +117,12 @@ type outcome struct {
 	hist       *hist
 	err        string
 	exposition string
-	families   []string
-	distinct   int
-	total      int
+	// gatherFault is the first thing a gatherer that ran during the traffic of the row found wrong: an error, or a
+	// total of requests that went down.
+	gatherFault string
+	families    []string
+	distinct    int
+	total       int
 	// labelValues is how many values the label of the row has (other included), labelOther how many requests got
 	// "other" for it.
 	labelValues int
@@ -147,6 +150,8 @@ type row struct {
 	step  time.Duration
 	held  bool
 	twice bool
+	// gathering runs a gatherer that loops while the workers send.
+	gathering bool
 }
 
 // seriesRow is a request and the series it makes.
@@ -610,6 +615,22 @@ func cardinalityRows() []row {
 
 					return "/"
 				},
+			}},
+			want: outcome{built: true, total: 800},
+		},
+	}
+}
+
+// gatherRows read the registry while the requests are counted.
+func gatherRows() []row {
+	return []row{
+		{
+			// the registry is read while requests are counted: no error, and what it reports never goes down
+			name: "gather during traffic", workers: 8, gathering: true,
+			requests: []request{{
+				status: http.StatusOK, times: 100,
+				vary:    func(req *http.Request, i int) { req.Host = "h" + strconv.Itoa(i%100) },
+				pattern: func(i int) string { return "GET /items/" + strconv.Itoa(i%300) },
 			}},
 			want: outcome{built: true, total: 800},
 		},
@@ -1129,6 +1150,7 @@ func TestHandler(t *testing.T) {
 		registrationRows(),
 		cardinalityRows(),
 		raceRows(),
+		gatherRows(),
 		fullStateRows(),
 		wireRows(),
 		statusWireRows(),
@@ -1196,6 +1218,8 @@ func produce(t *testing.T, tt row) outcome {
 	switch {
 	case mw != nil && tt.wire != nil:
 		host = serveWire(t, mw, tt.wire)
+	case mw != nil && tt.gathering:
+		got.gatherFault = serveGathering(t, mw, reg, tt)
 	case mw != nil:
 		serveRequests(t, mw, tt)
 	}
@@ -1344,6 +1368,66 @@ func serveRequests(t *testing.T, mw metrics.Middleware, tt row) {
 
 	close(start)
 	wg.Wait()
+}
+
+// serveGathering sends the requests of the row while a gatherer reads the registry in a loop, and reports the first
+// fault it found: an error of Gather, or a total of requests that is lower than the one it read before.
+func serveGathering(t *testing.T, mw metrics.Middleware, reg *prometheus.Registry, tt row) string {
+	t.Helper()
+
+	var fault string
+
+	done := make(chan struct{})
+	ended := make(chan struct{})
+
+	go func() {
+		defer close(ended)
+
+		last := 0.0
+
+		for {
+			total, err := requestsCounted(reg)
+
+			switch {
+			case err != nil && fault == "":
+				fault = err.Error()
+			case total < last && fault == "":
+				fault = fmt.Sprintf("total went down from %v to %v", last, total)
+			}
+
+			last = total
+
+			select {
+			case <-done:
+				return
+			default:
+			}
+		}
+	}()
+
+	serveRequests(t, mw, tt)
+	close(done)
+	<-ended
+
+	return fault
+}
+
+// requestsCounted is the total of the requests_total series that a Gather reports.
+func requestsCounted(reg *prometheus.Registry) (float64, error) {
+	families, err := reg.Gather()
+	total := 0.0
+
+	for _, f := range families {
+		if f.GetName() != reqTotal {
+			continue
+		}
+
+		for _, m := range f.GetMetric() {
+			total += m.GetCounter().GetValue()
+		}
+	}
+
+	return total, err
 }
 
 // send sends the i-th copy of the request through the middleware.

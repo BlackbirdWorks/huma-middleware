@@ -11,8 +11,9 @@
 // too, written while the panic goes on: the status is the one that was sent, or 0 when nothing was, and the size is
 // what was written.
 //
-// The response size counts the bytes handed to the next writer. When compression runs inside this middleware that is
-// the compressed size.
+// The response size is the bytes of the body that were sent to the client: those the next writer took (when compression
+// runs inside this middleware that is the compressed size), none for a HEAD request (net/http drops what the handler
+// writes to it), a 204 or a 304.
 //
 // # Cost
 //
@@ -129,6 +130,10 @@ type call struct {
 	idHeader string
 	respID   string
 	record   Record
+	// status is the last status that the context behind took; refused is true while one is being given, and stays true
+	// when the writer behind refused it
+	status  int
+	refused bool
 }
 
 // output is the log record that is written, and the attributes it is made of. A [slog.Record] holds five attributes
@@ -173,6 +178,15 @@ type wrapper struct {
 // to reach the request and the writer.
 func (w *wrapper) Unwrap() huma.Context { return w.base }
 
+// SetStatus sets the status, noting it only once the next context took it: a status that the writer behind refuses
+// (by a panic) was not sent, whatever the adapter's context keeps.
+func (w *wrapper) SetStatus(code int) {
+	w.c.refused = true
+	w.base.SetStatus(code)
+	w.c.refused = false
+	w.c.status = code
+}
+
 // SetHeader sets a response header, watching the one that carries the request ID.
 func (w *wrapper) SetHeader(name, value string) {
 	w.c.watch(name, value)
@@ -206,6 +220,17 @@ func (w *wrapper) StreamBody(fn func(io.Writer)) {
 		w.c.counter.W = sink
 		fn(&w.c.counter)
 	})
+}
+
+// accepted is the status the writer behind took: a status that it refused (net/http panics for a code outside 100 to
+// 999) is none that the client saw, though an adapter's context keeps the code it was given. A request that set no
+// status through this middleware's context gets the one the adapter reports (a status set before this middleware).
+func (c *call) accepted(hctx huma.Context) int {
+	if c.status == 0 && !c.refused {
+		return hctx.Status()
+	}
+
+	return c.status
 }
 
 func (c *call) watch(name, value string) {
@@ -273,7 +298,10 @@ func (a *accessLog) finish(hctx huma.Context, c *call, src reqlog.Source, reqID 
 	u := hctx.URL()
 	r := &c.record
 	size := c.counter.n.Load()
-	status := hctx.Status()
+	if hctx.Method() == http.MethodHead {
+		size = 0 // net/http takes the bytes that a handler writes to a HEAD request and sends none of them
+	}
+	status := c.accepted(hctx)
 	if startwriter.Interim(status) {
 		status = 0 // an early hint is not the final status: the response is a 200 unless a final status follows
 	}

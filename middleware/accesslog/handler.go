@@ -110,7 +110,7 @@ func (a *accessLog) finishPlain(
 		UserAgent:  r.UserAgent(),
 		RequestID:  reqID,
 		Duration:   max(0, cfg.clock().Sub(start)), // a clock that went backwards gives zero, not a negative time
-		Size:       slot.Size(),
+		Size:       sizeSent(r, slot.Size()),
 		Status:     status,
 	}
 	a.write(ctx, src, rec, out)
@@ -142,4 +142,14 @@ func routePart(pattern string) string {
 	}
 
 	return ""
+}
+
+// sizeSent is the number of body bytes the client got: net/http takes what a handler writes to a HEAD request and sends
+// none of it.
+func sizeSent(r *http.Request, written int64) int64 {
+	if r.Method == http.MethodHead {
+		return 0
+	}
+
+	return written
 }

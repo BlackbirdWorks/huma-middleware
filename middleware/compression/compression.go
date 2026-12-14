@@ -375,13 +375,20 @@ type response struct {
 	varyListed      bool
 }
 
+// maxStatus is the highest status code net/http takes.
+const maxStatus = 999
+
 // SetStatus records the status; it is sent when the body starts.
 //
 // Informational statuses such as 103 Early Hints are sent at once with the
 // headers set so far: they are not the final status, and the final one is
 // still to come.
+//
+// A status outside 100 to 999 is given to the writer behind at once: net/http refuses it by a panic, and that must
+// happen before any header (Content-Encoding) is set for an answer that then goes out under another status.
 func (r *response) SetStatus(code int) {
-	if code >= http.StatusContinue && code < http.StatusOK && code != http.StatusSwitchingProtocols {
+	if code < http.StatusContinue || code > maxStatus ||
+		code >= http.StatusContinue && code < http.StatusOK && code != http.StatusSwitchingProtocols {
 		r.base.SetStatus(code)
 
 		return

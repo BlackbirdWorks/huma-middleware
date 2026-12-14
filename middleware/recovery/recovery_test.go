@@ -406,10 +406,10 @@ func runWithTracing(t *testing.T) {
 			assert.Equal(t, codes.Error, spans[0].Status.Code)
 			types := exceptionTypes(spans[0])
 			if tt.wantRecoveryType {
-				assert.Equal(t, []string{"*recovery.PanicError"}, types)
+				assert.Equal(t, []string{panicErrType}, types)
 			} else {
 				assert.Contains(t, types, "*tracing.PanicError")
-				assert.NotContains(t, types, "*recovery.PanicError")
+				assert.NotContains(t, types, panicErrType)
 			}
 			assert.Equal(t, tt.wantMetric500, hasStatusMetric(t, reader, 500))
 		})

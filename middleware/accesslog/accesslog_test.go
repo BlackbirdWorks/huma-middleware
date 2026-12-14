@@ -858,6 +858,15 @@ type panicCase struct {
 	name       string
 	wantSize   int64
 	wantStatus int
+	// refuse is a handler that sets a status the writer refuses (net/http panics for 1000), and then aborts.
+	refuse bool
+}
+
+// refused sets a status that net/http refuses by a panic, which the caller swallows: nothing was sent.
+func refused(set func(code int)) {
+	defer func() { _ = recover() }()
+
+	set(1000)
 }
 
 func panicCases() []panicCase {
@@ -880,6 +889,11 @@ func panicCases() []panicCase {
 			},
 		},
 		{name: "before anything was sent", wantStatus: 0, send: func(http.ResponseWriter) {}},
+		{
+			// the adapter's context keeps the code it was given, but the writer refused it: no status was sent
+			name: "a status the writer refused", wantStatus: 0, refuse: true,
+			send: func(w http.ResponseWriter) { refused(w.WriteHeader) },
+		},
 	}
 }
 
@@ -903,6 +917,9 @@ func runPanicIsRecorded(t *testing.T) {
 					// status and body through the context, as a handler does
 					if tt.wantStatus == http.StatusAccepted {
 						c.SetStatus(tt.wantStatus)
+					}
+					if tt.refuse {
+						refused(c.SetStatus)
 					}
 					if tt.wantSize > 0 {
 						_, _ = c.BodyWriter().Write(make([]byte, tt.wantSize))
@@ -1013,21 +1030,24 @@ func runHandlerReadFrom(t *testing.T) {
 
 	const size = 4096
 	tests := []struct {
-		serve      func(w http.ResponseWriter) (int64, error)
-		wantErr    error
-		name       string
-		method     string
-		wantSize   int64
+		serve    func(w http.ResponseWriter) (int64, error)
+		wantErr  error
+		name     string
+		method   string
+		wantSize int64
+		// wantLogged is the size of the record: the bytes the client got, none for a HEAD request
+		wantLogged int64
 		wantStatus int
 	}{
 		{
-			name: "only write", method: http.MethodGet, wantStatus: http.StatusOK, wantSize: size,
+			name: "only write", method: http.MethodGet, wantStatus: http.StatusOK, wantSize: size, wantLogged: size,
 			serve: func(w http.ResponseWriter) (int64, error) {
 				return io.Copy(w, struct{ io.Reader }{bytes.NewReader(make([]byte, size))})
 			},
 		},
 		{
-			name: "after a status", method: http.MethodGet, wantStatus: http.StatusPartialContent, wantSize: size,
+			name: "after a status", method: http.MethodGet, wantStatus: http.StatusPartialContent,
+			wantSize: size, wantLogged: size,
 			serve: func(w http.ResponseWriter) (int64, error) {
 				w.WriteHeader(http.StatusPartialContent)
 
@@ -1035,11 +1055,12 @@ func runHandlerReadFrom(t *testing.T) {
 			},
 		},
 		{
-			name: "fails midway", method: http.MethodGet, wantStatus: http.StatusOK, wantSize: 1000, wantErr: errCopy,
-			serve: func(w http.ResponseWriter) (int64, error) { return io.Copy(w, &failingReader{n: 1000}) },
+			name: "fails midway", method: http.MethodGet, wantStatus: http.StatusOK, wantSize: 1000, wantLogged: 1000,
+			wantErr: errCopy,
+			serve:   func(w http.ResponseWriter) (int64, error) { return io.Copy(w, &failingReader{n: 1000}) },
 		},
 		{
-			name: "head", method: http.MethodHead, wantStatus: http.StatusOK, wantSize: size,
+			name: "head", method: http.MethodHead, wantStatus: http.StatusOK, wantSize: size, wantLogged: 0,
 			serve: func(w http.ResponseWriter) (int64, error) {
 				return io.Copy(w, struct{ io.Reader }{bytes.NewReader(make([]byte, size))})
 			},
@@ -1083,7 +1104,7 @@ func runHandlerReadFrom(t *testing.T) {
 			defer mu.Unlock()
 			require.Len(t, recs, 1)
 			assert.Equal(t, tt.wantStatus, recs[0].Status)
-			assert.Equal(t, tt.wantSize, recs[0].Size, "the record keeps the bytes actually copied")
+			assert.Equal(t, tt.wantLogged, recs[0].Size, "the record keeps the bytes the client got")
 		})
 	}
 }

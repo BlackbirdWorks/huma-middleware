@@ -23,9 +23,12 @@
 // wants (net/http limits no response header, a proxy may). A call of [Revalidate] with no valid tag takes the earlier
 // tag back: a handler bug then sends no ETag, and never one for other content.
 //
-// Put the validator in the operation, or after the compression middleware: compression marks a tag weak only when it
-// sees it, and a tag that an outer middleware sets stays strong on compressed bytes (and a flushed stream that
-// answers 304 carries the `Content-Encoding` that compression chose before the status was known).
+// Put the validator in the operation, or after the compression middleware. With the validator in front of compression
+// (registered before it), the tag stays STRONG on compressed bytes, because compression marks a tag weak only when it
+// sees it: the same strong tag then stands for two byte sequences (the compressed and the plain body), which a cache or
+// a range request can mix up. A flushed stream that answers 304 there also carries the `Content-Encoding` that
+// compression chose before the status was known (with no body byte): the middleware can neither see nor remove a
+// response header of the context behind it.
 //
 // The package imports huma only: it has no OpenTelemetry, compression or Prometheus dependency.
 package etag

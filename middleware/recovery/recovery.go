@@ -391,10 +391,13 @@ func (t *tracker) FlushError() error {
 
 // SetStatus notes the status; an informational one (103 Early Hints) does not start the final response.
 func (g *guard) SetStatus(code int) {
+	// the writer behind takes the status first: net/http panics for a code outside 100 to 999, and a status that was
+	// refused started nothing, so the panic can still be answered with a 500
+	g.ctxBase.SetStatus(code)
+
 	if !startwriter.Interim(code) {
 		g.wrote.Store(true)
 	}
-	g.ctxBase.SetStatus(code)
 }
 
 // BodyWriter returns the tracking body writer.

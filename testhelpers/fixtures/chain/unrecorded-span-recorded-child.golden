@@ -7,7 +7,7 @@ metric http.server.request.duration count=1 [http.request.method=GET http.respon
 === unrecorded-span-recorded-child / head /items/7
 client: 200 len=0 err=false tp="" ct="application/json"
 logs:
-{"level":"INFO","msg":"request","method":"HEAD","path":"/items/7","status":200,"duration":1000000,"response_size":7,"remote_addr":"ADDR","user_agent":"df/1","route":"/items/{id}","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","during":"d","after":"a"}
+{"level":"INFO","msg":"request","method":"HEAD","path":"/items/7","status":200,"duration":1000000,"response_size":0,"remote_addr":"ADDR","user_agent":"df/1","route":"/items/{id}","request_id":"client-id","headers":{"User-Agent":"df/1","Authorization":"[REDACTED]"},"trace_id":"0af7651916cd43dd8448eb211c80319c","span_id":"S","before":"b","during":"d","after":"a"}
 span: "child" kind=internal trace=0af7651916cd43dd8448eb211c80319c parentValid=true status=Unset/"" events=[] attrs=[]
 metric http.server.request.duration count=1 [http.request.method=HEAD http.response.status_code=200 http.route=/items/{id} network.protocol.name=http network.protocol.version=1.1 url.scheme=http]
 === unrecorded-span-recorded-child / 404 /nope

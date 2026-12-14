@@ -25,6 +25,7 @@ func TestAllocs(t *testing.T) { //nolint:paralleltest // AllocsPerRun panics in 
 	body := []byte(`{"flags":{"a":1}}`)
 	lines := []string{`"x", W/"y"`, tag}
 	list := `"a", W/"b", ` + tag
+	huge := hugeLines(tag)
 	hostile := strings.Repeat(`"a"x, "b`, 1<<14) + `"a,b`
 
 	// the handler of an operation that names its tag and answers 304 when the request holds it, run on one context
@@ -70,6 +71,7 @@ func TestAllocs(t *testing.T) { //nolint:paralleltest // AllocsPerRun panics in 
 		{name: "matches", run: func() { _ = etag.Matches(list, tag) }, want: 0},
 		{name: "matches a hostile list", run: func() { _ = etag.Matches(hostile, tag) }, want: 0},
 		{name: "matches any", run: func() { _ = etag.MatchesAny(lines, tag) }, want: 0},
+		{name: "matches any, 1000 lines of 8 KB", run: func() { _ = etag.MatchesAny(huge, tag) }, want: 0},
 		{
 			name: "revalidate without the middleware",
 			run:  func() { _ = etag.Revalidate(context.Background(), tag) },

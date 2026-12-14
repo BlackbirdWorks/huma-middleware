@@ -168,6 +168,8 @@ func TestMatchesAny(t *testing.T) {
 		{name: "two lines, star on the first", lines: []string{"*", tagA}, want: true},
 		{name: "two lines, no match", lines: []string{tagA, tagB}, want: false},
 		{name: "no line", lines: nil, want: false},
+		{name: "1000 lines of 8 KB, no member matches", lines: hugeLines(`"x"`), want: false},
+		{name: "1000 lines of 8 KB, the last has the tag", lines: hugeLines(tag), want: true},
 	}
 
 	for _, tt := range tests {
@@ -177,6 +179,21 @@ func TestMatchesAny(t *testing.T) {
 			assert.Equal(t, tt.want, etag.MatchesAny(tt.lines, tag))
 		})
 	}
+}
+
+// hugeLines is a header of 1000 lines of 8 KB, each a list of tags of which none matches, and the last line ends with
+// last.
+func hugeLines(last string) []string {
+	filler := strings.Repeat(`"a", `, 8<<10/len(`"a", `))
+	lines := make([]string, 1000)
+
+	for i := range lines {
+		lines[i] = filler + `"b"`
+	}
+
+	lines[len(lines)-1] = filler + last
+
+	return lines
 }
 
 // validatorCase is one request to the operation of [TestValidator], and the answer it must get.
@@ -213,6 +230,8 @@ type validatorCase struct {
 	unwrap bool
 	// again names a second tag after the first call of the handler (second).
 	again bool
+	// ignoreHeld makes the handler answer with its status even when the request holds the tag.
+	ignoreHeld bool
 }
 
 // validatorCases are the rows of [TestValidator].
@@ -264,6 +283,18 @@ func validatorCases() []validatorCase {
 			},
 			{
 				name: "another status carries no tag", tag: tagV1, status: 202, wantStatus: 202, wantBody: docBody,
+				wantBuilt: 1,
+			},
+			{
+				name: "created answer that holds the tag is no 304", tag: tagV1, status: 201, ignoreHeld: true,
+				ifNoneMatch: []string{tagV1}, wantStatus: 201, wantBody: docBody, wantBuilt: 1,
+			},
+			{
+				name: "no content answer that holds the tag is no 304", tag: tagV1, status: 204, ignoreHeld: true,
+				ifNoneMatch: []string{tagV1}, wantStatus: 204, wantBuilt: 1,
+			},
+			{
+				name: "no content answer carries no tag", tag: tagV1, status: 204, ignoreHeld: true, wantStatus: 204,
 				wantBuilt: 1,
 			},
 			{
@@ -619,7 +650,7 @@ func checkValidatorCase(t *testing.T, adapter string, tt validatorCase) {
 
 	run := script{
 		method: tt.method, tag: tt.tag, status: tt.status, failing: tt.failing, methods: tt.methods, again: tt.again,
-		second: tt.second,
+		second: tt.second, ignoreHeld: tt.ignoreHeld,
 	}
 	if tt.probe {
 		run.seen = new(int)
@@ -681,6 +712,8 @@ type script struct {
 	built   int
 	failing bool
 	again   bool
+	// ignoreHeld answers with the status even when the request holds the tag.
+	ignoreHeld bool
 }
 
 // scriptedAPI serves a handler that names the tag, answers 304 when the request holds it, and else builds its answer
@@ -720,7 +753,7 @@ func scriptedAPI(adapter string, sc *script) http.Handler {
 			held = etag.Revalidate(ctx, sc.second)
 		}
 
-		if held && !sc.failing {
+		if held && !sc.failing && !sc.ignoreHeld {
 			return &document{Status: http.StatusNotModified}, nil
 		}
 

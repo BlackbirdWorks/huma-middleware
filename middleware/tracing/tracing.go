@@ -32,6 +32,8 @@
 //   - http.server.request.body.size and http.server.response.body.size
 //     (and the matching span attributes) are reported as 0: the bytes are
 //     read and written by huma, not through the view.
+//   - With [Handler], the response body size of a HEAD request is the bytes that the handler wrote (otelhttp counts what
+//     the handler hands to the writer), though net/http sends none of them: the access log and the metrics say 0.
 //   - WithMessageEvents ("read"/"write" span events) is not offered.
 //   - Requests that never reach huma (unmatched routes: 404/405, raw
 //     net/http handlers) are not seen; wrap those with [Handler].
@@ -176,24 +178,39 @@ func serveCall(w http.ResponseWriter, r *http.Request) {
 		// Recover so otelhttp finishes the span and records the metrics; the
 		// panic is raised again by New once otelhttp returned.
 		if v := recover(); v != nil {
-			if isAbort(v) {
-				panic(v)
-			}
 			c.panicked, c.panicValue = true, v
-			status, started := c.hctx.Status(), false
-			if status > 0 && !startwriter.Interim(status) {
-				started = true // the client gets this status, not a 500
-			} else {
-				status = http.StatusInternalServerError
-			}
-			recordPanic(trace.SpanFromContext(r.Context()), v, started)
-			w.WriteHeader(status)
+			c.report(w, r, v)
 		}
 	}()
 	c.next(huma.WithContext(c.hctx, r.Context()))
 	if s := c.hctx.Status(); s > 0 {
 		w.WriteHeader(s)
 	}
+}
+
+// report tells otelhttp the status of a request that ended by the panic v, and records the panic on the span unless it
+// is an abort.
+func (c *call) report(w http.ResponseWriter, r *http.Request, v any) {
+	status := c.hctx.Status()
+	started := status > 0 && !startwriter.Interim(status)
+
+	if isAbort(v) {
+		// the response went out (with the status that was set) and was cut short: the span says so, as the access log
+		// and the metrics do. otelhttp reads the status only when the handler returns, so the abort is raised again by
+		// New, as every panic is.
+		if started {
+			w.WriteHeader(status)
+		}
+
+		return
+	}
+
+	if !started {
+		status = http.StatusInternalServerError
+	}
+
+	recordPanic(trace.SpanFromContext(r.Context()), v, started)
+	w.WriteHeader(status)
 }
 
 // PanicError is the error recorded on a span for a panic.
