@@ -32,8 +32,8 @@
 //   - http.server.request.body.size and http.server.response.body.size
 //     (and the matching span attributes) are reported as 0: the bytes are
 //     read and written by huma, not through the view.
-//   - With [Handler], the response body size of a HEAD request is the bytes that the handler wrote (otelhttp counts what
-//     the handler hands to the writer), though net/http sends none of them: the access log and the metrics say 0.
+//   - With [Handler], the response body size of a HEAD request is the bytes that the handler wrote (otelhttp counts
+//     what the handler hands to the writer), though net/http sends none of them: the access log and the metrics say 0.
 //   - WithMessageEvents ("read"/"write" span events) is not offered.
 //   - Requests that never reach huma (unmatched routes: 404/405, raw
 //     net/http handlers) are not seen; wrap those with [Handler].

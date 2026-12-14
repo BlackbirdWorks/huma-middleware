@@ -30,12 +30,13 @@
 // namespace and subsystem of [WithNamespace] and [WithSubsystem] in front; the labels are `code`, `method`, `host` and
 // `url`.
 //
-// A request that ends by a panic is counted when its response had started (a status was set, a byte written or a flush
-// made): it is counted with the status and the bytes that were handed to net/http. A panic that handed nothing over is
-// not counted. net/http drops an answer that it still holds in its buffer (nothing was flushed) when the handler
-// panics, and the client then gets no response at all: the middleware cannot see that, so such a request is counted
-// with the status that was set although no client received it. There is no honest label for it, and none is made up. The panic is not
-// recovered here: it goes on to the recovery middleware or to the server. A panic after the connection was hijacked
+// A request that ends by a panic is counted when its response had started (a status was set, a byte written or a
+// flush made): it is counted with the status and the bytes that were handed to net/http. A panic that handed nothing
+// over is not counted. net/http drops an answer that it still holds in its buffer (nothing was flushed) when the
+// handler panics, and the client then gets no response at all: the middleware cannot see that, so such a request is
+// counted with the status that was set although no client received it. There is no honest label for it, and none is
+// made up. The panic is not recovered here: it goes on to the recovery middleware or to the server. A panic after the
+// connection was hijacked
 // (a websocket upgrade) is not counted either: no status was sent to the client, and the middleware does not invent
 // one; a hijacked connection that ends normally is counted with the status 200.
 //

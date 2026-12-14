@@ -246,11 +246,20 @@ func TestOrders(t *testing.T) {
 	}
 }
 
-// aborted is the outcome of an answer that started with a 200 and then panicked: the recovery cuts the connection.
+// aborted is the outcome of an answer that started with a 202 and then panicked: the recovery cuts the connection.
 func aborted(encoding string) chainOutcome {
 	return chainOutcome{
-		series: map[string]int{"200": 1}, encoding: encoding, status: http.StatusOK, accessStatus: http.StatusOK,
-		spanStatus: http.StatusOK, spanError: true, readFailed: true, bodyBytes: anySize, accessBytes: anySize,
+		series: map[string]int{
+			"202": 1,
+		},
+		encoding:     encoding,
+		status:       http.StatusAccepted,
+		accessStatus: http.StatusAccepted,
+		spanStatus:   http.StatusAccepted,
+		spanError:    true,
+		readFailed:   true,
+		bodyBytes:    anySize,
+		accessBytes:  anySize,
 	}
 }
 
@@ -301,7 +310,7 @@ func registerTagged(api huma.API, middlewares huma.Middlewares) {
 	},
 		func(context.Context, *struct{}) (*huma.StreamResponse, error) {
 			return &huma.StreamResponse{Body: func(hc huma.Context) {
-				hc.SetStatus(http.StatusOK)
+				hc.SetStatus(http.StatusAccepted)
 				hc.SetHeader("Content-Type", "text/plain")
 				_, _ = io.WriteString(hc.BodyWriter(), "partial")
 
