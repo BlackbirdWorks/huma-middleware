@@ -286,7 +286,6 @@ type guardState struct {
 type labelGuard struct {
 	snap  atomic.Pointer[guardState]
 	limit int
-	mu    sync.Mutex
 	fold  bool
 	fixed bool
 }
@@ -335,52 +334,32 @@ func (g *labelGuard) value(raw string, admit bool) string {
 	}
 
 	label := g.normalize(raw)
-	st := g.snap.Load()
 
-	if _, ok := st.labels[label]; ok {
-		// with the spellings full there is nothing to remember: no lock for a spelling that can not be kept
-		if len(st.resolve) < maxAliases {
-			g.remember(raw, label)
+	// The state is immutable: a change is a new state that replaces the one it was made from, and a request that lost the
+	// race makes its decision again from the new one. A full set, a fixed list and a refused request decide without
+	// making a state, so a flood of random values costs no copy and no contention once the slots are taken.
+	for {
+		cur := g.snap.Load()
+
+		next, result := g.claim(cur, raw, label, admit)
+		if next == nil || g.snap.CompareAndSwap(cur, next) {
+			return result
 		}
-
-		return label
 	}
-
-	// the slots are full (or the list is fixed, or the request was refused): a new value is "other" without the lock, so
-	// a flood of random values costs no contention once the slots are taken
-	if !admit || g.fixed || len(st.labels) >= g.limit {
-		return otherLabel
-	}
-
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	cur := g.snap.Load()
-	if _, held := cur.labels[label]; !held && len(cur.labels) >= g.limit {
-		return otherLabel
-	}
-
-	g.publish(cur, raw, label)
-
-	return label
 }
 
-// remember keeps raw as a spelling of a label that holds a slot.
-func (g *labelGuard) remember(raw, label string) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	g.publish(g.snap.Load(), raw, label)
-}
-
-// publish stores a new snapshot with the label (a slot) and the spelling raw of it, when there is room for them. The
-// caller holds the lock.
-func (g *labelGuard) publish(cur *guardState, raw, label string) {
+// claim decides the label of a value from the state cur: the label, and the state that keeps what the decision learned
+// (a new slot, a new spelling of a label that holds one), or nil when there is nothing to keep (the slots are full, the
+// list is fixed, the request was refused, or the value is already known and there is no room for another spelling).
+func (g *labelGuard) claim(cur *guardState, raw, label string, admit bool) (*guardState, string) {
 	_, held := cur.labels[label]
+	if !held && (!admit || g.fixed || len(cur.labels) >= g.limit) {
+		return nil, otherLabel
+	}
 
 	_, known := cur.resolve[raw]
 	if held && (known || len(cur.resolve) >= maxAliases) {
-		return
+		return nil, label
 	}
 
 	next := &guardState{labels: cur.labels, resolve: cur.resolve}
@@ -397,7 +376,7 @@ func (g *labelGuard) publish(cur *guardState, raw, label string) {
 		next.resolve[strings.Clone(raw)] = label
 	}
 
-	g.snap.Store(next)
+	return next, label
 }
 
 // validHost says whether a host that the consumer names ([WithHosts]) is a label that a request can have: it is its own

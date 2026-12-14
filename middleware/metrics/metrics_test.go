@@ -662,6 +662,13 @@ func raceRows() []row {
 			want: outcome{built: true, total: maxHost + racers, labelValues: maxHost + 1, labelOther: racers},
 		},
 		{
+			// the host holds its slot: the spellings race to be remembered, and one is kept once
+			name: "one new spelling of a slot host at once", workers: racers, label: labelHost,
+			warm:     fill(hosts, indexed("h")),
+			requests: atOnce(func(req *http.Request, _ int) { req.Host = "H3" }),
+			want:     outcome{built: true, total: hosts + racers, labelValues: hosts},
+		},
+		{
 			name: "spellings of one new host at once at the cap", workers: racers, label: labelHost,
 			warm: fill(hosts, indexed("h")), requests: atOnce(spelled),
 			want: outcome{built: true, total: hosts + racers, labelValues: maxHost},
