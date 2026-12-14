@@ -224,6 +224,7 @@ func TestNew(t *testing.T) {
 		{name: "recovered responses", run: runRecoveredResponses},
 		{name: "recovered headers", run: runRecoveredHeaders},
 		{name: "entry headers exact", run: runEntryHeadersExact},
+		{name: "entry headers single valued", run: runEntryHeadersSingleValued},
 		{name: "unreachable wrapped contexts", run: runOddContextChains},
 		{name: "headers of concurrent requests", run: runHeadersOfConcurrentRequests},
 		{name: "framing of the recovered answer", run: runRecoveredFraming},
