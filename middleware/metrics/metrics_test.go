@@ -127,7 +127,6 @@ type row struct {
 	workers    int
 	held       bool
 	twice      bool
-	ownClock   bool
 }
 
 // seriesRow is a request and the series it makes.
@@ -705,10 +704,7 @@ func produce(t *testing.T, tt row) outcome {
 		require.NoError(t, err)
 	}
 
-	opts := tt.opts
-	if !tt.ownClock {
-		opts = append([]metrics.Option{metrics.WithClock(clockFor(tt))}, opts...)
-	}
+	opts := append([]metrics.Option{metrics.WithClock(clockFor(tt))}, tt.opts...)
 
 	mw, err := metrics.Handler(registerer, opts...)
 

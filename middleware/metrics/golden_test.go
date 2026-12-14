@@ -26,7 +26,6 @@ func goldenRows() []row {
 	return []row{
 		{
 			name:     "prefixed native histograms output",
-			ownClock: true,
 			opts:     []metrics.Option{metrics.WithSubsystem("service"), native},
 			requests: goldenRequests(),
 			fixture:  "metrics/prefixed_native_histograms.txt",
@@ -36,7 +35,6 @@ func goldenRows() []row {
 			// the compatibility configuration: the requests that no route served are labelled by their path, as the
 			// middleware that this package replaces does
 			name:     "prefixed native histograms output, unmatched paths",
-			ownClock: true,
 			opts:     []metrics.Option{metrics.WithSubsystem("service"), native, metrics.WithUnmatchedPaths()},
 			requests: goldenRequests(),
 			fixture:  "metrics/prefixed_native_histograms_unmatched_paths.txt",

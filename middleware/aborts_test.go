@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
@@ -235,6 +236,8 @@ func runAbortsMetrics(t *testing.T) {
 	t.Helper()
 
 	quiet := slog.New(slog.DiscardHandler)
+	// these rows assert what is answered and counted, not how long it took: a fixed clock
+	fixedClock := func() time.Time { return time.Unix(1000, 0).UTC() }
 	scripts := map[string]http.HandlerFunc{
 		"before": func(http.ResponseWriter, *http.Request) { panic("before") },
 		"after": func(w http.ResponseWriter, _ *http.Request) {
@@ -247,10 +250,10 @@ func runAbortsMetrics(t *testing.T) {
 	}
 	orders := map[string]func(mw func(http.Handler) http.Handler, h http.Handler) http.Handler{
 		"metrics outside": func(mw func(http.Handler) http.Handler, h http.Handler) http.Handler {
-			return mw(accesslog.Handler(accesslog.WithLogger(quiet))(recovery.Handler(recovery.WithLogger(quiet))(h)))
+			return mw(accesslog.Handler(accesslog.WithLogger(quiet), accesslog.WithClock(fixedClock))(recovery.Handler(recovery.WithLogger(quiet))(h)))
 		},
 		"metrics inside": func(mw func(http.Handler) http.Handler, h http.Handler) http.Handler {
-			return accesslog.Handler(accesslog.WithLogger(quiet))(recovery.Handler(recovery.WithLogger(quiet))(mw(h)))
+			return accesslog.Handler(accesslog.WithLogger(quiet), accesslog.WithClock(fixedClock))(recovery.Handler(recovery.WithLogger(quiet))(mw(h)))
 		},
 	}
 	// what the client is answered, and what is counted, for each script and order
@@ -265,7 +268,7 @@ func runAbortsMetrics(t *testing.T) {
 				t.Parallel()
 
 				reg := prometheus.NewRegistry()
-				mw, err := metrics.Handler(reg)
+				mw, err := metrics.Handler(reg, metrics.WithClock(fixedClock))
 				require.NoError(t, err)
 
 				srv := httpserver.Start(t, build(mw, handler))
