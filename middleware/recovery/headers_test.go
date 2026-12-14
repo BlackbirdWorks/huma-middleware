@@ -1033,6 +1033,7 @@ func compressedServer(t *testing.T, enc compression.Encoding, minSize int, bigBo
 			return &huma.StreamResponse{Body: func(ctx huma.Context) {
 				ctx.SetHeader("Content-Length", "99999")
 				ctx.SetHeader("Content-Type", "application/json")
+				ctx.SetHeader(headerVary, "Accept-Encoding") // the handler lists it; the 500 must still list it
 				panic(valBoom)
 			}}, nil
 		})

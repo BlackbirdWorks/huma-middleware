@@ -527,6 +527,8 @@ func (r *response) ForgetHeaders() {
 	r.contentLength, r.hasLength = "", false
 	r.etag, r.hasETag = "", false
 	r.cacheControl, r.contentType, r.contentEncoding = "", "", ""
+	// the Vary the handler listed is gone from the response with the other headers: the answer lists Accept-Encoding again
+	r.varyListed = false
 }
 
 // SetWriteDeadline forwards to the writer under the response, so huma's SSE
