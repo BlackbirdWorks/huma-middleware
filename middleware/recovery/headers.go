@@ -8,14 +8,10 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 )
 
-// maxKept is how many response headers present when a request enters the middleware are remembered one by one. More
-// are copied once with [http.Header.Clone] (a rare, one-off cost): the usual outer middleware sets a handful.
+// maxKept is how many response headers present when a request enters the middleware are remembered one by one, inside
+// the guard of the request. More are copied once with [http.Header.Clone] (a rare, one-off cost): the usual outer
+// middleware sets a handful.
 const maxKept = 8
-
-// maxInline is how many of them live inside the guard of the request: the guard is allocated for each request, so
-// every inline slot is zeroed and scanned by the collector on every request, also when nothing panics. Five to
-// [maxKept] headers cost one allocation of their own, exactly as large as they need.
-const maxInline = 4
 
 const (
 	headerCacheControl       = "Cache-Control"
@@ -33,17 +29,16 @@ const (
 type slot struct{ key, val string }
 
 // entryHeaders remembers the response headers present when a request enters the middleware: what the middleware
-// outside it set (request ID, CORS, security headers, Vary of a compressor). No headers cost nothing, and up to
-// [maxInline] headers with one value each cost no allocation. More headers than that, up to [maxKept], cost one
-// allocation. A header with no value, a nil or an empty slice, or with several values, and more than [maxKept]
-// headers, are copied once with [http.Header.Clone] (a rare, one-off cost). It lives in the guard (huma, allocated for
-// each request and never reused) or on the stack (net/http form) of one request.
+// outside it set (request ID, CORS, security headers, Vary of a compressor). It costs no allocation for up to
+// [maxKept] headers with one value each, and nothing at all for none. A header with no value, a nil or an empty slice,
+// or with several values, and more than [maxKept] headers, are copied once with [http.Header.Clone] (a rare, one-off
+// cost). It lives in the guard (huma, allocated for each request and never reused) or on the stack (net/http form) of
+// one request.
 type entryHeaders struct {
-	h      http.Header // the live header map of the response, nil when it cannot be reached
-	over   http.Header // a copy, for the headers that do not fit the slots
-	inline [maxInline]slot
-	more   []slot // the headers, when there are more than maxInline of them
-	n      int    // the number of slots of inline in use
+	h     http.Header // the live header map of the response, nil when it cannot be reached
+	over  http.Header // a copy, for the headers that do not fit the slots
+	slots [maxKept]slot
+	n     int // the number of slots in use
 }
 
 // take notes the headers of h, the live header map of the response (nil: unreachable, nothing is noted).
@@ -57,11 +52,6 @@ func (e *entryHeaders) take(h http.Header) {
 
 		return
 	}
-	if len(h) > maxInline {
-		e.takeMore(h)
-
-		return
-	}
 	// The slots are written by index: slicing the array of the entry would make the entry escape to the heap in the
 	// net/http form.
 	i := 0
@@ -71,33 +61,10 @@ func (e *entryHeaders) take(h http.Header) {
 
 			return
 		}
-		e.inline[i] = slot{key: k, val: v[0]}
+		e.slots[i] = slot{key: k, val: v[0]}
 		i++
 	}
 	e.n = i
-}
-
-// takeMore notes the headers of h when there are more than [maxInline] of them.
-func (e *entryHeaders) takeMore(h http.Header) {
-	more := make([]slot, 0, len(h))
-	for k, v := range h {
-		if len(v) != 1 {
-			e.over = h.Clone()
-
-			return
-		}
-		more = append(more, slot{key: k, val: v[0]})
-	}
-	e.more = more
-}
-
-// slots returns the headers noted by take.
-func (e *entryHeaders) slots() []slot {
-	if e.more != nil {
-		return e.more
-	}
-
-	return e.inline[:e.n]
 }
 
 // reachable reports whether the live header map is known.
@@ -111,7 +78,7 @@ func (e *entryHeaders) reset() {
 		clear(e.h)
 		maps.Copy(e.h, e.over)
 	} else {
-		s := e.slots()
+		s := e.slots[:e.n]
 		for k := range e.h {
 			if !slices.ContainsFunc(s, func(sl slot) bool { return sl.key == k }) {
 				delete(e.h, k)

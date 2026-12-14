@@ -759,9 +759,9 @@ func serveSingle(tt singleRow, w *httptest.ResponseRecorder) {
 }
 
 // runEntryHeadersSingleValued checks the headers given back for the entries that fit the slots of the middleware: n
-// headers with one value each (none; one; exactly as many as live in the guard and one more; as many as are noted one
-// by one and one more, which are copied as a whole), alone and with a header that has several values, a nil and an
-// empty slice (which are copied as a whole too), in both forms, whatever the handler did to them.
+// headers with one value each (none; one; a few; exactly as many as are noted one by one, and one more, which are
+// copied as a whole), alone and with a header that has several values, a nil and an empty slice (which are copied as a
+// whole too), in both forms, whatever the handler did to them.
 func runEntryHeadersSingleValued(t *testing.T) {
 	t.Helper()
 
