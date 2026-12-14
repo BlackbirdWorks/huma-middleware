@@ -43,7 +43,7 @@ func TestString(t *testing.T) {
 		name string
 		file string
 	}{
-		{name: "same content as Bytes", file: "metrics/prefixed_native_histograms.txt"},
+		{name: "same content as bytes", file: "metrics/prefixed_native_histograms.txt"},
 	}
 
 	for _, tt := range tests {

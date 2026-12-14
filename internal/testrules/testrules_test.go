@@ -1,9 +1,11 @@
 package testrules_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -245,7 +247,7 @@ func shapeCases() []checkCase {
 			},
 		},
 		{
-			name: "Run and Parallel on something else than the test parameter",
+			name: "run and parallel on something else than the test parameter",
 			files: map[string]string{
 				srcName:  srcNew,
 				testName: srcOtherT,
@@ -273,6 +275,97 @@ func shapeCases() []checkCase {
 	}
 }
 
+// withImport is a test file that imports testing and imp, and has the passing table test and a helper with body.
+func withImport(imp, body string) string {
+	return "package p_test\n\nimport (\n\t\"testing\"\n\t" + imp + "\n)\n\n" +
+		strings.TrimPrefix(passTest, testHead) + "\nfunc helper() {\n\t" + body + "\n}\n"
+}
+
+// importCases are the cases of the rule that a guarded package is imported under its own name.
+func importCases() []checkCase {
+	const (
+		httptestPath = "net/http/httptest"
+		serverCall   = "_ = httptest.NewServer(nil)"
+		whyHow       = ": imported %s: import it as %s, so that the rule against test servers can see its calls"
+	)
+
+	why := func(path, how, name string) string {
+		return "p_test.go: import " + path + fmt.Sprintf(whyHow, how, name)
+	}
+
+	return []checkCase{
+		{
+			name: "alias of httptest",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport("ht \""+httptestPath+"\"", "_ = ht.NewServer(nil)"),
+			},
+			want: []string{why(httptestPath, "under the name ht", "httptest")},
+		},
+		{
+			name: "dot import of httptest",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport(". \""+httptestPath+"\"", "_ = NewServer(nil)"),
+			},
+			want: []string{why(httptestPath, "with a dot", "httptest")},
+		},
+		{
+			name: "alias of net",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport("nn \"net\"", "_, _ = nn.Listen(\"tcp\", \"\")"),
+			},
+			want: []string{why("net", "under the name nn", "net")},
+		},
+		{
+			name: "dot import of net",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport(". \"net\"", "_, _ = Listen(\"tcp\", \"\")"),
+			},
+			want: []string{why("net", "with a dot", "net")},
+		},
+		{
+			name: "blank import",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport("_ \""+httptestPath+"\"", "_ = 0"),
+			},
+		},
+		{
+			name: "the package name as the alias",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport("httptest \""+httptestPath+"\"", "_ = httptest.NewRecorder()"),
+			},
+		},
+		{
+			name: "plain import and a server call",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport("\""+httptestPath+"\"", serverCall),
+			},
+			want: []string{"p_test.go: httptest.NewServer: starts a server or listens itself: use testhelpers/httpserver"},
+		},
+		{
+			name: "plain import and no server call",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport("\""+httptestPath+"\"", "_ = httptest.NewRecorder()"),
+			},
+		},
+		{
+			name: "the testhelpers tree may rename the import",
+			files: map[string]string{
+				srcName:                   srcNew,
+				testName:                  passTest,
+				"testhelpers/h/h_test.go": "package h_test\n\nimport ht \"net/http/httptest\"\n\nfunc helper() { _ = ht.NewRecorder() }\n",
+			},
+		},
+	}
+}
+
 // serverCases are the cases of the rule that test servers live in testhelpers.
 func serverCases() []checkCase {
 	const why = ": starts a server or listens itself: use testhelpers/httpserver"
@@ -283,27 +376,27 @@ func serverCases() []checkCase {
 
 	return []checkCase{
 		{
-			name:  "httptest.NewServer",
+			name:  "new server",
 			files: map[string]string{srcName: srcNew, testName: use("httptest.NewServer(nil)")},
 			want:  []string{"p_test.go: httptest.NewServer" + why},
 		},
 		{
-			name:  "httptest.NewUnstartedServer",
+			name:  "new unstarted server",
 			files: map[string]string{srcName: srcNew, testName: use("httptest.NewUnstartedServer(nil)")},
 			want:  []string{"p_test.go: httptest.NewUnstartedServer" + why},
 		},
 		{
-			name:  "httptest.NewTLSServer",
+			name:  "new tls server",
 			files: map[string]string{srcName: srcNew, testName: use("httptest.NewTLSServer(nil)")},
 			want:  []string{"p_test.go: httptest.NewTLSServer" + why},
 		},
 		{
-			name:  "net.Listen",
+			name:  "listen",
 			files: map[string]string{srcName: srcNew, testName: use("net.Listen(\"tcp\", \"\")")},
 			want:  []string{"p_test.go: net.Listen" + why},
 		},
 		{
-			name:  "net.ListenTCP",
+			name:  "listen tcp",
 			files: map[string]string{srcName: srcNew, testName: use("net.ListenTCP(\"tcp\", nil)")},
 			want:  []string{"p_test.go: net.ListenTCP" + why},
 		},
@@ -343,7 +436,7 @@ func serverCases() []checkCase {
 func TestCheck(t *testing.T) {
 	t.Parallel()
 
-	tests := slices.Concat(styleCases(), symbolCases(), shapeCases(), serverCases())
+	tests := slices.Concat(styleCases(), symbolCases(), shapeCases(), serverCases(), importCases())
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

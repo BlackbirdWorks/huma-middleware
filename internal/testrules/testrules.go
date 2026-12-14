@@ -8,7 +8,9 @@
 //   - every exported function and method has a Test function of that name (not in the testhelpers tree: test support
 //     is not API);
 //   - no test file outside testhelpers starts a server (httptest.NewServer, NewUnstartedServer, NewTLSServer) or
-//     listens (net.Listen and its variants): test servers live in testhelpers/httpserver.
+//     listens (net.Listen and its variants): test servers live in testhelpers/httpserver;
+//   - no test file outside testhelpers imports net/http/httptest or net under another name or with a dot: the server
+//     rule reads the calls by the package name, so it refuses what it could not see through (a blank import is fine).
 package testrules
 
 import (
@@ -119,6 +121,7 @@ type pkg struct {
 	tests      []testFunc
 	funcs      []string
 	servers    []testFunc
+	imports    []Violation
 	hasSource  bool
 }
 
@@ -133,6 +136,7 @@ func (p *pkg) add(file *ast.File, rel string, isTest bool) {
 		for _, call := range serverCalls(file) {
 			p.servers = append(p.servers, testFunc{file: rel, name: call})
 		}
+		p.imports = append(p.imports, renamedImports(file, rel)...)
 	}
 	internal := !strings.HasSuffix(file.Name.Name, "_test")
 	for _, decl := range file.Decls {
@@ -223,6 +227,7 @@ func (p *pkg) check(rules Rules, used map[string]bool) []Violation {
 			out = append(out, listed(rules.Names, "name", p.dir+":"+tf.name, tf, whyName, used)...)
 		}
 	}
+	out = append(out, p.imports...)
 	for _, sv := range p.servers {
 		out = append(out, listed(
 			rules.Servers, "server", sv.file+":"+sv.name, sv,
@@ -310,6 +315,32 @@ func serverCalls(file *ast.File) []string {
 
 		return true
 	})
+
+	return out
+}
+
+// guardedImports are the packages whose calls the server rule looks for, by the name of the package.
+var guardedImports = map[string]string{"net/http/httptest": "httptest", "net": "net"}
+
+// renamedImports are the imports of a guarded package under another name or with a dot: the server rule would not see
+// a call through them, so they are refused instead of resolved. A blank import has no call to see.
+func renamedImports(file *ast.File, rel string) []Violation {
+	var out []Violation
+	for _, imp := range file.Imports {
+		path := strings.Trim(imp.Path.Value, "\"`")
+		name, ok := guardedImports[path]
+		if !ok || imp.Name == nil || imp.Name.Name == "_" || imp.Name.Name == name {
+			continue
+		}
+		how := "under the name " + imp.Name.Name
+		if imp.Name.Name == "." {
+			how = "with a dot"
+		}
+		out = append(out, Violation{
+			rel, "import " + path,
+			"imported " + how + ": import it as " + name + ", so that the rule against test servers can see its calls",
+		})
+	}
 
 	return out
 }
