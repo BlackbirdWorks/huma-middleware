@@ -125,26 +125,36 @@ func (c chainSpec) handler(t *testing.T) http.Handler {
 	t.Helper()
 
 	if c.form == formNetHTTP {
-		mux := http.NewServeMux()
-		mux.HandleFunc("/boom", func(w http.ResponseWriter, _ *http.Request) {
-			for _, h := range c.set {
-				w.Header().Set(h[0], h[1])
-			}
-			panic(valBoom)
-		})
-		mux.HandleFunc("/ok", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") })
-
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set(reqIDKey, "r-1")
-			w.Header().Add("Vary", "Origin")
-			if c.many {
-				for i := range outerMany {
-					w.Header().Set(outerName(i), "outer")
-				}
-			}
-			recovery.Handler(c.options()...)(mux).ServeHTTP(w, r)
-		})
+		return c.netHTTPHandler()
 	}
+
+	return c.humaHandler(t)
+}
+
+func (c chainSpec) netHTTPHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/boom", func(w http.ResponseWriter, _ *http.Request) {
+		for _, h := range c.set {
+			w.Header().Set(h[0], h[1])
+		}
+		panic(valBoom)
+	})
+	mux.HandleFunc("/ok", func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "ok") })
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(reqIDKey, "r-1")
+		w.Header().Add("Vary", "Origin")
+		if c.many {
+			for i := range outerMany {
+				w.Header().Set(outerName(i), "outer")
+			}
+		}
+		recovery.Handler(c.options()...)(mux).ServeHTTP(w, r)
+	})
+}
+
+func (c chainSpec) humaHandler(t *testing.T) http.Handler {
+	t.Helper()
 
 	var mux http.Handler
 	var api huma.API
