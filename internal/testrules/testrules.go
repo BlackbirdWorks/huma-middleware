@@ -21,6 +21,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -341,7 +342,9 @@ func guardedName(path string) string {
 func renamedImports(file *ast.File, rel string) []Violation {
 	var out []Violation
 	for _, imp := range file.Imports {
-		path := strings.Trim(imp.Path.Value, "\"`")
+		// the literal is a Go string: "\x6eet/http/httptest" is net/http/httptest
+		// (the parser rejected the file before this if the literal were not a valid string)
+		path, _ := strconv.Unquote(imp.Path.Value)
 		name := guardedName(path)
 		if name == "" || imp.Name == nil || imp.Name.Name == "_" || imp.Name.Name == name {
 			continue

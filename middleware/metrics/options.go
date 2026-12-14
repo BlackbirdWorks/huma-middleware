@@ -2,7 +2,6 @@ package metrics
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -95,7 +94,12 @@ func WithHosts(hosts ...string) Option {
 				return fmt.Errorf("%w: %q", ErrHosts, host)
 			}
 
-			list = append(list, strings.ToValidUTF8(foldHost(host), "\uFFFD"))
+			label := foldHost(host)
+			if !validHost(label) {
+				return fmt.Errorf("%w: %q", ErrHosts, host)
+			}
+
+			list = append(list, label)
 		}
 
 		c.hosts = list

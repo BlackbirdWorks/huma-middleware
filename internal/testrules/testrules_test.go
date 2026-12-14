@@ -306,6 +306,32 @@ func importCases() []checkCase {
 			want: []string{why(httptestPath, "under the name ht", "httptest")},
 		},
 		{
+			name: "alias of an escaped httptest path",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport(`ht "\x6eet/http/httptest"`, "_ = ht.NewServer(nil)"),
+			},
+			want: []string{why(httptestPath, "under the name ht", "httptest")},
+		},
+		{
+			name: "alias of a raw string httptest path",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport("ht `"+httptestPath+"`", "_ = ht.NewServer(nil)"),
+			},
+			want: []string{why(httptestPath, "under the name ht", "httptest")},
+		},
+		{
+			name: "plain escaped import and a server call",
+			files: map[string]string{
+				srcName:  srcNew,
+				testName: withImport(`"\x6eet/http/httptest"`, serverCall),
+			},
+			want: []string{
+				"p_test.go: httptest.NewServer: starts a server or listens itself: use testhelpers/httpserver",
+			},
+		},
+		{
 			name: "dot import of httptest",
 			files: map[string]string{
 				srcName:  srcNew,

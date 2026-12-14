@@ -64,8 +64,8 @@ type Middleware = func(http.Handler) http.Handler
 // the default registry unless the caller passes it.
 var ErrNoRegisterer = errors.New("metrics: no prometheus registerer")
 
-// ErrHosts is returned by [Handler] for the hosts of [WithHosts] when the list is empty, or a host is empty or longer
-// than 256 bytes.
+// ErrHosts is returned by [Handler] for the hosts of [WithHosts] when the list is empty, or a host is empty, longer
+// than 256 bytes, or not a name that a request can have (see [WithHosts]).
 var ErrHosts = errors.New("metrics: invalid hosts")
 
 // ErrHistogramOpts is returned by [Handler] when the histogram options that [WithHistogramOpts] makes are refused by

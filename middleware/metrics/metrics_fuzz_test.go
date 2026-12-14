@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -102,5 +103,91 @@ func FuzzHandler(f *testing.F) {
 		if !matchedPattern(pattern) {
 			require.Equal(t, map[string]int{metrics.UnmatchedLabel: 2}, urls, "the path never reaches the url")
 		}
+	})
+}
+
+// maxLabelLen is the longest host that can have a label of its own.
+const maxLabelLen = 256
+
+// refFold is the label a host spelling has by the rule of WithHosts and of the host label, written again as a
+// reference: ASCII lower case, one trailing dot of the name dropped, the port kept, an IPv6 literal lower-cased inside
+// its brackets.
+func refFold(host string) string {
+	end := len(host)
+
+	switch {
+	case strings.HasPrefix(host, "["):
+		if i := strings.IndexByte(host, ']'); i >= 0 {
+			end = i + 1
+		}
+	case strings.Count(host, ":") == 1:
+		end = strings.IndexByte(host, ':')
+	}
+
+	name := host[:end]
+	if !strings.HasPrefix(host, "[") {
+		name = strings.TrimSuffix(name, ".")
+	}
+
+	folded := []byte(name)
+
+	for i, c := range folded {
+		if c >= 'A' && c <= 'Z' {
+			folded[i] = c + 'a' - 'A'
+		}
+	}
+
+	return string(folded) + host[end:]
+}
+
+// FuzzWithHosts checks that a request host gets the label of a named host exactly when the two fold to the same
+// name, and is "other" for every other spelling: a trailing dot, a case, a port, brackets, a percent escape, white
+// space, NUL, bytes that are not UTF-8 or a look-alike are each a different host and no way to a name.
+func FuzzWithHosts(f *testing.F) {
+	for _, seed := range [][2]string{
+		{"example.com", "example.com"}, {"Example.COM", "example.com."}, {"example.com..", "example.com."},
+		{"example.com", "example.com.."}, {"a.example:80", "A.EXAMPLE.:80"}, {"[::1]", "[::1]"}, {"[::1]", "[::1]."},
+		{"a b", "a b"}, {"a\x00b", "a\x00b"}, {"ab", "a\xffb"}, {"a�b", "a\xffb"}, {"ex%61mple.com", "example.com"},
+		{"xn--e1afmkfd.example", "пример.example"}, {"a..b", "a..b"}, {".", "."}, {"example.com", "example.com:"},
+	} {
+		f.Add(seed[0], seed[1])
+	}
+
+	f.Fuzz(func(t *testing.T, option, host string) {
+		reg := prometheus.NewRegistry()
+
+		mw, err := metrics.Handler(reg, metrics.WithClock(stepClock()), metrics.WithHosts(option))
+		if err != nil {
+			require.ErrorIs(t, err, metrics.ErrHosts)
+
+			return
+		}
+
+		label := func(h string) string {
+			before := promtest.CountsByLabel(t, reg, reqTotal, "host")
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody)
+			req.Host = h
+			serve(mw(routed("GET /x", http.StatusOK, "")), req)
+
+			after := promtest.CountsByLabel(t, reg, reqTotal, "host")
+			for value, n := range after {
+				if n != before[value] {
+					return value
+				}
+			}
+
+			return ""
+		}
+
+		named := refFold(option)
+		require.Equal(t, named, label(option), "the named host has its own label")
+
+		want := other
+		if len(host) <= maxLabelLen && utf8.ValidString(host) && refFold(host) == named {
+			want = named
+		}
+
+		require.Equal(t, want, label(host))
 	})
 }

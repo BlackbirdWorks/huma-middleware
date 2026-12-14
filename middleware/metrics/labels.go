@@ -3,10 +3,12 @@ package metrics
 import (
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -238,6 +240,12 @@ func (l *routeLabels) store(r *http.Request) string {
 	defer l.mu.Unlock()
 
 	cur := *l.snap.Load()
+	if kept, ok := cur[r.Pattern]; ok {
+		// another request stored this pattern between the lookup that missed and the lock: it keeps its label, whether or
+		// not the set has since filled up
+		return kept
+	}
+
 	if len(cur) >= maxRouteLabels {
 		// a pattern that the mux was not registered with (the mux redirect of a CONNECT request names a path of the
 		// client) can not make a series past the bound
@@ -294,7 +302,8 @@ func newLabelGuard(limit int, fold bool) *labelGuard {
 	return g
 }
 
-// newFixedGuard is a guard that keeps exactly the values of the list (already normalised), and no other.
+// newFixedGuard is a guard that keeps exactly the values of the list (already normalised and accepted by
+// [validHost]: each is its own normal form, so seeding it as a spelling of itself is true), and no other.
 func newFixedGuard(values []string) *labelGuard {
 	g := &labelGuard{fold: true, fixed: true}
 	st := &guardState{labels: make(map[string]struct{}, len(values)), resolve: map[string]string{}}
@@ -387,6 +396,37 @@ func (g *labelGuard) publish(cur *guardState, raw, label string) {
 	}
 
 	g.snap.Store(next)
+}
+
+// validHost says whether a host that the consumer names ([WithHosts]) is a label that a request can have: it is its own
+// normal form after one fold (no second trailing dot), valid UTF-8 without the replacement character (the repair of
+// a byte that is not UTF-8 writes it, so a request could otherwise reach the label by sending such a byte), without
+// a space or control character (NUL included), and a name without an empty label ("a..b", ".a", "..").
+func validHost(host string) bool {
+	if !utf8.ValidString(host) || foldHost(host) != host {
+		return false
+	}
+
+	for _, r := range host {
+		if r <= ' ' || r == 0x7f || r == utf8.RuneError {
+			return false
+		}
+	}
+
+	if strings.HasPrefix(host, "[") {
+		return true // an IPv6 literal has no labels
+	}
+
+	return !slices.Contains(strings.Split(hostName(host), "."), "")
+}
+
+// hostName is the name part of a host: without the port.
+func hostName(host string) string {
+	if strings.Count(host, ":") == 1 {
+		return host[:strings.IndexByte(host, ':')]
+	}
+
+	return host
 }
 
 // foldHost is the host as one series: lower case (ASCII), one trailing dot of the name dropped, the port as it is. An

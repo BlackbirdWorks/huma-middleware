@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,8 @@ const (
 	// maxRoutes is how many route labels are kept; a pattern past it is "other".
 	maxRoutes = 1024
 	hostMark  = "{host}"
+	// otherValue is the label value past a limit.
+	otherValue = "other"
 
 	durationFamily = "request_duration_seconds"
 )
@@ -111,7 +114,11 @@ type outcome struct {
 	families   []string
 	distinct   int
 	total      int
-	built      bool
+	// labelValues is how many values the label of the row has (other included), labelOther how many requests got
+	// "other" for it.
+	labelValues int
+	labelOther  int
+	built       bool
 	retried    bool
 }
 
@@ -119,6 +126,10 @@ type outcome struct {
 type row struct {
 	registerer func() prometheus.Registerer
 	wire       *wireRequest
+	// warm are requests sent one after the other before the workers start.
+	warm []request
+	// label is the label whose values the outcome counts (labelValues, labelOther).
+	label string
 	opts       []metrics.Option
 	requests   []request
 	name       string
@@ -559,6 +570,92 @@ func cardinalityRows() []row {
 	}
 }
 
+// raceRows are the bounded sets of label values (the routes, the hosts, the paths of unrouted requests, the spellings
+// of a host) at their cap, with requests for the same new value, or for different new values, that start together.
+// One request is "other" only when its value holds no slot: a value never holds two slots, and the set never takes
+// one more than its cap.
+func raceRows() []row {
+	const (
+		racers = 64
+		routes = maxRoutes - 1
+		hosts  = maxHost - 1
+	)
+
+	indexed := func(prefix string) func(*http.Request, int) {
+		return func(req *http.Request, i int) { req.Host = prefix + strconv.Itoa(i) }
+	}
+	spelled := func(req *http.Request, i int) {
+		req.Host = []string{"New.Example", "NEW.EXAMPLE.", "new.example", "nEw.example.", "new.EXAMPLE"}[i%5]
+	}
+	fill := func(n int, vary func(*http.Request, int)) []request {
+		return []request{{status: http.StatusOK, times: n, vary: vary}}
+	}
+	patterns := make(map[string]int, routes+1)
+
+	for i := range routes {
+		patterns[key("200", "example.com", "GET", "/w"+strconv.Itoa(i))] = 1
+	}
+
+	fillRoutes := []request{{
+		status: http.StatusOK, times: routes,
+		pattern: func(i int) string { return "GET /w" + strconv.Itoa(i) },
+	}}
+	newRoute := func(i int) string { return "GET /new" + strconv.Itoa(i) }
+	atOnce := func(vary func(*http.Request, int)) []request { return fill(1, vary) }
+	unmatchedPath := func(prefix string) func(*http.Request, int) {
+		return func(req *http.Request, i int) { req.URL.Path = prefix + strconv.Itoa(i) }
+	}
+
+	same := maps.Clone(patterns)
+	same[key("200", "example.com", "GET", "/new")] = racers
+
+	return []row{
+		{
+			name: "one new route at once at the cap", workers: racers, warm: fillRoutes,
+			requests: []request{{status: http.StatusOK, pattern: func(int) string { return "GET /new" }}},
+			want:     outcome{built: true, series: same},
+		},
+		{
+			name: "new routes at once at the cap", workers: racers, warm: fillRoutes, label: "url",
+			requests: []request{{status: http.StatusOK, pattern: newRoute}},
+			want:     outcome{built: true, total: routes + racers, labelValues: routes + 2, labelOther: racers - 1},
+		},
+		{
+			name: "one new host at once at the cap", workers: racers, label: "host",
+			warm:     fill(hosts, indexed("h")),
+			requests: atOnce(func(req *http.Request, _ int) { req.Host = "new.example" }),
+			want:     outcome{built: true, total: hosts + racers, labelValues: maxHost},
+		},
+		{
+			name: "new hosts at once at the cap", workers: racers, label: "host",
+			warm: fill(hosts, indexed("h")), requests: atOnce(indexed("n")),
+			want: outcome{built: true, total: hosts + racers, labelValues: maxHost + 1, labelOther: racers - 1},
+		},
+		{
+			name: "new hosts at once when the slots are full", workers: racers, label: "host",
+			warm: fill(maxHost, indexed("h")), requests: atOnce(indexed("n")),
+			want: outcome{built: true, total: maxHost + racers, labelValues: maxHost + 1, labelOther: racers},
+		},
+		{
+			name: "spellings of one new host at once at the cap", workers: racers, label: "host",
+			warm: fill(hosts, indexed("h")), requests: atOnce(spelled),
+			want: outcome{built: true, total: hosts + racers, labelValues: maxHost},
+		},
+		{
+			name: "one new path at once at the cap", workers: racers, label: "url",
+			opts: []metrics.Option{metrics.WithUnmatchedPaths()},
+			warm: fill(hosts, unmatchedPath("/p")), requests: atOnce(func(req *http.Request, _ int) { req.URL.Path = "/new" }),
+			want: outcome{built: true, total: hosts + racers, labelValues: maxHost},
+		},
+		{
+			name: "new paths at once at the cap", workers: racers, label: "url",
+			opts: []metrics.Option{metrics.WithUnmatchedPaths()},
+			warm: fill(hosts, unmatchedPath("/p")), requests: atOnce(unmatchedPath("/n")),
+			want: outcome{built: true, total: hosts + racers, labelValues: maxHost + 1, labelOther: racers - 1},
+		},
+	}
+}
+
 // wireRows are the answers that need the real writer: a stream that flushes, a hijacked connection, a cut response, and
 // a client that goes away. Each is counted once, with the status that was sent.
 func wireRows() []row {
@@ -665,7 +762,8 @@ func TestHandler(t *testing.T) {
 	t.Parallel()
 
 	tests := slices.Concat(
-		seriesRows(), hostRows(), sizeRows(), registrationRows(), cardinalityRows(), wireRows(), goldenRows(),
+		seriesRows(), hostRows(), sizeRows(), registrationRows(), cardinalityRows(), raceRows(), wireRows(),
+		goldenRows(),
 	)
 
 	for _, tt := range tests {
@@ -731,7 +829,7 @@ func produce(t *testing.T, tt row) outcome {
 		serveRequests(t, mw, tt)
 	}
 
-	got = gather(t, reg, tt.want, host, got)
+	got = gather(t, reg, tt, host, got)
 	if tt.workers > 0 {
 		// the series that come at once from several goroutines are cut where the guards fill: their number depends on
 		// the order of the requests, the total never does
@@ -788,8 +886,10 @@ func key(code, host, method, url string) string {
 }
 
 // gather adds to got what the registry holds of the series, the histograms and the text, for what want names.
-func gather(t *testing.T, reg *prometheus.Registry, want outcome, host string, got outcome) outcome {
+func gather(t *testing.T, reg *prometheus.Registry, tt row, host string, got outcome) outcome {
 	t.Helper()
+
+	want := tt.want
 
 	if !got.built {
 		return got
@@ -808,6 +908,11 @@ func gather(t *testing.T, reg *prometheus.Registry, want outcome, host string, g
 		for _, n := range counts {
 			got.total += n
 		}
+	}
+
+	if tt.label != "" {
+		values := promtest.CountsByLabel(t, reg, reqTotal, tt.label)
+		got.labelValues, got.labelOther = len(values), values[otherValue]
 	}
 
 	if want.hist != nil {
@@ -830,7 +935,16 @@ func gather(t *testing.T, reg *prometheus.Registry, want outcome, host string, g
 func serveRequests(t *testing.T, mw metrics.Middleware, tt row) {
 	t.Helper()
 
+	for _, rq := range tt.warm {
+		for i := range max(rq.times, 1) {
+			send(t, mw, rq, i)
+		}
+	}
+
 	var wg sync.WaitGroup
+
+	// the workers start together: a request that races another for the same new value is what a row is for
+	start := make(chan struct{})
 
 	for w := range max(tt.workers, 1) {
 		run := func() {
@@ -847,9 +961,13 @@ func serveRequests(t *testing.T, mw metrics.Middleware, tt row) {
 			continue
 		}
 
-		wg.Go(run)
+		wg.Go(func() {
+			<-start
+			run()
+		})
 	}
 
+	close(start)
 	wg.Wait()
 }
 
