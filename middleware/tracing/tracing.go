@@ -55,6 +55,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -127,7 +128,7 @@ func New(opts ...Option) Middleware {
 	}
 	var keys []string
 	if cfg.explicitPropagator {
-		keys = headerKeys(cfg.propagator)
+		keys = headerKeys(cfg.propagator, cfg.trusted)
 	}
 
 	return newMiddleware(cfg, keys)
@@ -155,7 +156,7 @@ func newMiddleware(cfg *config, keys []string) Middleware {
 		}
 
 		c := newCall(keys)
-		c.fill(hctx, next, route, keys)
+		c.fill(hctx, next, route, keys, cfg.trusted)
 
 		r := c.req.WithContext(context.WithValue(hctx.Context(), callKey{}, c))
 		inner.ServeHTTP(c, r)
@@ -291,7 +292,10 @@ func Handler(next http.Handler, opts ...Option) http.Handler {
 		return next
 	}
 
-	inner := otelhttp.NewHandler(recordingHandler(next, cfg.nameFormatter), operationName, cfg.otelOptions(true)...)
+	inner := otelhttp.NewHandler(
+		recordingHandler(next, cfg.nameFormatter, cfg.trusted),
+		operationName,
+		cfg.otelOptions(true)...)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// otelhttp serves a copy of the request, on which the router sets the pattern and a handler
@@ -346,11 +350,20 @@ func nameSpan(span trace.Span, r *http.Request, formatter func(method, route str
 }
 
 // recordingHandler records a panic of next on the active span and raises it again.
-func recordingHandler(next http.Handler, formatter func(method, route string) string) http.Handler {
+func recordingHandler(next http.Handler, formatter func(method, route string) string, trusted bool) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		// Only Handler builds this handler, and it always puts the holder in the context.
 		h, _ := r.Context().Value(routeKey{}).(*routeHolder)
 		w, slot := reqlog.WrapStartIn(r.Context(), rw, &h.slot)
+		if !trusted {
+			// otelhttp takes the client from X-Forwarded-For, which any client can write: the peer of the connection
+			// is the one address that is the client's.
+			if span := trace.SpanFromContext(r.Context()); span.IsRecording() {
+				if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+					span.SetAttributes(attribute.String("client.address", host))
+				}
+			}
+		}
 		// The mux sets r.Pattern on this request while routing, after the span started: put the
 		// route on the span too (otelhttp only uses it for the span name and the metrics).
 		defer setRoute(trace.SpanFromContext(r.Context()), r)
@@ -381,8 +394,11 @@ func routeOf(ctx huma.Context) string {
 	return ""
 }
 
-func headerKeys(p propagation.TextMapPropagator) []string {
-	keys := []string{"User-Agent", "X-Forwarded-For"}
+func headerKeys(p propagation.TextMapPropagator, trusted bool) []string {
+	keys := []string{"User-Agent"}
+	if trusted {
+		keys = append(keys, "X-Forwarded-For")
+	}
 	for _, f := range p.Fields() {
 		k := http.CanonicalHeaderKey(f)
 		if !slices.Contains(keys, k) {
@@ -393,7 +409,7 @@ func headerKeys(p propagation.TextMapPropagator) []string {
 	return keys
 }
 
-func (c *call) fill(hctx huma.Context, next func(huma.Context), route string, keys []string) {
+func (c *call) fill(hctx huma.Context, next func(huma.Context), route string, keys []string, trusted bool) {
 	c.hctx, c.next = hctx, next
 	c.url = hctx.URL()
 	v := hctx.Version()
@@ -411,6 +427,9 @@ func (c *call) fill(hctx huma.Context, next func(huma.Context), route string, ke
 	}
 	if keys == nil {
 		hctx.EachHeader(c.each)
+		if !trusted {
+			delete(c.hdr, "X-Forwarded-For") // any client can write it: it is not the address of the client
+		}
 
 		return
 	}

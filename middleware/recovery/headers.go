@@ -101,8 +101,8 @@ func (e *entryHeaders) reset() {
 // headerMap returns the live response header map behind a huma context, found without importing an adapter: the
 // contexts that wrap another one (the guard of this package, the compressor, the loggers) offer Unwrap, and the
 // context of an adapter hands out its [http.ResponseWriter] as the body writer. nil when the chain ends in a context
-// that hides the writer (the validator context of the etag middleware, an adapter that is not built on a
-// [http.ResponseWriter]).
+// that hides the writer (an adapter that is not built on a [http.ResponseWriter], or a context of another library
+// without Unwrap).
 func headerMap(ctx huma.Context) http.Header {
 	var h http.Header
 	func() {

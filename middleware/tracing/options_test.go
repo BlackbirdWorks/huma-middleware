@@ -151,7 +151,7 @@ func runGlobalPropagatorRegisteredAfterConstruction(t *testing.T) {
 			tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
 			h, api := b(t, nil)
 			// No explicit propagator: the middleware is built before the global one is registered.
-			api.UseMiddleware(tracing.New(tracing.WithTracerProvider(tp)))
+			api.UseMiddleware(tracing.New(tracing.WithTracerProvider(tp), tracing.WithTrustedCaller()))
 			huma.Get(api, "/users/{id}", func(context.Context, *idIn) (*out, error) { return &out{}, nil })
 			otel.SetTextMapPropagator(propagation.TraceContext{})
 
@@ -379,25 +379,30 @@ func TestWithMeterProvider(t *testing.T) {
 func firstSpan(t *testing.T, f fixture) tracetest.SpanStub {
 	t.Helper()
 
-	f.do("/users/1", "Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	f.do("/users/1", "Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"X-Forwarded-For", "6.6.6.6, 7.7.7.7")
 	spans := f.spans.GetSpans()
 	require.Len(t, spans, 1)
 
 	return spans[0]
 }
 
-// TestWithPublicEndpoint covers the incoming trace that is linked, not continued.
-func TestWithPublicEndpoint(t *testing.T) {
+// TestWithTrustedCaller covers the incoming trace: linked, not continued, unless the caller is trusted.
+func TestWithTrustedCaller(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name       string
+		wantClient string
 		opts       []tracing.Option
-		wantParent bool
 		wantLinks  int
+		wantParent bool
 	}{
-		{name: "public endpoint", opts: []tracing.Option{tracing.WithPublicEndpoint()}, wantLinks: 1},
-		{name: "default continues the trace", wantParent: true},
+		{name: "default links the trace and names the peer", wantLinks: 1, wantClient: "192.0.2.1"},
+		{
+			name: "trusted caller continues the trace and names the forwarded client",
+			opts: []tracing.Option{tracing.WithTrustedCaller()}, wantParent: true, wantClient: "6.6.6.6",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -407,6 +412,8 @@ func TestWithPublicEndpoint(t *testing.T) {
 				sp := firstSpan(t, f)
 				assert.Equal(t, tt.wantParent, sp.Parent.IsValid())
 				assert.Len(t, sp.Links, tt.wantLinks)
+				client, _ := attr(sp.Attributes, "client.address")
+				assert.Equal(t, tt.wantClient, client.AsString())
 			})
 		})
 	}

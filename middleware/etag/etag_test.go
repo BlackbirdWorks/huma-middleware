@@ -438,8 +438,8 @@ func tagGrammarCases() []validatorCase {
 			name: "an empty stream with no tag", stream: true, empty: true, wantStatus: 200, wantBuilt: 1,
 		},
 		{
-			name: "a stream that cannot reach the writer behind", tag: tagV1, stream: true, unwrap: true,
-			wantStatus: 200, wantBody: "false", wantETag: tagV1, wantBuilt: 1,
+			name: "a stream that reaches the writer behind through Unwrap", tag: tagV1, stream: true, unwrap: true,
+			wantStatus: 200, wantBody: "true", wantETag: tagV1, wantBuilt: 1,
 		},
 	}
 }

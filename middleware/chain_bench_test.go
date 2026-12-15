@@ -67,7 +67,7 @@ func chainTracing(tp trace.TracerProvider) []tracing.Option {
 	return []tracing.Option{
 		tracing.WithTracerProvider(tp),
 		tracing.WithMeterProvider(metricnoop.NewMeterProvider()),
-		tracing.WithPropagators(propagation.TraceContext{}),
+		tracing.WithPropagators(propagation.TraceContext{}), tracing.WithTrustedCaller(),
 	}
 }
 

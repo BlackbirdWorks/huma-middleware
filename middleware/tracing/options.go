@@ -34,7 +34,7 @@ type config struct {
 	skipPaths          []string
 	spanOptions        []trace.SpanStartOption
 	explicitPropagator bool
-	public             bool
+	trusted            bool
 }
 
 func newConfig(opts []Option) *config {
@@ -99,10 +99,14 @@ func WithSkipPaths(paths ...string) Option {
 	return func(c *config) { c.skipPaths = append(c.skipPaths, paths...) }
 }
 
-// WithPublicEndpoint makes every request start a new trace, linked to the
-// incoming remote span context instead of continuing it.
-func WithPublicEndpoint() Option {
-	return func(c *config) { c.public = true }
+// WithTrustedCaller says that the requests come from a caller that is trusted to name the trace and the client: a
+// gateway or a proxy of the operator. Without it, which is the right setting for a server on the public internet, every
+// request starts a new trace, linked to the incoming remote span context (the traceparent of the request) instead of
+// continuing it, so that a client cannot choose the trace id or the sampling decision of the spans of the server, and
+// the client.address attribute is the peer of the connection, not the first address of the X-Forwarded-For header,
+// which any client can write. With it the incoming trace is continued and X-Forwarded-For names the client.
+func WithTrustedCaller() Option {
+	return func(c *config) { c.trusted = true }
 }
 
 // WithServerName sets the server name used for the server.address attribute.
@@ -155,7 +159,7 @@ func (c *config) otelOptions(handlerForm bool) []otelhttp.Option {
 			return f == nil || f(r)
 		}))
 	}
-	if c.public {
+	if !c.trusted {
 		opts = append(opts, otelhttp.WithPublicEndpointFn(func(*http.Request) bool { return true }))
 	}
 	if c.serverName != "" {

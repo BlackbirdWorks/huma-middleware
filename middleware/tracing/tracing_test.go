@@ -248,7 +248,7 @@ func runParentAndHandlerContext(t *testing.T) {
 	for an, b := range builders() {
 		t.Run(an, func(t *testing.T) {
 			t.Parallel()
-			f := newFixture(t, b)
+			f := newFixture(t, b, tracing.WithTrustedCaller())
 			rec := f.do("/users/42", "Traceparent", "00-"+wantTrace+"-"+wantSpan+"-01")
 			require.Equal(t, http.StatusOK, rec.Code)
 
@@ -290,7 +290,11 @@ func runViewsAreNeverShared(t *testing.T) {
 
 	exp := tracetest.NewInMemoryExporter()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
-	mw := tracing.New(tracing.WithTracerProvider(tp), tracing.WithPropagators(propagation.TraceContext{}))
+	mw := tracing.New(
+		tracing.WithTracerProvider(tp),
+		tracing.WithTrustedCaller(),
+		tracing.WithPropagators(propagation.TraceContext{}),
+	)
 	var wg sync.WaitGroup
 	const goroutines, perGoroutine = 8, 25
 	for g := range goroutines {
@@ -334,7 +338,11 @@ func runViewsAreCleanAfterAPanic(t *testing.T) {
 	api := humago.New(mux, huma.DefaultConfig("t", "1"))
 	api.UseMiddleware(
 		recovery.New(api, recovery.WithLogger(slog.New(slog.DiscardHandler))),
-		tracing.New(tracing.WithTracerProvider(tp), tracing.WithPropagators(propagation.TraceContext{})),
+		tracing.New(
+			tracing.WithTracerProvider(tp),
+			tracing.WithTrustedCaller(),
+			tracing.WithPropagators(propagation.TraceContext{}),
+		),
 	)
 	huma.Get(api, "/boom", func(context.Context, *struct{}) (*struct{}, error) { panic(panicMsg) })
 	huma.Get(api, "/ok", func(context.Context, *struct{}) (*struct{}, error) { return &struct{}{}, nil })

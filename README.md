@@ -67,8 +67,12 @@ func ExampleNew() {
 
 Options: `WithTracerProvider`, `WithMeterProvider`, `WithPropagators`, `WithSpanNameFormatter(func(method, route string) string)`,
 `WithFilter(func(huma.Context) bool)`, `WithRequestFilter` (for `Handler`), `WithSkipOperations(ids...)`,
-`WithSkipPaths(routes...)`, `WithPublicEndpoint()`, `WithServerName`, `WithSpanOptions`, `WithEnabled`, `WithLogger`.
+`WithSkipPaths(routes...)`, `WithTrustedCaller()`, `WithServerName`, `WithSpanOptions`, `WithEnabled`, `WithLogger`.
 `tracing.Handler(next, opts...)` is the same for plain `net/http` routes.
+
+On the public internet a client chooses its `traceparent` and `X-Forwarded-For`. By default every request therefore starts a
+new trace (the incoming one is a link) and `client.address` is the peer of the connection. `WithTrustedCaller()` continues
+the incoming trace and takes the client from `X-Forwarded-For`, for a server that only a trusted gateway can reach.
 
 **Panics.** When the rest of the chain panics, the panic is recorded on the span (exception event with the stack and
 error status), the span is ended, and the panic continues with its original value for a

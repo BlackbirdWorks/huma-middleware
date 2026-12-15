@@ -7,6 +7,7 @@ package startwriter
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -89,9 +90,13 @@ func (w *writer) Flush() { _ = w.FlushError() }
 // FlushError flushes the response, noting that it started, and returns what the
 // underlying writer reports, for [http.ResponseController].
 func (w *writer) FlushError() error {
-	w.wrote = true
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	// A flush the writer does not support sends nothing: the response has not started.
+	if !errors.Is(err, http.ErrNotSupported) {
+		w.wrote = true
+	}
 
-	return http.NewResponseController(w.ResponseWriter).Flush() //nolint:wrapcheck // the writer's own error
+	return err //nolint:wrapcheck // the writer's own error
 }
 
 // Unwrap exposes the underlying writer to [http.ResponseController].
@@ -99,9 +104,10 @@ func (w *writer) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // hijack hands the connection over, noting that the response started.
 func (w *writer) hijack() (net.Conn, *bufio.ReadWriter, error) {
-	w.wrote = true
 	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	// A hijack that failed (HTTP/2 has none) sent nothing: the response has not started.
 	if err == nil {
+		w.wrote = true
 		w.conn = conn
 	}
 
@@ -110,12 +116,18 @@ func (w *writer) hijack() (net.Conn, *bufio.ReadWriter, error) {
 
 // readFrom copies src through the underlying [io.ReaderFrom], noting that the response started.
 func (w *writer) readFrom(src io.Reader) (int64, error) {
-	w.wrote = true
-
 	// Wrap only hands this out when the underlying writer is an io.ReaderFrom.
 	rf, _ := w.ResponseWriter.(io.ReaderFrom)
 
-	return rf.ReadFrom(src) //nolint:wrapcheck // the writer's own error
+	// An empty copy sends nothing on the writer of net/http: the response has not started. Anything else (bytes sent, an
+	// error, a panic of the source or the writer midway) may have sent the headers.
+	empty := false
+	defer func() { w.wrote = w.wrote || !empty }()
+
+	n, err := rf.ReadFrom(src)
+	empty = n == 0 && err == nil
+
+	return n, err //nolint:wrapcheck // the writer's own error
 }
 
 // hijacker is the writer given out when the underlying writer is an [http.Hijacker].

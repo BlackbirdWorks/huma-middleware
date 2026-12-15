@@ -316,6 +316,10 @@ func (c *validatorContext) SetStatus(code int) {
 	c.hctx.SetStatus(code)
 }
 
+// Unwrap returns the context this one wraps, which adapters' Unwrap helpers and the recovery middleware follow: without
+// it the response writer is hidden, and a recovered panic could not take back the headers the handler set.
+func (c *validatorContext) Unwrap() huma.Context { return c.hctx }
+
 // Status returns the status of the answer, as every derived context sees it.
 func (c *validatorContext) Status() int { return c.slot.status }
 
