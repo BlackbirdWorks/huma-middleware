@@ -114,22 +114,7 @@ func runWritersKeptByHandlersNeverReachAnotherResponse(t *testing.T) {
 			var late sync.WaitGroup
 			srv := httpserver.Start(t, leakyHandler(t, tt.timeout, stop, &late))
 
-			var wg sync.WaitGroup
-			for g := range 25 {
-				wg.Go(func() {
-					for i := range 40 {
-						leak := i%5 == 0
-						status, body := fetchBody(t, srv, g*100+i, leak)
-						if tt.timeout && leak {
-							assert.Equal(t, http.StatusServiceUnavailable, status)
-
-							continue
-						}
-						assert.Equal(t, strings.Repeat("body-"+strconv.Itoa(g*100+i)+";", 100), body)
-					}
-				})
-			}
-			wg.Wait()
+			fetchAll(t, srv, tt.timeout)
 			close(stop)
 			late.Wait()
 		})
@@ -201,4 +186,29 @@ func fetchBody(t *testing.T, srv *httptest.Server, n int, leak bool) (int, strin
 	_ = json.Unmarshal([]byte(decodeNoRequire(encGzip, raw)), &got)
 
 	return resp.StatusCode, got
+}
+
+// fetchAll requests 1,000 answers from 25 clients at once; every fifth request leaks its writer.
+func fetchAll(t *testing.T, srv *httptest.Server, timeout bool) {
+	t.Helper()
+
+	var wg sync.WaitGroup
+	for g := range 25 {
+		wg.Go(func() {
+			for i := range 40 {
+				leak := i%5 == 0
+				status, body := fetchBody(t, srv, g*100+i, leak)
+				if leak {
+					// its own answer may hold the late bytes that were written before the response finished
+					if timeout {
+						assert.Equal(t, http.StatusServiceUnavailable, status)
+					}
+
+					continue
+				}
+				assert.Equal(t, strings.Repeat("body-"+strconv.Itoa(g*100+i)+";", 100), body)
+			}
+		})
+	}
+	wg.Wait()
 }
