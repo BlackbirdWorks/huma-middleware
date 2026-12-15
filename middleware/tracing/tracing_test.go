@@ -187,6 +187,9 @@ func TestNew(t *testing.T) {
 		{name: "abort", run: runAbortMarksTheSpan},
 		{name: "clean views after a panic", run: runViewsAreCleanAfterAPanic},
 		{name: "recovery outside", run: runRecoveryOutsideTracing},
+		{name: "trust of the incoming trace", run: runTrustOfTheIncomingTrace},
+		{name: "client cannot force sampling", run: runClientCannotForceSampling},
+		{name: "client address from forwarded for", run: runClientAddressFromForwardedFor},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

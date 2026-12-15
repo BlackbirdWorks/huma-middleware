@@ -72,7 +72,14 @@ Options: `WithTracerProvider`, `WithMeterProvider`, `WithPropagators`, `WithSpan
 
 On the public internet a client chooses its `traceparent` and `X-Forwarded-For`. By default every request therefore starts a
 new trace (the incoming one is a link) and `client.address` is the peer of the connection. `WithTrustedCaller()` continues
-the incoming trace and takes the client from `X-Forwarded-For`, for a server that only a trusted gateway can reach.
+the incoming trace (and its `tracestate` and `baggage`) and takes the client from `X-Forwarded-For`, for a server that
+only a trusted gateway can reach. By default the incoming `baggage` is not put in the request context either, so it is
+not sent on by the calls a handler makes; baggage that the context already carried is kept. The sampling flag of the
+client is ignored by default too (a `ParentBased` sampler samples the new root as it would any request). With
+`WithTrustedCaller()` the client is the right-most entry of the last `X-Forwarded-For` line, the address the trusted
+caller (the peer of the connection) appended; an entry that is not an IP address falls back to the peer. Migration: the
+option `WithPublicEndpoint` is removed; the old default (continue the trace) is now `WithTrustedCaller()`, and what
+`WithPublicEndpoint` asked for is the default.
 
 **Panics.** When the rest of the chain panics, the panic is recorded on the span (exception event with the stack and
 error status), the span is ended, and the panic continues with its original value for a
@@ -482,8 +489,16 @@ archives, PDF and fonts are never compressed.
 
 Headers: `Content-Encoding` is set; `Content-Length` is not sent for a compressed body; `Vary: Accept-Encoding` is
 appended to the handler's `Vary` (once) on every response that could be compressed, including those that are not
-because the client accepts nothing; no compression for HEAD, 204, 304, 206, an existing `Content-Encoding` or
-`Cache-Control: no-transform`; `103 Early Hints` are sent at once.
+because the client accepts nothing; no compression for HEAD, 204, 304, 206, an answer with `Content-Range`, an existing
+`Content-Encoding` or `Cache-Control: no-transform`; `103 Early Hints` are sent at once. Only the first 1 KiB of the
+`Accept-Encoding` of a request is read (a real one is a few dozen bytes; the lines after the first are joined in order
+until that bound), so a client cannot make the work of a request grow with the header it sends.
+
+**BREACH.** Compressing a response that mixes a secret (a CSRF token, a session value) with text the client chooses
+lets an observer of the encrypted traffic guess the secret from the size of the answer. Skip compression for such a
+route with `WithSkipPathPrefixes`, `WithSkipPathPatterns`, `WithSkipOperations` or `WithSkip(fn)`, or for one response
+by setting `Cache-Control: no-transform` in the handler (it stays on the response, as the HTTP semantics say it
+means).
 
 **ETag.** A strong ETag promises identical bytes, and the compressed body has different bytes than the uncompressed one,
 so the tag is marked weak (`W/"..."`). Conditional requests (`If-None-Match`) keep working, because they compare weakly.

@@ -57,8 +57,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -128,7 +130,7 @@ func New(opts ...Option) Middleware {
 	}
 	var keys []string
 	if cfg.explicitPropagator {
-		keys = headerKeys(cfg.propagator, cfg.trusted)
+		keys = headerKeys(cfg.propagator)
 	}
 
 	return newMiddleware(cfg, keys)
@@ -355,13 +357,17 @@ func recordingHandler(next http.Handler, formatter func(method, route string) st
 		// Only Handler builds this handler, and it always puts the holder in the context.
 		h, _ := r.Context().Value(routeKey{}).(*routeHolder)
 		w, slot := reqlog.WrapStartIn(r.Context(), rw, &h.slot)
-		if !trusted {
-			// otelhttp takes the client from X-Forwarded-For, which any client can write: the peer of the connection
-			// is the one address that is the client's.
-			if span := trace.SpanFromContext(r.Context()); span.IsRecording() {
-				if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-					span.SetAttributes(attribute.String("client.address", host))
-				}
+		// otelhttp takes the client from the first entry of X-Forwarded-For, which any client can write.
+		if span := trace.SpanFromContext(r.Context()); span.IsRecording() {
+			client := ""
+			if trusted {
+				client = forwardedClient(lastValue(r.Header[forwardedFor]))
+			}
+			if host, _, err := net.SplitHostPort(r.RemoteAddr); client == "" && err == nil {
+				client = host
+			}
+			if client != "" {
+				span.SetAttributes(attribute.String("client.address", client))
 			}
 		}
 		// The mux sets r.Pattern on this request while routing, after the span started: put the
@@ -386,6 +392,14 @@ func recordingHandler(next http.Handler, formatter func(method, route string) st
 	})
 }
 
+func lastValue(v []string) string {
+	if len(v) == 0 {
+		return ""
+	}
+
+	return v[len(v)-1]
+}
+
 func routeOf(ctx huma.Context) string {
 	if op := ctx.Operation(); op != nil {
 		return op.Path
@@ -394,11 +408,8 @@ func routeOf(ctx huma.Context) string {
 	return ""
 }
 
-func headerKeys(p propagation.TextMapPropagator, trusted bool) []string {
+func headerKeys(p propagation.TextMapPropagator) []string {
 	keys := []string{"User-Agent"}
-	if trusted {
-		keys = append(keys, "X-Forwarded-For")
-	}
 	for _, f := range p.Fields() {
 		k := http.CanonicalHeaderKey(f)
 		if !slices.Contains(keys, k) {
@@ -427,19 +438,55 @@ func (c *call) fill(hctx huma.Context, next func(huma.Context), route string, ke
 	}
 	if keys == nil {
 		hctx.EachHeader(c.each)
-		if !trusted {
-			delete(c.hdr, "X-Forwarded-For") // any client can write it: it is not the address of the client
+		delete(c.hdr, forwardedFor) // any client can write it: it is set below, from the one entry that can be believed
+	} else {
+		for i, k := range keys {
+			if val := hctx.Header(k); val != "" {
+				c.vals[i][0] = val
+				c.hdr[k] = c.vals[i][:]
+			}
 		}
-
-		return
 	}
-	for i, k := range keys {
-		if val := hctx.Header(k); val != "" {
-			c.vals[i][0] = val
-			c.hdr[k] = c.vals[i][:]
+	if trusted {
+		var last string
+		hctx.EachHeader(func(name, value string) {
+			if strings.EqualFold(name, forwardedFor) {
+				last = value
+			}
+		})
+		if ip := forwardedClient(last); ip != "" {
+			c.hdr[forwardedFor] = []string{ip}
 		}
 	}
 }
+
+const forwardedFor = "X-Forwarded-For"
+
+// forwardedClient returns the client address that a trusted caller wrote, from the value of the last X-Forwarded-For
+// line: its right-most entry. The caller is the peer of the connection and appends the address it saw, so the entries
+// on its left are what the client or hops before it claimed. It is empty when that entry is not an IP address (the peer
+// of the connection is used then). The work is bounded by the length of the entry, not of the header.
+func forwardedClient(value string) string {
+	entry := value
+	if _, after, found := strings.CutLast(value, ","); found {
+		entry = after
+	}
+	entry = strings.TrimSpace(entry)
+	if len(entry) > maxAddrLen {
+		return ""
+	}
+	if ap, err := netip.ParseAddrPort(entry); err == nil {
+		return ap.Addr().String()
+	}
+	if a, err := netip.ParseAddr(strings.Trim(entry, "[]")); err == nil {
+		return a.String()
+	}
+
+	return ""
+}
+
+// maxAddrLen is longer than any textual IP address with a port.
+const maxAddrLen = 64
 
 // addHeader copies one request header into the view, for propagators that are not known up front.
 func (c *call) addHeader(name, value string) {

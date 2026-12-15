@@ -10,6 +10,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/metric"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
@@ -104,7 +105,10 @@ func WithSkipPaths(paths ...string) Option {
 // request starts a new trace, linked to the incoming remote span context (the traceparent of the request) instead of
 // continuing it, so that a client cannot choose the trace id or the sampling decision of the spans of the server, and
 // the client.address attribute is the peer of the connection, not the first address of the X-Forwarded-For header,
-// which any client can write. With it the incoming trace is continued and X-Forwarded-For names the client.
+// which any client can write. With it the incoming trace (with its tracestate and baggage) is continued, and the
+// client is the right-most entry of the last X-Forwarded-For line: the address that the caller, the peer of the
+// connection, appended (the entries on its left are what the client and the hops before it claimed). An entry that is
+// not an IP address leaves the peer as the client.
 func WithTrustedCaller() Option {
 	return func(c *config) { c.trusted = true }
 }
@@ -134,7 +138,11 @@ func (c *config) admit(ctx huma.Context, route string) bool {
 }
 
 func (c *config) otelOptions(handlerForm bool) []otelhttp.Option {
-	opts := []otelhttp.Option{otelhttp.WithPropagators(c.propagator)}
+	propagator := c.propagator
+	if !c.trusted {
+		propagator = untrusted{propagator}
+	}
+	opts := []otelhttp.Option{otelhttp.WithPropagators(propagator)}
 	if c.tracerProvider != nil {
 		opts = append(opts, otelhttp.WithTracerProvider(c.tracerProvider))
 	}
@@ -170,6 +178,16 @@ func (c *config) otelOptions(handlerForm bool) []otelhttp.Option {
 	}
 
 	return opts
+}
+
+// untrusted is a propagator that extracts the trace of the request but not its baggage: the baggage of a client on the
+// public internet would otherwise be in the context of the handler and be sent on by every call it makes. Baggage that
+// the context carried before the request was read (set by the operator) stays.
+type untrusted struct{ propagation.TextMapPropagator }
+
+// Extract implements [propagation.TextMapPropagator].
+func (u untrusted) Extract(ctx context.Context, carrier propagation.TextMapCarrier) context.Context {
+	return baggage.ContextWithBaggage(u.TextMapPropagator.Extract(ctx, carrier), baggage.FromContext(ctx))
 }
 
 // routePart strips the optional "METHOD " prefix of a [http.ServeMux] pattern.

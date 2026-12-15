@@ -400,8 +400,8 @@ func TestWithTrustedCaller(t *testing.T) {
 	}{
 		{name: "default links the trace and names the peer", wantLinks: 1, wantClient: "192.0.2.1"},
 		{
-			name: "trusted caller continues the trace and names the forwarded client",
-			opts: []tracing.Option{tracing.WithTrustedCaller()}, wantParent: true, wantClient: "6.6.6.6",
+			name: "trusted caller continues the trace and names the client the caller saw",
+			opts: []tracing.Option{tracing.WithTrustedCaller()}, wantParent: true, wantClient: "7.7.7.7",
 		},
 	}
 	for _, tt := range tests {

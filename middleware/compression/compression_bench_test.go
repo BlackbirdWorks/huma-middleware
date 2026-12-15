@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -87,4 +88,10 @@ func BenchmarkNegotiate(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkHostileAcceptEncoding is BenchmarkNotAccepted with an Accept-Encoding of 64 KiB and 4000 elements that names
+// no coding it can use: it must cost about what a normal request costs.
+func BenchmarkHostileAcceptEncoding(b *testing.B) {
+	runBench(b, benchHandler(newBenchMW(b)), strings.Repeat("x-coding;q=0.5, ", 4000))
 }

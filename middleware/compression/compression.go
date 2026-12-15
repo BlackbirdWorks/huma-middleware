@@ -58,7 +58,7 @@
 // already. Bodies below [Config.MinSize] (1024 bytes by default) are sent as is:
 // a response with a known Content-Length is decided at once, otherwise up to
 // that many bytes are buffered. Responses are not compressed for HEAD, 204, 304,
-// 206 and 1xx statuses, when Content-Encoding is already set, or when
+// 206 and 1xx statuses, when Content-Range or Content-Encoding is already set, or when
 // Cache-Control says no-transform. Requests can be excluded by path prefix, path
 // pattern, operation or function; [WithOnlyPathPrefixes] inverts the path rule.
 //
@@ -291,7 +291,7 @@ func (c *compressor) acquire(ctx huma.Context) *response {
 // acceptEncoding returns the Accept-Encoding of the request, read when it is needed: most responses that are
 // not compressed never ask. The field lines are one comma-separated list, but Header returns the first.
 func (r *response) acceptEncoding() string {
-	r.accept = r.base.Header("Accept-Encoding")
+	r.accept = boundAccept(r.base.Header("Accept-Encoding"))
 	if r.accept != "" {
 		r.base.EachHeader(r.collectAccept)
 	}
@@ -299,12 +299,35 @@ func (r *response) acceptEncoding() string {
 	return r.accept
 }
 
+// maxAcceptLen bounds the Accept-Encoding that is read: a real one is a few dozen bytes, and the work of a request must
+// not grow with a header a client can make as long as the server takes it.
+const maxAcceptLen = 1024
+
+// boundAccept cuts a list that is longer than [maxAcceptLen] after its last whole item that fits.
+func boundAccept(v string) string {
+	if len(v) <= maxAcceptLen {
+		return v
+	}
+	v = v[:maxAcceptLen]
+	if i := strings.LastIndexByte(v, ','); i >= 0 {
+		return v[:i]
+	}
+
+	return ""
+}
+
 // collectAccept joins the Accept-Encoding field lines after the first one.
 func (r *response) collectAccept(name, value string) {
 	if len(name) == len("Accept-Encoding") && strings.EqualFold(name, "Accept-Encoding") {
 		r.acceptLines++
-		if r.acceptLines > 1 {
-			r.accept += ", " + value
+		// the lines after the first are joined only while the list stays within the bound: joining all of them would copy
+		// the list again for each line, which is quadratic in what a client sends
+		if r.acceptLines > 1 && !r.acceptFull {
+			if len(r.accept)+len(value)+2 > maxAcceptLen {
+				r.acceptFull = true // the lines after this one are not read either: the list is read in order
+			} else {
+				r.accept += ", " + value
+			}
 		}
 	}
 }
@@ -372,6 +395,8 @@ type response struct {
 	streaming       bool
 	allowed         bool
 	hasETag         bool
+	hasRange        bool
+	acceptFull      bool
 	varyListed      bool
 }
 
@@ -428,6 +453,8 @@ func (r *response) track(name, value string, replace bool) {
 	case len("Cache-Control"):
 		if strings.EqualFold(name, "Cache-Control") {
 			r.trackCacheControl(value, replace)
+		} else if strings.EqualFold(name, "Content-Range") {
+			r.hasRange = true
 		}
 	case len("Content-Length"):
 		if strings.EqualFold(name, "Content-Length") {
@@ -526,7 +553,7 @@ func (r *response) Unwrap() huma.Context { return r.base }
 func (r *response) ForgetHeaders() {
 	r.contentLength, r.hasLength = "", false
 	r.etag, r.hasETag = "", false
-	r.cacheControl, r.contentType, r.contentEncoding = "", "", ""
+	r.cacheControl, r.contentType, r.contentEncoding, r.hasRange = "", "", "", false
 	// the Vary the handler listed is gone from the response with the other headers: the answer lists Accept-Encoding again
 	r.varyListed = false
 }
@@ -677,6 +704,8 @@ func (r *response) plan(size int) (Encoding, bool, bool) {
 	case status < http.StatusOK || status == http.StatusNoContent || status == http.StatusPartialContent:
 		return "", false, false
 	case r.contentEncoding != "" && !strings.EqualFold(r.contentEncoding, "identity"):
+		return "", false, false
+	case r.hasRange: // a part of a representation: its bytes are named by the range, not by the coding
 		return "", false, false
 	case !allowed || strings.Contains(strings.ToLower(r.cacheControl), "no-transform"):
 		return "", false, false

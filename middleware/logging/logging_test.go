@@ -183,6 +183,7 @@ func TestNew(t *testing.T) {
 		{name: "stream body hook", run: runStreamBodyHook},
 		{name: "quiet handler", run: runQuietHandler},
 		{name: "request id disabled", run: runRequestIDDisabled},
+		{name: "hostile request id", run: runHostileRequestID},
 		{name: "trace ids", run: runTraceIDs},
 		{name: "adapter unwrap", run: runAdapterUnwrapSeesThroughTheWrapper},
 		{name: "state race", run: runRequestStateIsSafeForConcurrentUse},
@@ -677,4 +678,35 @@ func runRequestIDDisabled(t *testing.T) {
 	after := find(buf.lines(t), "after")
 	require.NotNil(t, after)
 	assert.NotContains(t, after, "request_id")
+}
+
+// runHostileRequestID sends a request ID of 256 bytes with line breaks and escape sequences, and checks that the
+// log keeps one line for the record whatever the handler of the operator is: slog quotes the value.
+func runHostileRequestID(t *testing.T) {
+	t.Helper()
+
+	id := strings.Repeat("a\r\nlevel=INFO msg=forged\x1b[31m", 10)[:256]
+	tests := []struct {
+		build func(w io.Writer) slog.Handler
+		name  string
+	}{
+		{name: "text", build: func(w io.Writer) slog.Handler { return slog.NewTextHandler(w, nil) }},
+		{name: "json", build: func(w io.Writer) slog.Handler { return slog.NewJSONHandler(w, nil) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var out bytes.Buffer
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody)
+			req.Header.Set("X-Request-ID", id)
+			hctx := humatest.NewContext(&huma.Operation{OperationID: "x", Path: "/x"}, req, httptest.NewRecorder())
+			logging.New(logging.WithLogger(slog.New(tt.build(&out))))(hctx, func(c huma.Context) {
+				logging.FromContext(c.Context()).InfoContext(c.Context(), "after")
+			})
+			assert.Equal(t, 1, strings.Count(out.String(), "\n"), "one line: %q", out.String())
+			assert.NotContains(t, out.String(), "\x1b")
+			assert.NotContains(t, out.String(), "\r")
+		})
+	}
 }

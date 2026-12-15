@@ -402,6 +402,9 @@ func TestNew(t *testing.T) {
 		name string
 	}{
 		{name: "headers and bodies", run: runHeadersAndBodies},
+		{name: "hostile accept-encoding", run: runHostileAcceptEncoding},
+		{name: "content-range is not compressed", run: runContentRangeIsNeverCompressed},
+		{name: "writers kept by handlers", run: runWritersKeptByHandlersNeverReachAnotherResponse},
 		{name: "zero config pinned", run: runZeroConfigIsPinned},
 		{name: "invalid options", run: runInvalidConfiguration},
 		{name: "level bounds", run: runValidLevelBounds},
