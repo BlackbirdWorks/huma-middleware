@@ -10,6 +10,7 @@ package commitwriter
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -17,8 +18,9 @@ import (
 	"github.com/blackbirdworks/huma-middleware/internal/startwriter"
 )
 
-// Hook sets and removes the headers of the middleware on the header map of a response. It is called once per response,
-// and must not keep the map.
+// Hook sets and removes the headers of the middleware on the header map of a response. It is called before the headers
+// leave, and again when an operation that was to send them sent nothing (a copy of no bytes, a flush the writer
+// does not support, a failed hijack), so it must give the same result when it runs twice. It must not keep the map.
 type Hook interface {
 	Commit(h http.Header)
 }
@@ -104,7 +106,12 @@ func (w *writer) Flush() { _ = w.FlushError() }
 func (w *writer) FlushError() error {
 	w.commit()
 
-	return http.NewResponseController(w.ResponseWriter).Flush() //nolint:wrapcheck // the writer's own error
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	if errors.Is(err, http.ErrNotSupported) {
+		w.done = false // nothing was sent: the headers are still the handler's to change
+	}
+
+	return err //nolint:wrapcheck // the writer's own error
 }
 
 // Unwrap exposes the underlying writer to [http.ResponseController].
@@ -113,7 +120,12 @@ func (w *writer) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (w *writer) hijack() (net.Conn, *bufio.ReadWriter, error) {
 	w.commit()
 
-	return http.NewResponseController(w.ResponseWriter).Hijack() //nolint:wrapcheck // the writer's own error
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		w.done = false // nothing was sent: the headers are still the handler's to change
+	}
+
+	return conn, rw, err //nolint:wrapcheck // the writer's own error
 }
 
 func (w *writer) readFrom(src io.Reader) (int64, error) {
@@ -122,7 +134,12 @@ func (w *writer) readFrom(src io.Reader) (int64, error) {
 	// Wrap only hands this out when the underlying writer is an io.ReaderFrom.
 	rf, _ := w.ResponseWriter.(io.ReaderFrom)
 
-	return rf.ReadFrom(src) //nolint:wrapcheck // the writer's own error
+	n, err := rf.ReadFrom(src)
+	if n == 0 && err == nil {
+		w.done = false // an empty copy sends nothing on the writer of net/http: the headers are still changeable
+	}
+
+	return n, err //nolint:wrapcheck // the writer's own error
 }
 
 type hijacker struct{ *writer }

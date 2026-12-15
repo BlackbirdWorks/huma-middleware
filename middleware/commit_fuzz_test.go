@@ -114,7 +114,8 @@ func FuzzCommitWriter(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, ops []byte) {
-		enc := hex.EncodeToString(ops)
+		// the hex query must stay far below the header limit of the server
+		enc := hex.EncodeToString(ops[:min(len(ops), 4096)])
 		want := get(t, bare, enc)
 		got := get(t, wrapped, enc)
 

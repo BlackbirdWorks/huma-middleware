@@ -1,9 +1,11 @@
 package commitwriter_test
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -112,6 +114,79 @@ func TestSlot_Wrap(t *testing.T) {
 	t.Run("read from", checkReadFrom)
 
 	t.Run("hijack and read from", checkBoth)
+
+	t.Run("hijack fails", checkHijackFails)
+
+	t.Run("flush not supported", checkFlushNotSupported)
+
+	t.Run("empty copy", checkEmptyCopy)
+}
+
+// noFlushWriter is a response writer that can not flush and does not unwrap.
+type noFlushWriter struct{ rec *httptest.ResponseRecorder }
+
+func (n noFlushWriter) Header() http.Header         { return n.rec.Header() }
+func (n noFlushWriter) Write(b []byte) (int, error) { return n.rec.Write(b) } //nolint:wrapcheck // test double
+func (n noFlushWriter) WriteHeader(c int)           { n.rec.WriteHeader(c) }
+
+// failHijacker is a hijacker that refuses.
+type failHijacker struct{ *httptest.ResponseRecorder }
+
+var errNoHijack = errors.New("no hijack")
+
+func (failHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) { return nil, nil, errNoHijack }
+
+// An operation that sent nothing leaves the headers to the handler: the hook runs again when they are sent.
+func checkHijackFails(t *testing.T) {
+	t.Parallel()
+
+	var (
+		slot commitwriter.Slot
+		h    hook
+	)
+
+	w := slot.Wrap(failHijacker{httptest.NewRecorder()}, &h)
+	hj, ok := w.(http.Hijacker)
+	require.True(t, ok)
+	_, _, err := hj.Hijack()
+	require.ErrorIs(t, err, errNoHijack)
+	assert.Equal(t, 1, h.commits)
+	_, _ = w.Write([]byte("x"))
+	assert.Equal(t, 2, h.commits)
+}
+
+func checkFlushNotSupported(t *testing.T) {
+	t.Parallel()
+
+	var (
+		slot commitwriter.Slot
+		h    hook
+	)
+
+	w := slot.Wrap(noFlushWriter{httptest.NewRecorder()}, &h)
+	require.ErrorIs(t, http.NewResponseController(w).Flush(), http.ErrNotSupported)
+	assert.Equal(t, 1, h.commits)
+	_, _ = w.Write([]byte("x"))
+	assert.Equal(t, 2, h.commits)
+}
+
+func checkEmptyCopy(t *testing.T) {
+	t.Parallel()
+
+	var (
+		slot  commitwriter.Slot
+		h     hook
+		calls int
+	)
+
+	w := slot.Wrap(writers.ReaderFrom{ResponseRecorder: httptest.NewRecorder(), Calls: &calls}, &h)
+	rf, ok := w.(io.ReaderFrom)
+	require.True(t, ok)
+	_, err := rf.ReadFrom(strings.NewReader(""))
+	require.NoError(t, err)
+	assert.Equal(t, 1, h.commits)
+	_, _ = w.Write([]byte("x"))
+	assert.Equal(t, 2, h.commits)
 }
 
 // plainWriter is a body writer that can not flush.
@@ -125,6 +200,10 @@ var errFlush = errors.New("flush failed")
 type flushErrWriter struct{ plainWriter }
 
 func (flushErrWriter) FlushError() error { return errFlush }
+
+type flushNoWriter struct{ plainWriter }
+
+func (flushNoWriter) FlushError() error { return http.ErrNotSupported }
 
 // hctx lets bodyCtx embed the huma context without the field shadowing its Context method.
 type hctx = huma.Context
@@ -228,14 +307,17 @@ func TestCtxSlot_Wrap(t *testing.T) {
 			require.ErrorIs(t, tt.use(c), tt.wantErr)
 			assert.Equal(t, tt.wantCommits, h.commits)
 
+			want := max(tt.wantCommits, 1)
 			slot.Finish()
-			assert.Equal(t, 1, h.commits)
+			assert.Equal(t, want, h.commits)
 			slot.Finish()
-			assert.Equal(t, 1, h.commits)
+			assert.Equal(t, want, h.commits)
 		})
 	}
 
 	t.Run("filter drops", checkFilter)
+
+	t.Run("flush reports not supported", checkCtxFlushNotSupported)
 }
 
 // flusher is the FlushError of a body writer.
@@ -309,6 +391,31 @@ func checkBoth(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, calls)
 	assert.Equal(t, 1, h.commits)
+}
+
+// A flush that sent nothing leaves the headers to the rest of the chain: the hook runs again when they are sent.
+func checkCtxFlushNotSupported(t *testing.T) {
+	t.Parallel()
+
+	var (
+		slot commitwriter.CtxSlot
+		h    hook
+	)
+
+	rec := httptest.NewRecorder()
+	base := bodyCtx{
+		hctx: newCtx(
+			&huma.Operation{OperationID: "x", Path: "/"},
+			httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", http.NoBody),
+			rec,
+		),
+		body: flushNoWriter{plainWriter{io.Discard}},
+	}
+	c := slot.Wrap(base, &h)
+	require.ErrorIs(t, flusher(t, c.BodyWriter()).FlushError(), http.ErrNotSupported)
+	assert.Equal(t, 1, h.commits)
+	_, _ = c.BodyWriter().Write([]byte("x"))
+	assert.Equal(t, 2, h.commits)
 }
 
 func checkFilter(t *testing.T) {

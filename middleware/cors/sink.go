@@ -95,7 +95,13 @@ func (r *httpRequest) Commit(h http.Header) {
 		}
 	}
 
-	r.sink = httpSink{h: h, buf: r.buf[:]}
+	// The memory of the request is used up once: a second commit (the first sent nothing) takes what is left of it, and
+	// then allocates, so that a value written by the first is never overwritten.
+	if r.sink.h == nil {
+		r.sink.buf = r.buf[:]
+	}
+
+	r.sink.h = h
 
 	commit(r.p, &r.sink, r.value, false)
 }

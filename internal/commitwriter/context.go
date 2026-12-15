@@ -2,6 +2,7 @@ package commitwriter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -110,7 +111,12 @@ func (b body) FlushError() error {
 	case interface{ FlushError() error }:
 		b.c.commit()
 
-		return w.FlushError() //nolint:wrapcheck // the writer's own error
+		err := w.FlushError()
+		if errors.Is(err, http.ErrNotSupported) {
+			b.c.st.done = false // nothing was sent: the headers are still the handler's to change
+		}
+
+		return err //nolint:wrapcheck // the writer's own error
 	case http.Flusher:
 		b.c.commit()
 		w.Flush()

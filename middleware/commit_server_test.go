@@ -151,8 +151,8 @@ func commitRows(file, big string) []commitRow {
 			name: "controller deadlines and duplex", wantStatus: 200, wantBody: "ab",
 			serve: func(w http.ResponseWriter, _ *http.Request) {
 				c := rc(w)
-				_ = c.SetWriteDeadline(time.Now().Add(time.Minute))
-				_ = c.SetReadDeadline(time.Now().Add(time.Minute))
+				_ = c.SetWriteDeadline(time.Time{})
+				_ = c.SetReadDeadline(time.Time{})
 				_ = c.EnableFullDuplex()
 				_ = c.Flush()
 				_, _ = io.WriteString(w, "ab")
@@ -191,6 +191,13 @@ func commitRows(file, big string) []commitRow {
 	}
 }
 
+// lateOwn is what a handler does after an operation that sent nothing: it takes the names of the middlewares.
+func lateOwn(w http.ResponseWriter) {
+	w.Header().Set(headerACAO, "*")
+	w.Header().Del(headerXCTO)
+	_, _ = io.WriteString(w, "x")
+}
+
 func moreCommitRows(big, file string) []commitRow {
 	rc := http.NewResponseController
 	text := func(s string) func(http.ResponseWriter, *http.Request) {
@@ -198,6 +205,26 @@ func moreCommitRows(big, file string) []commitRow {
 	}
 
 	return []commitRow{
+		{
+			name: "empty copy then own names", wantStatus: 200, wantBody: "x",
+			serve: func(w http.ResponseWriter, _ *http.Request) {
+				if rf, ok := w.(io.ReaderFrom); ok {
+					_, _ = rf.ReadFrom(strings.NewReader(""))
+				}
+
+				lateOwn(w)
+			},
+		},
+		{
+			name: "failed hijack then own names", wantStatus: 200, wantBody: "x",
+			serve: func(w http.ResponseWriter, r *http.Request) {
+				if r.ProtoMajor == 2 {
+					_, _, _ = http.NewResponseController(w).Hijack()
+				}
+
+				lateOwn(w)
+			},
+		},
 		{
 			name:       "handler owns the names",
 			wantStatus: 200,
