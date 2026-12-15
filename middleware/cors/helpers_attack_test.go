@@ -1,6 +1,7 @@
 package cors_test
 
 import (
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -10,35 +11,38 @@ import (
 	"github.com/blackbirdworks/huma-middleware/middleware/cors"
 )
 
+// hostile is an origin with the short name of its row.
+type hostile struct{ name, origin string }
+
 // hostileOrigins are origins that are not the allowed `https://app.example.com` and must get no grant.
-func hostileOrigins() []string {
-	return []string{
-		"https://app.example.com.evil.net",
-		"https://evilapp.example.com",
-		"https://app.example.com:443",
-		"https://app.example.com:8443",
-		"http://app.example.com",
-		"https://APP.EXAMPLE.COM",
-		"https://app.example.com/",
-		"https://app.example.com/path",
-		"https://app.example.com?x",
-		"https://app.example.com#x",
-		"https://app.example.com@evil.net",
-		"https://evil.net#https://app.example.com",
-		"https://app.example.com%60.evil.net",
-		"https://xn--pple-43d.example.com",
-		"https://аpp.example.com",
-		"https://app.example.com.",
-		"https://app.example.com\x00",
-		"https://app.example.com\t",
-		" https://app.example.com",
-		"https://app.example.com ",
-		"null",
-		"NULL",
-		"https://app.example.com, https://evil.net",
-		"https://app.example.com,https://evil.net",
-		"https://" + strings.Repeat("a", 64*1024) + ".example.com",
-		strings.Repeat("https://app.example.com", 3000),
+func hostileOrigins() []hostile {
+	return []hostile{
+		{name: "evil suffix", origin: "https://app.example.com.evil.net"},
+		{name: "evil prefix", origin: "https://evilapp.example.com"},
+		{name: "port 443", origin: "https://app.example.com:443"},
+		{name: "port 8443", origin: "https://app.example.com:8443"},
+		{name: "other scheme", origin: "http://app.example.com"},
+		{name: "upper case", origin: "https://APP.EXAMPLE.COM"},
+		{name: "trailing slash", origin: "https://app.example.com/"},
+		{name: "path", origin: "https://app.example.com/path"},
+		{name: "query", origin: "https://app.example.com?x"},
+		{name: "fragment", origin: "https://app.example.com#x"},
+		{name: "userinfo", origin: "https://app.example.com@evil.net"},
+		{name: "fragment trick", origin: "https://evil.net#https://app.example.com"},
+		{name: "escape", origin: "https://app.example.com%60.evil.net"},
+		{name: "punycode", origin: "https://xn--pple-43d.example.com"},
+		{name: "cyrillic a", origin: "https://аpp.example.com"},
+		{name: "trailing dot", origin: "https://app.example.com."},
+		{name: "nul suffix", origin: "https://app.example.com\x00"},
+		{name: "tab suffix", origin: "https://app.example.com\t"},
+		{name: "leading space", origin: " https://app.example.com"},
+		{name: "trailing space", origin: "https://app.example.com "},
+		{name: "null", origin: "null"},
+		{name: "upper null", origin: "NULL"},
+		{name: "comma list with space", origin: "https://app.example.com, https://evil.net"},
+		{name: "comma list", origin: "https://app.example.com,https://evil.net"},
+		{name: "64 kib host", origin: "https://" + strings.Repeat("a", 64*1024) + ".example.com"},
+		{name: "repeated origin", origin: strings.Repeat("https://app.example.com", 3000)},
 	}
 }
 
@@ -56,11 +60,11 @@ func attackRows() []row {
 
 	for _, o := range hostileOrigins() {
 		rows = append(rows, row{
-			name:   "hostile origin " + o[:min(len(o), 40)],
+			name:   "hostile " + o.name,
 			opts:   opts(),
 			method: get,
 			req: map[string]string{
-				hOriginIn: o,
+				hOriginIn: o.origin,
 			},
 			status:  200,
 			reached: true,
@@ -68,7 +72,14 @@ func attackRows() []row {
 		})
 	}
 
-	return slices.Concat(rows, multiOriginRows(), handlerHeaderRows(), preflightRows())
+	return slices.Concat(
+		rows,
+		multiOriginRows(),
+		handlerHeaderRows(),
+		preflightRows(),
+		ownershipRows(),
+		requestHeaderRows(),
+	)
 }
 
 func multiOriginRows() []row {
@@ -252,6 +263,95 @@ func preflightRows() []row {
 			name: "preflight duplicate names in other case", opts: opts(cors.WithHeaders("X-A")), method: options,
 			req: preflight(map[string]string{hReqH: "X-A, x-a,X-a"}), status: 204,
 			want: preflightOK(map[string][]string{hHeaders: {headerA}}),
+		},
+	}
+}
+
+// outer is what a middleware further out may have set on the response before the CORS middleware ran.
+func outer() http.Header {
+	return http.Header{
+		hOrigin:                       {"*"},
+		hCreds:                        {trueText},
+		hMethods:                      {"GET, DELETE"},
+		hHeaders:                      {"*"},
+		hExpose:                       {"Set-Cookie"},
+		hMaxAge:                       {"999999"},
+		"access-control-allow-origin": {evil},
+	}
+}
+
+// ownershipRows are preflights over headers that a middleware further out set: the answer is the policy's alone.
+func ownershipRows() []row {
+	empty := func(names ...string) map[string][]string {
+		want := map[string][]string{}
+		for _, n := range names {
+			want[n] = []string{""}
+		}
+
+		return want
+	}
+
+	return []row{
+		{
+			name: "preflight over outer headers", opts: opts(), method: options, req: preflight(nil),
+			before: outer(), status: 204, want: preflightOK(nil),
+		},
+		{
+			name: "refused preflight over outer headers", opts: opts(), method: options,
+			req: preflight(map[string]string{hOriginIn: evil}), before: outer(), status: 403, want: deniedWant(),
+		},
+		{
+			name: "preflight over outer headers, credentials", opts: opts(cors.WithCredentials()), method: options,
+			req: preflight(nil), before: outer(), status: 204,
+			want: preflightOK(map[string][]string{hCreds: {trueText}}),
+		},
+		{
+			name: "preflight over outer headers, hidden map", opts: opts(), method: options, req: preflight(nil),
+			before: outer(), status: 204, hidden: true,
+			hiddenWant: preflightOK(map[string][]string{hCreds: {""}, hExpose: {""}, hHeaders: {""}}),
+		},
+		{
+			name: "refused preflight over outer headers, hidden map", opts: opts(), method: options,
+			req: preflight(map[string]string{hOriginIn: evil}), before: outer(), status: 403, hidden: true,
+			hiddenWant: slicesMerge(deniedWant(), empty(hOrigin, hCreds, hMethods, hHeaders, hExpose, hMaxAge)),
+		},
+	}
+}
+
+func slicesMerge(a, b map[string][]string) map[string][]string {
+	out := map[string][]string{}
+	maps.Copy(out, a)
+	maps.Copy(out, b)
+
+	return out
+}
+
+// requestHeaderRows are preflights with the Access-Control-Request-Headers sent as several lines: refused, in every
+// form of the policy, because which line a proxy or a cache looked at is not known.
+func requestHeaderRows() []row {
+	return []row{
+		{
+			name: "request headers on two lines, any header", opts: opts(cors.WithAnyHeader()), method: options,
+			req: preflight(map[string]string{hReqH: "x-a"}), moreReq: []string{"x-b"}, status: 403, want: deniedWant(),
+		},
+		{
+			name: "request headers on two lines, a list", opts: opts(cors.WithHeaders(typeName, headerA)),
+			method: options, req: preflight(map[string]string{hReqH: typeName}), moreReq: []string{headerA},
+			status: 403, want: deniedWant(),
+		},
+		{
+			name: "request headers on two lines, second empty", opts: opts(cors.WithAnyHeader()), method: options,
+			req: preflight(map[string]string{hReqH: "x-a"}), moreReq: []string{""}, status: 403, want: deniedWant(),
+		},
+		{
+			name: "request headers on one line, any header", opts: opts(cors.WithAnyHeader()), method: options,
+			req: preflight(map[string]string{hReqH: twoNames}), status: 204,
+			want: preflightOK(map[string][]string{hHeaders: {twoNames}}),
+		},
+		{
+			name: "request headers on one line, a list", opts: opts(cors.WithHeaders(typeName, headerA)),
+			method: options, req: preflight(map[string]string{hReqH: "content-type, X-A"}), status: 204,
+			want: preflightOK(map[string][]string{hHeaders: {typeName + ", " + headerA}}),
 		},
 	}
 }

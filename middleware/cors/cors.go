@@ -40,7 +40,13 @@
 //     the huma form drops the write) and can not turn the grant of another origin into a looser one. Every value is a
 //     slice of its own for each response: nothing a handler writes into a header can reach another request.
 //   - A request with more than one Origin header line is never allowed (a preflight of it is refused): which of the
-//     lines a proxy or a cache looked at is not known. An empty first Origin counts as no Origin.
+//     lines a proxy or a cache looked at is not known. An empty first Origin counts as no Origin. A preflight with
+//     more than one Access-Control-Request-Headers line is refused for the same reason (a browser sends one line; the
+//     lines are not joined, so that nothing is checked or reflected that a proxy may have read otherwise).
+//   - The answer to a preflight is the policy's alone: every Access-Control-* header that a middleware further out set
+//     before this one ran is removed (the [net/http] form, and the huma form when the contexts give access to the
+//     header map: the adapters of huma do), also on a refusal. A huma context that hides its header map can not have a
+//     header removed: each is then overwritten with an empty value, which a browser reads as no grant.
 //   - A request without an Origin header costs the Vary of the response (with a configured grant: the answer then
 //     depends on whether the request has an Origin, so a cache must be told). With [WithAnyOrigin] and no credentials
 //     the answer is `*` for everybody and Vary: Origin is not needed, but it is sent all the same: harmless.
@@ -191,6 +197,8 @@ type sink interface {
 	set(name, value string)
 	// vary adds the token to Vary, unless Vary already has it.
 	vary(token string)
+	// own removes the CORS headers that a middleware further out set before this one ran.
+	own()
 }
 
 // request is what the core needs of a request that has an Origin header.
@@ -200,11 +208,15 @@ type request struct {
 	reqHeaders string
 	// single is false when the request has more than one Origin header: it is never allowed.
 	single bool
+	// multiHeaders is true when the request has more than one Access-Control-Request-Headers line: a preflight of it is
+	// refused.
+	multiHeaders bool
 }
 
 // preflight answers a preflight request (OPTIONS with a request method): the Vary of the answer, and for an allowed
 // one the grant. The handler never sees it.
 func preflight[S sink](p *policy, s S, r request) bool {
+	s.own()
 	s.vary(headerOrigin)
 	s.vary(headerReqMethod)
 	s.vary(headerReqHeaders)
@@ -219,7 +231,7 @@ func preflight[S sink](p *policy, s S, r request) bool {
 	}
 
 	reflected, ok := p.checkHeaders(r.reqHeaders)
-	if !ok {
+	if !ok || r.multiHeaders {
 		return false
 	}
 
@@ -281,6 +293,13 @@ func (p *policy) originValue(r request) (string, bool) {
 	return value, ok
 }
 
+// ownedNames are the CORS response headers that this middleware writes.
+func ownedNames() [6]string {
+	return [...]string{
+		headerAllowOrigin, headerAllowCreds, headerAllowMethods, headerAllowHeaders, headerExpose, headerMaxAge,
+	}
+}
+
 // owned reports whether the name is a CORS response header (any Access-Control-* name, in any case): the middleware
 // owns them and the handler can not set them.
 func owned(name string) bool {
@@ -339,7 +358,7 @@ func (p *policy) checkHeaders(list string) (string, bool) {
 // New returns the huma middleware. It returns the error of an invalid option or of a combination that is not safe
 // ([ErrOrigin], [ErrToken], [ErrMaxAge], [ErrCredentials], [ErrConflict]). The Origin and the request headers are the
 // first values of the request headers, as ctx.Header gives them; a request with more than one Origin header is never
-// allowed.
+// allowed, and a preflight with more than one Access-Control-Request-Headers header is refused.
 func New(opts ...Option) (Middleware, error) {
 	p, err := newPolicy(opts)
 	if err != nil {
@@ -355,7 +374,8 @@ func New(opts ...Option) (Middleware, error) {
 
 		r := request{origin: ctx.Header(headerOrigin)}
 		if r.origin != "" {
-			r.single = originLines(ctx) == 1
+			origins, reqHeaders := headerLines(ctx)
+			r.single, r.multiHeaders = origins == 1, reqHeaders > 1
 			if ctx.Method() == http.MethodOptions {
 				r.reqMethod = ctx.Header(headerReqMethod)
 			}
@@ -399,22 +419,26 @@ func httpRequestOf(hr *http.Request) request {
 	if r.origin != "" && hr.Method == http.MethodOptions {
 		r.reqMethod = hr.Header.Get(headerReqMethod)
 		r.reqHeaders = hr.Header.Get(headerReqHeaders)
+		r.multiHeaders = len(hr.Header[headerReqHeaders]) > 1
 	}
 
 	return r
 }
 
-// originLines is the number of Origin headers of the request.
-func originLines(ctx huma.Context) int {
-	n := 0
+// headerLines is the number of Origin lines and of Access-Control-Request-Headers lines of the request.
+func headerLines(ctx huma.Context) (int, int) {
+	origins, reqHeaders := 0, 0
 
 	ctx.EachHeader(func(name, _ string) {
-		if strings.EqualFold(name, headerOrigin) {
-			n++
+		switch {
+		case strings.EqualFold(name, headerOrigin):
+			origins++
+		case strings.EqualFold(name, headerReqHeaders):
+			reqHeaders++
 		}
 	})
 
-	return n
+	return origins, reqHeaders
 }
 
 // Handler returns the [net/http] middleware, with the same options and errors as [New]. Around the router it answers

@@ -19,22 +19,38 @@ func validHeaderValue(v string) bool {
 	return !strings.ContainsAny(v, "\r\n\x00")
 }
 
+// fuzzInput is what FuzzCORS varies: the method, the Origin, the preflight headers, and a second Origin line (sent
+// only when second is true: an empty extra is a second, empty line).
+type fuzzInput struct {
+	method, origin, reqMethod, reqHeaders, extra string
+	second                                       bool
+}
+
 // FuzzCORS checks, for any request headers and four fixed configurations, that the response never carries an
 // Access-Control-Allow-Origin that is not exactly an allowed origin or `*`, never `*` with credentials, never a header
-// value with a line break, that a preflight never reaches the handler and that any other request reaches it once.
+// value with a line break, that a preflight never reaches the handler and that any other request reaches it once. The
+// seeds include requests that are granted (an allowed origin, a preflight with allowed headers, credentials), so that
+// the fuzzer starts from the grant branches and does not mostly explore refusals.
 func FuzzCORS(f *testing.F) {
-	for _, s := range [][5]string{
-		{http.MethodGet, app, "", "", ""},
-		{http.MethodOptions, app, "POST", typeName, ""},
-		{http.MethodOptions, nullText, http.MethodGet, "", ""},
-		{http.MethodOptions, evil, putText, "x-a\r\nX-B: c", ""}, {"POST", "https://APP.example.com", "", "", "x"},
-		{http.MethodOptions, "http://localhost:3000", deleteText, strings.Repeat("a,", 100), ""},
+	for _, s := range []fuzzInput{
+		{method: http.MethodGet, origin: app},
+		{method: http.MethodGet, origin: other, reqHeaders: "x"},
+		{method: http.MethodOptions, origin: app, reqMethod: postText, reqHeaders: typeName},
+		{method: http.MethodOptions, origin: app, reqMethod: putText, reqHeaders: "Content-Type, X-A"},
+		{method: http.MethodOptions, origin: app, reqMethod: deleteText},
+		{method: http.MethodOptions, origin: local, reqMethod: http.MethodGet, reqHeaders: typeName},
+		{method: http.MethodOptions, origin: nullText, reqMethod: http.MethodGet},
+		{method: http.MethodOptions, origin: app, reqMethod: postText, reqHeaders: twoNames, extra: app, second: true},
+		{method: http.MethodOptions, origin: evil, reqMethod: putText, reqHeaders: "x-a\r\nX-B: c"},
+		{method: "POST", origin: "https://APP.example.com", extra: "x", second: true},
+		{method: http.MethodOptions, origin: local, reqMethod: deleteText,
+			reqHeaders: strings.Repeat("a,", 100)},
 	} {
-		f.Add(s[0], s[1], s[2], s[3], s[4])
+		f.Add(s.method, s.origin, s.reqMethod, s.reqHeaders, s.extra, s.second)
 	}
 
 	configs := [][]cors.Option{
-		{cors.WithOrigins(app, nullText, "http://localhost:3000"), cors.WithHeaders(typeName)},
+		{cors.WithOrigins(app, nullText, local), cors.WithHeaders(typeName)},
 		{
 			cors.WithOrigins(app),
 			cors.WithCredentials(),
@@ -60,51 +76,50 @@ func FuzzCORS(f *testing.F) {
 		humas[i] = m
 	}
 
-	f.Fuzz(func(t *testing.T, method, origin, reqMethod, reqHeaders, extra string) {
+	f.Fuzz(func(t *testing.T, method, origin, reqMethod, reqHeaders, extra string, second bool) {
+		in := fuzzInput{method, origin, reqMethod, reqHeaders, extra, second}
+
 		for i, handler := range handlers {
-			checkFuzzed(t, handler, i == len(configs)-1, method, origin, reqMethod, reqHeaders, extra)
-			checkAgree(t, handler, humas[i], method, origin, reqMethod, reqHeaders, extra)
+			checkFuzzed(t, handler, i == len(configs)-1, in)
+			checkAgree(t, handler, humas[i], in)
 		}
 	})
 }
 
-// fuzzRequest is the request of the fuzz inputs: the Origin twice (the second one empty text is a second line too).
-func fuzzRequest(t *testing.T, method, origin, reqMethod, reqHeaders, extra string) *http.Request {
+// request is the request of the fuzz inputs.
+func (in fuzzInput) request(t *testing.T) *http.Request {
 	t.Helper()
 
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody)
-	req.Method = method
+	req.Method = in.method
 
-	for name, value := range map[string]string{hOriginIn: origin, hReqM: reqMethod, hReqH: reqHeaders} {
+	for name, value := range map[string]string{hOriginIn: in.origin, hReqM: in.reqMethod, hReqH: in.reqHeaders} {
 		if value != "" {
 			req.Header.Set(name, value)
 		}
 	}
 
-	req.Header.Add(hOriginIn, extra)
+	if in.second {
+		req.Header.Add(hOriginIn, in.extra)
+	}
 
 	return req
 }
 
 // checkAgree sends the request through both forms and checks that they answer the same: the status, the CORS headers
 // and whether the handler was reached.
-func checkAgree(
-	t *testing.T,
-	handler func(http.Handler) http.Handler,
-	mw cors.Middleware,
-	method, origin, reqMethod, reqHeaders, extra string,
-) {
+func checkAgree(t *testing.T, handler func(http.Handler) http.Handler, mw cors.Middleware, in fuzzInput) {
 	t.Helper()
 
 	plainReached, humaReached := false, false
 	plain := httptest.NewRecorder()
 	handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { plainReached = true })).
-		ServeHTTP(plain, fuzzRequest(t, method, origin, reqMethod, reqHeaders, extra))
+		ServeHTTP(plain, in.request(t))
 
 	viaHuma := httptest.NewRecorder()
 	mw(humatest.NewContext(
 		&huma.Operation{OperationID: "x", Path: "/x"},
-		fuzzRequest(t, method, origin, reqMethod, reqHeaders, extra),
+		in.request(t),
 		viaHuma,
 	), func(huma.Context) { humaReached = true })
 
@@ -116,43 +131,27 @@ func checkAgree(
 
 // fuzzAllowed are the values that Access-Control-Allow-Origin may take in FuzzCORS.
 func fuzzAllowed() map[string]bool {
-	return map[string]bool{app: true, nullText: true, "http://localhost:3000": true, "*": true}
+	return map[string]bool{app: true, nullText: true, local: true, "*": true}
 }
 
 // checkFuzzed sends one request through a handler and checks the properties of FuzzCORS. grantsNothing is the
 // handler of the empty configuration.
-func checkFuzzed(
-	t *testing.T,
-	handler func(http.Handler) http.Handler,
-	grantsNothing bool,
-	method, origin, reqMethod, reqHeaders, extra string,
-) {
+func checkFuzzed(t *testing.T, handler func(http.Handler) http.Handler, grantsNothing bool, in fuzzInput) {
 	t.Helper()
-
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody)
-	req.Method = method
-
-	for name, value := range map[string]string{hOriginIn: origin, hReqM: reqMethod, hReqH: reqHeaders} {
-		if value != "" {
-			req.Header.Set(name, value)
-		}
-	}
-
-	req.Header.Add(hOriginIn, extra)
 
 	calls := 0
 	rec := httptest.NewRecorder()
-	handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls++ })).ServeHTTP(rec, req)
+	handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls++ })).ServeHTTP(rec, in.request(t))
 
-	first := origin
-	if first == "" {
-		first = extra
+	first := in.origin
+	if first == "" && in.second {
+		first = in.extra
 	}
 
-	if !grantsNothing && first != "" && method == http.MethodOptions && reqMethod != "" {
+	if !grantsNothing && first != "" && in.method == http.MethodOptions && in.reqMethod != "" {
 		assert.Zero(t, calls, "a preflight never reaches the handler")
 	} else {
-		assert.Equal(t, 1, calls, "any other request reaches the handler once")
+		assert.Equal(t, 1, calls, "any other request reaches it once")
 	}
 
 	got := rec.Header().Get(hOrigin)
@@ -183,6 +182,7 @@ func checkFuzzed(
 func FuzzConfig(f *testing.F) {
 	for _, s := range []string{
 		app, nullText, "*", "https://a.com\r\nX: y", "HTTP://[::1]:80", "https://é.com", "a b", http.MethodGet, "x-token", "",
+		strings.Repeat("a", cors.MaxRequestHeadersLen+1), // a valid name longer than a preflight may list
 	} {
 		f.Add(s)
 	}
@@ -202,6 +202,18 @@ type configArm struct {
 	status  int
 }
 
+// fuzzFixed is the short header name that the headers arm of FuzzConfig configures next to the fuzzed one.
+const fuzzFixed = "x-fixed"
+
+// allowedList is the Access-Control-Allow-Headers of the policy that allows the fuzzed name and fuzzFixed.
+func allowedList(text string) string {
+	if lower := strings.ToLower(text); lower != fuzzFixed {
+		return lower + ", " + fuzzFixed
+	}
+
+	return fuzzFixed
+}
+
 func configArms(text string) []configArm {
 	return []configArm{
 		{opt: cors.WithOrigins(text), headers: map[string]string{hOriginIn: text}},
@@ -211,9 +223,12 @@ func configArms(text string) []configArm {
 			status:  http.StatusNoContent, want: map[string]string{hMethods: text},
 		},
 		{
-			opt:     cors.WithHeaders(text),
-			headers: preflight(map[string]string{hReqH: text}),
-			status:  http.StatusNoContent, want: map[string]string{hHeaders: strings.ToLower(text)},
+			// the fuzzed name sits next to a short one that the request asks for: a name longer than the list a
+			// preflight may carry is a valid configuration, and the preflight that asks for it is refused (a bound
+			// of its own, pinned by the rows of the package)
+			opt:     cors.WithHeaders(text, fuzzFixed),
+			headers: preflight(map[string]string{hReqH: fuzzFixed}),
+			status:  http.StatusNoContent, want: map[string]string{hHeaders: allowedList(text)},
 		},
 		{
 			opt:     cors.WithExposeHeaders(text),

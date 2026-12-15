@@ -86,6 +86,47 @@ func (c *Context) AppendHeader(name, value string) {
 	}
 }
 
+// Unwrap is the context behind this one: a middleware further out (the recovery) finds the header map of the response
+// through it, and so can take back what a handler set.
+func (c *Context) Unwrap() huma.Context { return c.hctx }
+
+// ForgetHeaders is called when the response headers are reset (the recovery of a panic): it tells the hook that what it
+// noted of the headers the chain wrote is void, when the hook keeps such a note.
+func (c *Context) ForgetHeaders() {
+	if f, ok := c.st.hook.(interface{ Forget() }); ok {
+		f.Forget()
+	}
+}
+
+// maxDepth bounds the walk through the wrapped contexts, so that a context that wraps itself cannot hang a request.
+const maxDepth = 256
+
+// ResponseHeader is the live header map of the response behind a huma context, found without an adapter import: the
+// contexts that wrap another one offer Unwrap, and the context of an adapter hands out its [http.ResponseWriter] as
+// the body writer. nil when the chain ends in a context that hides the writer.
+func ResponseHeader(ctx huma.Context) http.Header {
+	for range maxDepth {
+		u, ok := ctx.(interface{ Unwrap() huma.Context })
+		if !ok {
+			break
+		}
+
+		next := u.Unwrap()
+		if next == nil {
+			break
+		}
+
+		ctx = next
+	}
+
+	hw, ok := ctx.BodyWriter().(interface{ Header() http.Header })
+	if !ok {
+		return nil
+	}
+
+	return hw.Header()
+}
+
 // WithContext keeps the wrapper for the contexts derived from this one.
 func (c *Context) WithContext(ctx context.Context) huma.Context {
 	return &Context{hctx: huma.WithContext(c.hctx, ctx), st: c.st}

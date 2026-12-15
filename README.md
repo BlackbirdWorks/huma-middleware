@@ -726,7 +726,10 @@ CORS for a server on the public internet, after the Fetch standard. With no opti
 
 - `cors.WithOrigins(...)`: the origins that may read the answers, exact matches (`scheme://host[:port]`; the scheme and
   host are lower cased and a default port is dropped). The request `Origin` must equal an entry byte for byte, and what is
-  written back is the configured text, never the request's. There are no patterns and no suffix matches.
+  written back is the configured text, never the request's. There are no patterns and no suffix matches. An origin
+  is accepted only in the form a browser sends for itself, so that it can match: `https://127.0.0.1.`, `http://127.1`,
+  `https://0x7f.0.0.1` and `https://[::ffff:1.2.3.4]` are `ErrOrigin` (write `https://[::ffff:102:304]` for the last one);
+  a DNS name keeps its trailing dot (`https://example.com.` is another origin than `https://example.com`).
 - `cors.WithAnyOrigin()`: `Access-Control-Allow-Origin: *`, for a public API with no credentials.
 - `cors.WithCredentials()`: allows cookies. It needs a list of origins: with `*`, with the origin `null` or with
   `WithAnyHeader`, `New` and `Handler` return an error (`*` never becomes a reflection of the origin).
@@ -735,7 +738,9 @@ CORS for a server on the public internet, after the Fetch standard. With no opti
 
 A preflight (`OPTIONS` with `Access-Control-Request-Method` and an `Origin`) is always answered by the middleware and never
 reaches the handler: 204 with the grant when the origin, method and headers are allowed, else 403 with no CORS header. At
-most 64 requested header names and 4096 bytes are read; more is refused, not cut. `Vary: Origin` is added to every
+most 64 requested header names and 4096 bytes are read; more is refused, not cut, and so is a preflight with more than one
+`Access-Control-Request-Headers` line. Every `Access-Control-*` header that an outer middleware set before the preflight
+is removed, so the answer is the policy's alone. `Vary: Origin` is added to every
 response (also when the origin is refused), and the preflight adds `Access-Control-Request-Method` and
 `Access-Control-Request-Headers`. Private Network Access is never granted. Names and origins are validated at
 construction (a CR, LF or any byte outside a header token is an error).

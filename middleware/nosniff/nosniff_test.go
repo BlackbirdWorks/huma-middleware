@@ -116,12 +116,59 @@ func request(method string) *http.Request {
 	return httptest.NewRequestWithContext(context.Background(), method, "/", http.NoBody)
 }
 
+// testCase is one case of a table: a row of the shared rows, or a case with a check of its own.
+type testCase struct {
+	run  func(t *testing.T)
+	name string
+}
+
+// recovered is the check of a handler that panics, with the recovery inside or outside the middleware.
+func recovered(build func(h http.Handler) http.Handler) func(t *testing.T) {
+	return func(t *testing.T) {
+		t.Helper()
+
+		rec := httptest.NewRecorder()
+		build(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") })).
+			ServeHTTP(rec, request(""))
+
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Equal(t, []string{value}, rec.Result().Header.Values(field))
+	}
+}
+
+func checkCapabilities(t *testing.T) {
+	t.Helper()
+
+	var calls int
+
+	both := writers.Both{Hijacker: &writers.Hijacker{ResponseRecorder: httptest.NewRecorder()}, Calls: &calls}
+	nosniff.Handler()(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		h, ok := w.(http.Hijacker)
+		assert.True(t, ok, "hijacker kept")
+
+		rf, ok := w.(io.ReaderFrom)
+		assert.True(t, ok, "ReaderFrom kept")
+
+		_, err := rf.ReadFrom(strings.NewReader("abc"))
+		assert.NoError(t, err)
+
+		_, _, err = h.Hijack()
+		assert.NoError(t, err)
+	})).ServeHTTP(both, request(""))
+
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, []string{value}, both.Header().Values(field))
+}
+
 func TestHandler(t *testing.T) {
 	t.Parallel()
 
-	for _, tt := range rows() {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+	all := rows()
+	tests := make([]testCase, 0, len(all)+3)
+
+	for _, tt := range all {
+		tests = append(tests, testCase{name: tt.name, run: func(t *testing.T) {
+			t.Helper()
 
 			rec := httptest.NewRecorder()
 			nosniff.Handler()(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { tt.plain(w) })).
@@ -129,67 +176,76 @@ func TestHandler(t *testing.T) {
 
 			assert.Equal(t, tt.status, rec.Code)
 			assert.Equal(t, tt.want, rec.Result().Header.Values(field))
-		})
+		}})
 	}
 
 	// the panic of a handler, recovered inside the middleware and outside it
-	guards := []struct {
-		build func(h http.Handler) http.Handler
-		name  string
-	}{
-		{
-			name:  "recovery inside",
-			build: func(h http.Handler) http.Handler { return nosniff.Handler()(recovery.Handler()(h)) },
+	tests = append(tests,
+		testCase{
+			name: "recovery inside",
+			run: recovered(func(h http.Handler) http.Handler {
+				return nosniff.Handler()(recovery.Handler()(h))
+			}),
 		},
-		{
-			name:  "recovery outside",
-			build: func(h http.Handler) http.Handler { return recovery.Handler()(nosniff.Handler()(h)) },
+		testCase{
+			name: "recovery outside",
+			run: recovered(func(h http.Handler) http.Handler {
+				return recovery.Handler()(nosniff.Handler()(h))
+			}),
 		},
-	}
-	for _, tt := range guards {
+		testCase{name: "capabilities", run: checkCapabilities},
+	)
+
+	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			rec := httptest.NewRecorder()
-			tt.build(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") })).
-				ServeHTTP(rec, request(""))
-
-			assert.Equal(t, http.StatusInternalServerError, rec.Code)
-			assert.Equal(t, []string{value}, rec.Result().Header.Values(field))
+			tt.run(t)
 		})
 	}
+}
 
-	t.Run("capabilities", func(t *testing.T) {
-		t.Parallel()
+func checkDerived(t *testing.T) {
+	t.Helper()
 
-		var calls int
+	rec := httptest.NewRecorder()
+	ctx := humatest.NewContext(&huma.Operation{OperationID: "x", Path: "/"}, request(""), rec)
 
-		both := writers.Both{Hijacker: &writers.Hijacker{ResponseRecorder: httptest.NewRecorder()}, Calls: &calls}
-		nosniff.Handler()(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			h, ok := w.(http.Hijacker)
-			assert.True(t, ok, "hijacker kept")
-
-			rf, ok := w.(io.ReaderFrom)
-			assert.True(t, ok, "ReaderFrom kept")
-
-			_, err := rf.ReadFrom(strings.NewReader("abc"))
-			assert.NoError(t, err)
-
-			_, _, err = h.Hijack()
-			assert.NoError(t, err)
-		})).ServeHTTP(both, request(""))
-
-		assert.Equal(t, 1, calls)
-		assert.Equal(t, []string{value}, both.Header().Values(field))
+	nosniff.New()(ctx, func(c huma.Context) {
+		d := huma.WithContext(c, context.Background())
+		d.SetHeader(field, "sniff")
+		d.SetStatus(http.StatusOK)
 	})
+
+	assert.Equal(t, []string{value}, rec.Result().Header.Values(field))
+}
+
+func checkFlushWithoutFlusher(t *testing.T) {
+	t.Helper()
+
+	rec := httptest.NewRecorder()
+	ctx := humatest.NewContext(&huma.Operation{OperationID: "x", Path: "/"}, request(""), rec)
+
+	nosniff.New()(ctx, func(c huma.Context) {
+		type flusher interface{ FlushError() error }
+
+		f, ok := c.BodyWriter().(flusher)
+		require.True(t, ok)
+		assert.NoError(t, f.FlushError())
+	})
+
+	assert.Equal(t, []string{value}, rec.Result().Header.Values(field))
 }
 
 func TestNew(t *testing.T) {
 	t.Parallel()
 
-	for _, tt := range rows() {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+	all := rows()
+	tests := make([]testCase, 0, len(all)+3)
+
+	for _, tt := range all {
+		tests = append(tests, testCase{name: tt.name, run: func(t *testing.T) {
+			t.Helper()
 
 			rec := httptest.NewRecorder()
 			ctx := humatest.NewContext(&huma.Operation{OperationID: "x", Path: "/"}, request(tt.method), rec)
@@ -198,38 +254,19 @@ func TestNew(t *testing.T) {
 
 			assert.Equal(t, tt.status, rec.Code)
 			assert.Equal(t, tt.want, rec.Result().Header.Values(field))
-		})
+		}})
 	}
 
-	t.Run("derived context keeps it", func(t *testing.T) {
-		t.Parallel()
+	tests = append(tests,
+		testCase{name: "derived context keeps it", run: checkDerived},
+		testCase{name: "flush without a flusher", run: checkFlushWithoutFlusher},
+	)
 
-		rec := httptest.NewRecorder()
-		ctx := humatest.NewContext(&huma.Operation{OperationID: "x", Path: "/"}, request(""), rec)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-		nosniff.New()(ctx, func(c huma.Context) {
-			d := huma.WithContext(c, context.Background())
-			d.SetHeader(field, "sniff")
-			d.SetStatus(http.StatusOK)
+			tt.run(t)
 		})
-
-		assert.Equal(t, []string{value}, rec.Result().Header.Values(field))
-	})
-
-	t.Run("flush without a flusher", func(t *testing.T) {
-		t.Parallel()
-
-		rec := httptest.NewRecorder()
-		ctx := humatest.NewContext(&huma.Operation{OperationID: "x", Path: "/"}, request(""), rec)
-
-		nosniff.New()(ctx, func(c huma.Context) {
-			type flusher interface{ FlushError() error }
-
-			f, ok := c.BodyWriter().(flusher)
-			require.True(t, ok)
-			assert.NoError(t, f.FlushError())
-		})
-
-		assert.Equal(t, []string{value}, rec.Result().Header.Values(field))
-	})
+	}
 }

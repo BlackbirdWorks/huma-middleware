@@ -58,6 +58,12 @@ func TestWithOrigins(t *testing.T) {
 		"http://2130706433",
 		"http://1.2.3",
 		"http://1.0x7F",
+		"https://127.0.0.1.",
+		"http://127.1.:8080",
+		"http://127.0.0.1.:8080",
+		"https://[2001:db8:0:0:1:0:0:1]",
+		"https://[::FFFF:7F00:1]x",
+		"https://example..",
 		"*",
 		"https://example.com:0",
 		"https://example.com:65536",
@@ -79,7 +85,7 @@ func TestWithOrigins(t *testing.T) {
 		{name: "one origin", opts: []cors.Option{cors.WithOrigins(app)}},
 		{
 			name: "several calls",
-			opts: []cors.Option{cors.WithOrigins(app), cors.WithOrigins("http://localhost:3000", "null")},
+			opts: []cors.Option{cors.WithOrigins(app), cors.WithOrigins(local, "null")},
 		},
 		{
 			name: "other case and default port",
@@ -93,6 +99,20 @@ func TestWithOrigins(t *testing.T) {
 			},
 		},
 		{name: "empty list", opts: []cors.Option{cors.WithOrigins()}},
+		{
+			name: "browser serialization of an address",
+			opts: []cors.Option{
+				cors.WithOrigins(
+					"https://[::1]",
+					"https://[::ffff:102:304]",
+					"https://[::FFFF:7F00:1]",
+					"https://[2001:db8::1:0:0:1]",
+					"https://[1:0:0:2::3]",
+					"https://[::]",
+				),
+			},
+		},
+		{name: "trailing dot of a name", opts: []cors.Option{cors.WithOrigins("https://example.com.")}},
 	}...)
 
 	for _, origin := range bad {

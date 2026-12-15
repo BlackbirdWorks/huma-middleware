@@ -1,7 +1,9 @@
 package cors_test
 
 import (
+	"io"
 	"iter"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -15,6 +17,14 @@ import (
 	"github.com/blackbirdworks/huma-middleware/middleware/cors"
 )
 
+// hiddenCtx is a huma context whose body writer has no header map, as an adapter that hides it.
+type hiddenCtx struct{ hctx }
+
+// hctx lets hiddenCtx embed the huma context without the field shadowing its Context method.
+type hctx = huma.Context
+
+func (c hiddenCtx) BodyWriter() io.Writer { return struct{ io.Writer }{c.hctx.BodyWriter()} }
+
 func TestNew(t *testing.T) {
 	t.Parallel()
 
@@ -26,11 +36,17 @@ func TestNew(t *testing.T) {
 			require.NoError(t, err)
 
 			rec := httptest.NewRecorder()
+			maps.Copy(rec.Header(), tt.before)
+
 			ctx := humatest.NewContext(
 				&huma.Operation{OperationID: "x", Path: "/x"},
 				tt.request(),
 				rec,
 			)
+			if tt.hidden {
+				ctx = hiddenCtx{ctx}
+				tt.want = tt.hiddenWant
+			}
 			reached := false
 
 			mw(ctx, func(c huma.Context) {

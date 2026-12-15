@@ -18,6 +18,9 @@ import (
 const (
 	app        = "https://app.example.com"
 	evil       = "https://evil.example"
+	other      = "https://other.example"
+	local      = "http://localhost:3000"
+	twoNames   = "x-a,x-b"
 	hOriginIn  = "Origin"
 	nullText   = "null"
 	trueText   = "true"
@@ -82,17 +85,24 @@ type row struct {
 	// plain and huma are what the handler does in each form (nil: it answers 200).
 	plain func(w http.ResponseWriter)
 	huma  func(c huma.Context)
-	// more are further Origin header lines of the request.
+	// more are further Origin header lines of the request, moreReq further Access-Control-Request-Headers lines.
 	more    []string
-	vary    []string
-	req     map[string]string
-	want    map[string][]string
-	name    string
-	body    string
-	method  string
-	opts    []cors.Option
-	status  int
-	reached bool
+	moreReq []string
+	// before are the response headers that a middleware further out set before this one ran.
+	before http.Header
+	// hiddenWant is what a huma context that hides its header map must answer (nil: the same as want); such a row is
+	// for the huma form only.
+	hiddenWant map[string][]string
+	vary       []string
+	req        map[string]string
+	want       map[string][]string
+	name       string
+	body       string
+	method     string
+	opts       []cors.Option
+	status     int
+	reached    bool
+	hidden     bool
 }
 
 func newRequest(method string, headers map[string]string) *http.Request {
@@ -109,6 +119,10 @@ func (r row) request() *http.Request {
 	req := newRequest(r.method, r.req)
 	for _, o := range r.more {
 		req.Header.Add(hOriginIn, o)
+	}
+
+	for _, o := range r.moreReq {
+		req.Header.Add(hReqH, o)
 	}
 
 	return req
@@ -262,7 +276,7 @@ func rows2() []row {
 		},
 		{
 			name:   "other port",
-			opts:   []cors.Option{cors.WithOrigins("http://localhost:3000")},
+			opts:   []cors.Option{cors.WithOrigins(local)},
 			method: get,
 			req: map[string]string{
 				hOriginIn: "http://localhost:3001",

@@ -1,6 +1,7 @@
 package cors_test
 
 import (
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -33,56 +34,89 @@ func varyRows() []row {
 	}
 }
 
+// check sends the row through the net/http form and checks the answer.
+func (tt row) checkHandler(t *testing.T) {
+	t.Helper()
+
+	mw, err := cors.Handler(tt.opts...)
+	require.NoError(t, err)
+
+	reached := false
+	rec := httptest.NewRecorder()
+	maps.Copy(rec.Header(), tt.before)
+
+	if tt.vary != nil {
+		rec.Header()[hVary] = tt.vary
+	}
+
+	mw(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reached = true
+
+		if tt.plain != nil {
+			tt.plain(w)
+
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(rec, tt.request())
+
+	assert.Equal(t, tt.status, rec.Code)
+	assert.Equal(t, tt.want, relevantNormalized(rec.Header()))
+	assert.Equal(t, tt.reached, reached)
+	assert.Equal(t, tt.body, rec.Body.String())
+}
+
 func TestHandler(t *testing.T) {
 	t.Parallel()
 
-	rows := sharedRows()
-	// rows of the net/http form only: the Vary that other middleware wrote, as net/http carries it
-	rows = append(rows, varyRows()...)
+	type testCase struct {
+		run  func(t *testing.T)
+		name string
+	}
+
+	// the rows of the net/http form only (the Vary that other middleware wrote, as net/http carries it) come after the
+	// shared rows, then the cases that need a sequence of requests or a check of their own
+	rows := append(sharedRows(), varyRows()...)
+	tests := make([]testCase, 0, len(rows)+4)
 
 	for _, tt := range rows {
+		if tt.hidden {
+			continue // a huma context that hides its header map: the huma form only
+		}
+
+		tests = append(tests, testCase{name: tt.name, run: tt.checkHandler})
+	}
+
+	tests = append(
+		tests,
+		testCase{name: "credentials with any origin", run: checkCredentialsConflict},
+		testCase{
+			name: "a handler writing into a header slice does not reach the next request",
+			run:  checkNoContamination,
+		},
+		testCase{name: "one middleware, many goroutines", run: checkConcurrent},
+		testCase{name: "options star", run: checkOptionsStar},
+	)
+
+	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			mw, err := cors.Handler(tt.opts...)
-			require.NoError(t, err)
-
-			reached := false
-			rec := httptest.NewRecorder()
-
-			if tt.vary != nil {
-				rec.Header()[hVary] = tt.vary
-			}
-
-			mw(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				reached = true
-
-				if tt.plain != nil {
-					tt.plain(w)
-
-					return
-				}
-
-				w.WriteHeader(http.StatusOK)
-			})).ServeHTTP(rec, tt.request())
-
-			assert.Equal(t, tt.status, rec.Code)
-			assert.Equal(t, tt.want, relevantNormalized(rec.Header()))
-			assert.Equal(t, tt.reached, reached)
-			assert.Equal(t, tt.body, rec.Body.String())
+			tt.run(t)
 		})
 	}
+}
+
+func checkCredentialsConflict(t *testing.T) {
+	t.Helper()
 
 	_, err := cors.Handler(cors.WithAnyOrigin(), cors.WithCredentials())
 	require.ErrorIs(t, err, cors.ErrCredentials)
-
-	t.Run("a handler writing into a header slice does not reach the next request", checkNoContamination)
-	t.Run("one middleware, many goroutines", checkConcurrent)
-	t.Run("options star", checkOptionsStar)
 }
 
 func checkNoContamination(t *testing.T) {
-	t.Parallel()
+	t.Helper()
 
 	mw, err := cors.Handler(cors.WithOrigins(app), cors.WithCredentials(), cors.WithExposeHeaders("ETag"))
 	require.NoError(t, err)
@@ -111,9 +145,9 @@ func checkNoContamination(t *testing.T) {
 }
 
 func checkConcurrent(t *testing.T) {
-	t.Parallel()
+	t.Helper()
 
-	mw, err := cors.Handler(cors.WithOrigins(app, "https://other.example"))
+	mw, err := cors.Handler(cors.WithOrigins(app, other))
 	require.NoError(t, err)
 
 	h := mw(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -121,7 +155,7 @@ func checkConcurrent(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	origins := []string{app, "https://other.example", evil, ""}
+	origins := []string{app, other, evil, ""}
 
 	var wg sync.WaitGroup
 
@@ -138,7 +172,7 @@ func checkConcurrent(t *testing.T) {
 			h.ServeHTTP(rec, newRequest(get, req))
 
 			want := []string(nil)
-			if origin == app || origin == "https://other.example" {
+			if origin == app || origin == other {
 				want = []string{origin}
 			}
 
@@ -151,7 +185,7 @@ func checkConcurrent(t *testing.T) {
 }
 
 func checkOptionsStar(t *testing.T) {
-	t.Parallel()
+	t.Helper()
 
 	mw, err := cors.Handler(cors.WithOrigins(app))
 	require.NoError(t, err)

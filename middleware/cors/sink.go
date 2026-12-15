@@ -35,6 +35,16 @@ func (s *httpSink) one(value string) []string {
 
 func (s *httpSink) set(name, value string) { s.h[name] = s.one(value) }
 
+// own removes every CORS header the response has (in any case of the name): what an outer middleware set is not the
+// answer of this policy.
+func (s *httpSink) own() {
+	for name := range s.h {
+		if owned(name) {
+			delete(s.h, name)
+		}
+	}
+}
+
 // vary adds the token to Vary unless it is there. The list is copied before the token is appended.
 func (s *httpSink) vary(token string) {
 	current := s.h[headerVary]
@@ -89,11 +99,7 @@ type httpRequest struct {
 
 // Commit removes every CORS header that the handler set (any case) and writes the headers of the middleware.
 func (r *httpRequest) Commit(h http.Header) {
-	for name := range h {
-		if owned(name) {
-			delete(h, name)
-		}
-	}
+	(&httpSink{h: h}).own()
 
 	// The memory of the request is used up once: a second commit (the first sent nothing) takes what is left of it, and
 	// then allocates, so that a value written by the first is never overwritten.
@@ -113,6 +119,22 @@ type humaSink struct{ ctx huma.Context }
 func (s humaSink) set(name, value string) { s.ctx.SetHeader(name, value) }
 
 func (s humaSink) vary(token string) { s.ctx.AppendHeader(headerVary, token) }
+
+// own takes back the CORS headers that a middleware further out set before this one ran. When the header map of the
+// response is reachable through the contexts they are deleted. When an adapter hides it, huma.Context cannot remove a
+// header, so each one is overwritten with an empty value (a browser takes an empty Access-Control-Allow-Origin as no
+// grant, and an empty Access-Control-Allow-Credentials as not `true`); the grant of the policy is written after it.
+func (s humaSink) own() {
+	if h := commitwriter.ResponseHeader(s.ctx); h != nil {
+		(&httpSink{h: h}).own()
+
+		return
+	}
+
+	for _, name := range ownedNames() {
+		s.ctx.SetHeader(name, "")
+	}
+}
 
 // humaRequest is the state of one request of the huma form: the hook that writes the headers just before the response
 // is sent, and that drops what the rest of the chain writes to a CORS header.
@@ -135,6 +157,9 @@ func (r *humaRequest) Filter(name, value string, replace bool) bool {
 
 	return true
 }
+
+// Forget is called when the response headers were reset (a recovered panic): what the chain wrote to Vary is gone.
+func (r *humaRequest) Forget() { r.varied = false }
 
 // CommitCtx writes the headers of the middleware.
 func (r *humaRequest) CommitCtx(ctx huma.Context) {

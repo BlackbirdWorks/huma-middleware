@@ -35,7 +35,7 @@ func TestAllocs(t *testing.T) { //nolint:paralleltest // AllocsPerRun panics in 
 		"allowed":   newRequest(get, map[string]string{hOriginIn: app}),
 		"refused":   newRequest(get, map[string]string{hOriginIn: evil}),
 		"preflight": newRequest(options, preflight(map[string]string{hReqH: typeName})),
-		"hostile":   newRequest(get, map[string]string{hOriginIn: hostileOrigins()[len(hostileOrigins())-2]}),
+		"hostile":   newRequest(get, map[string]string{hOriginIn: hostileOrigins()[len(hostileOrigins())-2].origin}),
 	}
 
 	nop := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})

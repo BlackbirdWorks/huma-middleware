@@ -1,6 +1,7 @@
 package cors
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -30,11 +31,16 @@ const (
 	defaultPortHTTP  = 80
 	defaultPortHTTPS = 443
 	maxPort          = 65535
+	ipv6Groups       = 8
 )
 
 var (
 	// ErrOrigin is the error of [WithOrigins] for an origin that is not `scheme://host[:port]` with the scheme http
-	// or https (or the exact text null), for a wildcard in it, or for a byte that can not be in a header.
+	// or https (or the exact text null), for a wildcard in it, or for a byte that can not be in a header. An origin
+	// is accepted only when it is what a browser sends for itself: an IPv4 address in four decimal parts without a
+	// trailing dot, an IPv6 address in the browser's compressed lower case form (the IPv4-mapped one as
+	// [::ffff:102:304], never with a dotted tail) are refused in any other spelling, because a browser would never
+	// send it. A DNS name keeps its trailing dot: `https://example.com.` is another origin than `https://example.com`.
 	ErrOrigin = errors.New("cors: invalid origin")
 	// ErrToken is the error of [WithMethods], [WithHeaders] and [WithExposeHeaders] for a name that is not an HTTP
 	// token (CR, LF and every other byte that can not be in a header name are refused), for the wildcard `*`, and
@@ -239,18 +245,78 @@ func canonicalOrigin(origin string) (string, error) {
 	return u.Scheme + "://" + host, nil
 }
 
-// canonicalHost reports whether an IP address host is written as a browser serializes it (an IPv6 address compressed
-// with no IPv4 tail, an IPv4 address in four decimal parts): a browser sends that form, so any other spelling of the
-// same address would be configured but never match. A name that is not an address is as it is.
+// canonicalHost reports whether an IP address host is written as a browser serializes it (WHATWG URL host serializer:
+// an IPv4 address in four decimal parts, an IPv6 address in lower case, with the longest run of zero groups compressed
+// and never with an IPv4 tail, an IPv4-mapped one included: [::ffff:102:304]). A browser sends that form, so any other
+// spelling of the same address would be configured but never match. A name that is not an address is as it is: a
+// trailing dot stays part of a DNS name (a browser keeps it, and `example.com.` is another origin than `example.com`),
+// but an address with a trailing dot is read by a browser as the address without it, so it is refused.
 func canonicalHost(host string) bool {
 	if addr, err := netip.ParseAddr(host); err == nil {
-		return !addr.Is4In6() && addr.String() == host
+		if addr.Is4() {
+			return addr.String() == host
+		}
+
+		return serializeIPv6(addr) == host
 	}
 
-	// a last label that is a number is an IPv4 address in a short or other base spelling for a browser
-	last := host[strings.LastIndexByte(host, '.')+1:]
+	// a last label that is a number is an IPv4 address in a short or other base spelling for a browser, also when it
+	// is followed by one dot
+	name := strings.TrimSuffix(host, ".")
+	last := name[strings.LastIndexByte(name, '.')+1:]
 
-	return last == "" || !numeric(last)
+	return !numeric(last)
+}
+
+// serializeIPv6 is the text that a browser writes for an IPv6 address: groups of lower case hexadecimal with no leading
+// zero, and the first longest run of two or more zero groups replaced by "::".
+func serializeIPv6(addr netip.Addr) string {
+	b := addr.As16()
+
+	var groups [ipv6Groups]uint16
+	for i := range groups {
+		groups[i] = binary.BigEndian.Uint16(b[2*i:])
+	}
+
+	start, size := -1, 1
+	for i := 0; i < len(groups); {
+		if groups[i] != 0 {
+			i++
+
+			continue
+		}
+
+		j := i
+		for j < len(groups) && groups[j] == 0 {
+			j++
+		}
+
+		if j-i > size {
+			start, size = i, j-i
+		}
+
+		i = j
+	}
+
+	var out strings.Builder
+
+	for i := 0; i < len(groups); i++ {
+		if i == start {
+			out.WriteString("::")
+
+			i += size - 1
+
+			continue
+		}
+
+		if i > 0 && i != start+size {
+			out.WriteByte(':')
+		}
+
+		out.WriteString(strconv.FormatUint(uint64(groups[i]), 16))
+	}
+
+	return out.String()
 }
 
 // numeric reports whether the label is decimal digits or a 0x hexadecimal number.

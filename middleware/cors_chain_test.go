@@ -83,6 +83,25 @@ func corsStack(t *testing.T, mk func() (http.Handler, huma.API), form string) ht
 		return &corsDoc{}, nil
 	})
 	huma.Get(api, "/boom", func(context.Context, *struct{}) (*corsDoc, error) { panic("boom") })
+	huma.Register(api, huma.Operation{
+		OperationID: "boom-headers", Method: http.MethodGet, Path: pathBoomHeaders,
+		Middlewares: huma.Middlewares{func(ctx huma.Context, _ func(huma.Context)) {
+			// what a handler may have set before it panicked: none of it belongs to the 500
+			for name, value := range map[string]string{
+				"Content-Disposition": "attachment; filename=secret.txt",
+				"Set-Cookie":          "session=abc",
+				"Content-Encoding":    "gzip",
+				"Content-Length":      "999",
+				"ETag":                `"v9"`,
+				"Cache-Control":       "public, max-age=999",
+				"Vary":                "Origin",
+			} {
+				ctx.SetHeader(name, value)
+			}
+
+			panic("boom")
+		}},
+	}, func(context.Context, *struct{}) (*corsDoc, error) { return &corsDoc{}, nil })
 	huma.Get(api, "/limited", func(context.Context, *struct{}) (*corsDoc, error) {
 		return nil, huma.Error429TooManyRequests("slow down")
 	})
@@ -118,15 +137,20 @@ type corsRow struct {
 	method     string
 	target     string
 	wantOrigin string
+	// cache is the Cache-Control the answer must carry (empty: not checked).
+	cache string
+	// absent are response headers that the answer must not carry.
+	absent     []string
 	wantStatus int
 	httpOnly   bool
 }
 
 const (
-	pathOK        = "/ok"
-	formHuma      = "huma"
-	formHumaInner = "huma-inner"
-	headerOrig    = "Origin"
+	pathOK          = "/ok"
+	pathBoomHeaders = "/boom-headers"
+	formHuma        = "huma"
+	formHumaInner   = "huma-inner"
+	headerOrig      = "Origin"
 )
 
 func corsRows() []corsRow {
@@ -142,6 +166,11 @@ func corsRows() []corsRow {
 			wantOrigin: corsApp,
 		},
 		{name: "recovered panic", target: pathBoom, headers: from, wantStatus: 500, wantOrigin: corsApp},
+		{
+			name: "recovered panic after headers", target: pathBoomHeaders, headers: from, wantStatus: 500,
+			wantOrigin: corsApp, cache: "no-store",
+			absent: []string{"Content-Disposition", "Set-Cookie", "Content-Encoding", "Content-Length", "ETag"},
+		},
 		{name: "unauthorized", target: "/secret", headers: from, wantStatus: 401, wantOrigin: corsApp},
 		{name: "too many requests", target: "/limited", headers: from, wantStatus: 429, wantOrigin: corsApp},
 		{
@@ -197,6 +226,14 @@ func (tt corsRow) run(t *testing.T, mk func() (http.Handler, huma.API), form str
 	assert.Equal(t, tt.wantStatus, rec.Code)
 	assert.Equal(t, tt.wantOrigin, rec.Header().Get("Access-Control-Allow-Origin"))
 	assert.Contains(t, strings.Join(rec.Header().Values("Vary"), ", "), headerOrig)
+
+	for _, name := range tt.absent {
+		assert.Empty(t, rec.Header().Values(name), name)
+	}
+
+	if tt.cache != "" {
+		assert.Equal(t, tt.cache, rec.Header().Get("Cache-Control"))
+	}
 
 	if tt.wantStatus != http.StatusNotModified && tt.method == "" {
 		assert.Equal(t, nosniffText, rec.Header().Get("X-Content-Type-Options"))
