@@ -3,6 +3,7 @@ package middleware_test
 import (
 	"compress/gzip"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -211,6 +212,25 @@ func TestAuditSharedState(t *testing.T) {
 	}
 }
 
+// readAnswer reads the body of an answer, decoding gzip, and returns what the reader reports (a bad checksum too).
+func readAnswer(res *http.Response) ([]byte, error) {
+	rd := io.Reader(res.Body)
+	if res.Header.Get("Content-Encoding") == gzipName {
+		zr, err := gzip.NewReader(res.Body)
+		if err != nil {
+			return nil, fmt.Errorf("gzip header: %w", err)
+		}
+		rd = zr
+	}
+
+	body, err := io.ReadAll(rd)
+	if err != nil {
+		return nil, fmt.Errorf("body: %w", err)
+	}
+
+	return body, nil
+}
+
 // hammer sends 1000 requests with the unique ids to h, 32 at a time, and asserts that each answer is its own and clean.
 func hammer(t *testing.T, h http.Handler, accept string) {
 	t.Helper()
@@ -247,17 +267,12 @@ func hammer(t *testing.T, h http.Handler, accept string) {
 				return
 			}
 			defer func() { _ = res.Body.Close() }()
-			rd := io.Reader(res.Body)
-			if res.Header.Get("Content-Encoding") == gzipName {
-				zr, zerr := gzip.NewReader(res.Body)
-				if zerr != nil {
-					bad.Add(1)
+			body, rerr := readAnswer(res)
+			if rerr != nil {
+				bad.Add(1)
 
-					return
-				}
-				rd = zr
+				return
 			}
-			body, _ := io.ReadAll(rd)
 			ok := string(body) == strings.Repeat(id+";", 200) &&
 				res.Header.Get("X-Dirty") == "" &&
 				res.Header.Get("X-Content-Type-Options") == "nosniff" &&

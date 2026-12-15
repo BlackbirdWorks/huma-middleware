@@ -133,6 +133,11 @@ func TestWrap(t *testing.T) {
 		runHTTP2HijackIsRefusedAndTheResponseHasNotStarted(t)
 	})
 
+	t.Run("panic midway counts as started", func(t *testing.T) {
+		t.Parallel()
+		runPanicMidwayCountsAsStarted(t)
+	})
+
 	t.Run("no read from", func(t *testing.T) {
 		t.Parallel()
 		w, _ := startwriter.Wrap(httptest.NewRecorder())

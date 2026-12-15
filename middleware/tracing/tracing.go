@@ -55,7 +55,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -295,7 +294,7 @@ func Handler(next http.Handler, opts ...Option) http.Handler {
 	}
 
 	inner := otelhttp.NewHandler(
-		recordingHandler(next, cfg.nameFormatter, cfg.trusted),
+		recordingHandler(next, cfg.nameFormatter),
 		operationName,
 		cfg.otelOptions(true)...)
 
@@ -305,6 +304,19 @@ func Handler(next http.Handler, opts ...Option) http.Handler {
 		// wrappers around it (and net/http, for the upload files) see them.
 		h := &routeHolder{}
 		r2 := r.WithContext(context.WithValue(r.Context(), routeKey{}, h))
+		if len(r.Header[forwardedFor]) > 0 {
+			// otelhttp reads the client from the first entry, before the sampler runs: it is given a request whose header
+			// holds the entry that can be believed (none: the peer), and recordingHandler gives the application the
+			// original header
+			h.header = r.Header
+			r2.Header = r.Header.Clone()
+			r2.Header.Del(forwardedFor)
+			if cfg.trusted {
+				if client := forwardedClient(lastValue(r.Header[forwardedFor])); client != "" {
+					r2.Header.Set(forwardedFor, client)
+				}
+			}
+		}
 		defer func() {
 			if r2.MultipartForm != nil {
 				r.MultipartForm = r2.MultipartForm
@@ -322,6 +334,8 @@ type routeKey struct{}
 // routeHolder carries the routing pattern out of the request copy of otelhttp.
 type routeHolder struct {
 	pattern string
+	// header is the header of the request as the client sent it, when the one of the request that otelhttp got differs.
+	header http.Header
 	// slot is the storage of the writer that notes whether the response started, held here so that it costs no
 	// allocation of its own when the logging middleware is not outside this one.
 	slot startwriter.Slot
@@ -352,23 +366,13 @@ func nameSpan(span trace.Span, r *http.Request, formatter func(method, route str
 }
 
 // recordingHandler records a panic of next on the active span and raises it again.
-func recordingHandler(next http.Handler, formatter func(method, route string) string, trusted bool) http.Handler {
+func recordingHandler(next http.Handler, formatter func(method, route string) string) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		// Only Handler builds this handler, and it always puts the holder in the context.
 		h, _ := r.Context().Value(routeKey{}).(*routeHolder)
 		w, slot := reqlog.WrapStartIn(r.Context(), rw, &h.slot)
-		// otelhttp takes the client from the first entry of X-Forwarded-For, which any client can write.
-		if span := trace.SpanFromContext(r.Context()); span.IsRecording() {
-			client := ""
-			if trusted {
-				client = forwardedClient(lastValue(r.Header[forwardedFor]))
-			}
-			if host, _, err := net.SplitHostPort(r.RemoteAddr); client == "" && err == nil {
-				client = host
-			}
-			if client != "" {
-				span.SetAttributes(attribute.String("client.address", client))
-			}
+		if h.header != nil {
+			r.Header = h.header
 		}
 		// The mux sets r.Pattern on this request while routing, after the span started: put the
 		// route on the span too (otelhttp only uses it for the span name and the metrics).
@@ -438,7 +442,6 @@ func (c *call) fill(hctx huma.Context, next func(huma.Context), route string, ke
 	}
 	if keys == nil {
 		hctx.EachHeader(c.each)
-		delete(c.hdr, forwardedFor) // any client can write it: it is set below, from the one entry that can be believed
 	} else {
 		for i, k := range keys {
 			if val := hctx.Header(k); val != "" {
@@ -447,6 +450,9 @@ func (c *call) fill(hctx huma.Context, next func(huma.Context), route string, ke
 			}
 		}
 	}
+	// any client can write it, and a propagator can name it in its fields: it is set below, from the one entry that can
+	// be believed, or not at all
+	delete(c.hdr, forwardedFor)
 	if trusted {
 		var last string
 		hctx.EachHeader(func(name, value string) {

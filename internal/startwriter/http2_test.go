@@ -1,9 +1,12 @@
 package startwriter_test
 
 import (
+	"bufio"
 	"context"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -52,3 +55,32 @@ func runHTTP2HijackIsRefusedAndTheResponseHasNotStarted(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode, "the 500 reaches the client")
 	assert.Equal(t, "hijack refused\n", string(body))
 }
+
+// runPanicMidwayCountsAsStarted checks that a flush or a hijack that panics midway counts as started: the writer may
+// have sent the headers or taken the connection.
+func runPanicMidwayCountsAsStarted(t *testing.T) {
+	t.Helper()
+
+	tests := []struct {
+		use  func(w http.ResponseWriter)
+		name string
+	}{
+		{name: "flush", use: func(w http.ResponseWriter) { _ = http.NewResponseController(w).Flush() }},
+		{name: "hijack", use: func(w http.ResponseWriter) { _, _, _ = http.NewResponseController(w).Hijack() }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			w, started := startwriter.Wrap(panicking{ResponseRecorder: httptest.NewRecorder()})
+			assert.Panics(t, func() { tt.use(w) })
+			assert.True(t, started())
+		})
+	}
+}
+
+// panicking is a writer that panics when it is flushed or hijacked.
+type panicking struct{ *httptest.ResponseRecorder }
+
+func (panicking) FlushError() error { panic("flush") }
+
+func (panicking) Hijack() (net.Conn, *bufio.ReadWriter, error) { panic("hijack") }

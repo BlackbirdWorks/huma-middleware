@@ -190,6 +190,7 @@ func TestNew(t *testing.T) {
 		{name: "trust of the incoming trace", run: runTrustOfTheIncomingTrace},
 		{name: "client cannot force sampling", run: runClientCannotForceSampling},
 		{name: "client address from forwarded for", run: runClientAddressFromForwardedFor},
+		{name: "sampler sees the connection", run: runSamplerSeesTheClientAddressOfTheConnection},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

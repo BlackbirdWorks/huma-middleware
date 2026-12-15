@@ -90,11 +90,13 @@ func (w *writer) Flush() { _ = w.FlushError() }
 // FlushError flushes the response, noting that it started, and returns what the
 // underlying writer reports, for [http.ResponseController].
 func (w *writer) FlushError() error {
+	// A flush the writer does not support sends nothing: the response has not started. Anything else (a flush that
+	// went out, a failure, a panic of the writer midway) may have sent the headers.
+	unsupported := false
+	defer func() { w.wrote = w.wrote || !unsupported }()
+
 	err := http.NewResponseController(w.ResponseWriter).Flush()
-	// A flush the writer does not support sends nothing: the response has not started.
-	if !errors.Is(err, http.ErrNotSupported) {
-		w.wrote = true
-	}
+	unsupported = errors.Is(err, http.ErrNotSupported)
 
 	return err //nolint:wrapcheck // the writer's own error
 }
@@ -104,10 +106,14 @@ func (w *writer) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // hijack hands the connection over, noting that the response started.
 func (w *writer) hijack() (net.Conn, *bufio.ReadWriter, error) {
+	// A hijack that failed (HTTP/2 has none) sent nothing: the response has not started. A panic of the writer midway
+	// may have taken the connection.
+	failed := false
+	defer func() { w.wrote = w.wrote || !failed }()
+
 	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
-	// A hijack that failed (HTTP/2 has none) sent nothing: the response has not started.
+	failed = err != nil
 	if err == nil {
-		w.wrote = true
 		w.conn = conn
 	}
 

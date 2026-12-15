@@ -398,9 +398,9 @@ func TestWithTrustedCaller(t *testing.T) {
 		wantLinks  int
 		wantParent bool
 	}{
-		{name: "default links the trace and names the peer", wantLinks: 1, wantClient: "192.0.2.1"},
+		{name: "untrusted", wantLinks: 1, wantClient: "192.0.2.1"},
 		{
-			name: "trusted caller continues the trace and names the client the caller saw",
+			name: "trusted",
 			opts: []tracing.Option{tracing.WithTrustedCaller()}, wantParent: true, wantClient: "7.7.7.7",
 		},
 	}
