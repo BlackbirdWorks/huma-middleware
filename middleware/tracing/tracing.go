@@ -304,7 +304,7 @@ func Handler(next http.Handler, opts ...Option) http.Handler {
 		// wrappers around it (and net/http, for the upload files) see them.
 		h := &routeHolder{}
 		r2 := r.WithContext(context.WithValue(r.Context(), routeKey{}, h))
-		if len(r.Header[forwardedFor]) > 0 {
+		if lines := r.Header[forwardedFor]; len(lines) > 0 {
 			// otelhttp reads the client from the first entry, before the sampler runs: it is given a request whose header
 			// holds the entry that can be believed (none: the peer), and recordingHandler gives the application the
 			// original header
@@ -312,7 +312,7 @@ func Handler(next http.Handler, opts ...Option) http.Handler {
 			r2.Header = r.Header.Clone()
 			r2.Header.Del(forwardedFor)
 			if cfg.trusted {
-				if client := forwardedClient(lastValue(r.Header[forwardedFor])); client != "" {
+				if client := forwardedClient(lines[len(lines)-1]); client != "" {
 					r2.Header.Set(forwardedFor, client)
 				}
 			}
@@ -394,14 +394,6 @@ func recordingHandler(next http.Handler, formatter func(method, route string) st
 		}()
 		next.ServeHTTP(w, r)
 	})
-}
-
-func lastValue(v []string) string {
-	if len(v) == 0 {
-		return ""
-	}
-
-	return v[len(v)-1]
 }
 
 func routeOf(ctx huma.Context) string {
