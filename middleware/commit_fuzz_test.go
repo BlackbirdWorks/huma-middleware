@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -94,14 +95,14 @@ func FuzzCommitWriter(f *testing.F) {
 	bare := httpserver.StartWith(f, handler, quiet)
 	wrapped := httpserver.StartWith(f, commitStack(f, handler), quiet)
 
-	get := func(t *testing.T, base, ops string) answerOf {
+	get := func(t *testing.T, srv *httptest.Server, ops string) answerOf {
 		t.Helper()
 
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, base+"/?ops="+ops, http.NoBody)
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/?ops="+ops, http.NoBody)
 		require.NoError(t, err)
 		req.Header.Set("Origin", corsApp)
 
-		res, err := http.DefaultClient.Do(req)
+		res, err := srv.Client().Do(req)
 		if err != nil {
 			return answerOf{failed: true}
 		}
@@ -114,8 +115,8 @@ func FuzzCommitWriter(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, ops []byte) {
 		enc := hex.EncodeToString(ops)
-		want := get(t, bare.URL, enc)
-		got := get(t, wrapped.URL, enc)
+		want := get(t, bare, enc)
+		got := get(t, wrapped, enc)
 
 		require.Equal(t, want.failed, got.failed, "the same transport outcome")
 
