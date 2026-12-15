@@ -21,8 +21,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/blackbirdworks/huma-middleware/middleware/accesslog"
+	"github.com/blackbirdworks/huma-middleware/middleware/cors"
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
+	"github.com/blackbirdworks/huma-middleware/middleware/nosniff"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
 	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
@@ -65,8 +67,16 @@ func interfaceWrappers() []interfaceWrapper {
 		panic(err)
 	}
 
+	corsMW, err := cors.Handler(cors.WithAnyOrigin())
+	if err != nil {
+		panic(err)
+	}
+
 	return []interfaceWrapper{
 		{name: "none", wrap: func(h http.Handler) http.Handler { return h }},
+		{name: "cors", wrap: corsMW},
+		{name: nosniffText, wrap: nosniff.Handler()},
+		{name: "cors and nosniff", wrap: func(h http.Handler) http.Handler { return nosniff.Handler()(corsMW(h)) }},
 		{name: "trace", wrap: func(h http.Handler) http.Handler { return tracing.Handler(h) }},
 		{
 			name: "logging",

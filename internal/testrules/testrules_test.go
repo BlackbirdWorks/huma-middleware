@@ -56,23 +56,43 @@ func repoRules() testrules.Rules {
 		"middleware/tracing/options_test.go:TestWithPropagators": "sets the process wide propagator",
 	}
 	names := map[string]string{
-		"middleware:TestStack":      "cross-package: the handlers stacked in front of one router",
-		"middleware:TestInterfaces": "cross-package: Flush, write deadline, ReadFrom, Hijack through each wrapper",
-		"middleware:TestLogs":       "cross-package: the request logger and the access log together, in both orders",
-		"middleware:TestCombined":   "cross-package: every middleware in one chain",
-		"middleware:TestOrders":     "cross-package: metrics, access log, compression, etag validator in each order",
-		"middleware:TestNewContext": "cross-package: every middleware on a context made by logging.NewContext",
-		"middleware:TestAborts":     "cross-package: panic after hijack and a client that goes away, access log and recovery",
-		"middleware:TestChainEquiv": "cross-package: the full server chain, every record, span and metric as before",
-		"middleware:TestSlots":      "cross-package: the slots of the request state of logging, one user each",
-		"middleware:TestReadme":     "cross-package: the README snippets mirror the compiled examples",
+		"middleware:TestStack":        "cross-package: the handlers stacked in front of one router",
+		"middleware:TestInterfaces":   "cross-package: Flush, deadline, ReadFrom, Hijack through each wrapper",
+		"middleware:TestLogs":         "cross-package: request logger and access log together, both orders",
+		"middleware:TestCombined":     "cross-package: every middleware in one chain",
+		"middleware:TestOrders":       "cross-package: metrics, access log, compression, etag in each order",
+		"middleware:TestNewContext":   "cross-package: every middleware on a logging.NewContext context",
+		"middleware:TestAborts":       "cross-package: panic after hijack, client that goes away",
+		"middleware:TestChainEquiv":   "cross-package: the full server chain, every record, span and metric as before",
+		"middleware:TestSlots":        "cross-package: the slots of the request state of logging, one user each",
+		"middleware:TestReadme":       "cross-package: the README snippets mirror the compiled examples",
+		"middleware:TestCORSChain":    "cross-package: CORS and nosniff with recovery, etag, compression, metrics",
+		"middleware:TestCommit":       "cross-package: every way of committing headers, real server",
+		"middleware:TestCommitEarly":  "cross-package: 103 then the final response over both protocols",
+		"middleware:TestCommitHijack": "cross-package: hijack through the wrappers, none on HTTP/2",
+		"middleware:TestCommitIfaces": "cross-package: optional interfaces of the writer, bare and wrapped",
+		"middleware:TestCommitPanics": "cross-package: recovered panic with the recovery on either side",
+		"middleware:TestCommitStacks": "cross-package: the chain in three orders through a real server",
 	}
-	all := []string{"accesslog", "cleanpath", "compression", "etag", "logging", "metrics", "recovery", "tracing"}
+	all := []string{
+		"accesslog",
+		"cleanpath",
+		"compression",
+		"etag",
+		"logging",
+		"metrics",
+		"recovery",
+		"tracing",
+		"cors",
+		"nosniff",
+	}
 	for _, pkg := range all {
 		names["middleware/"+pkg+":TestAllocs"] = reasonTotal
 	}
 	serial["middleware/cleanpath/cleanpath_test.go:TestAllocs"] = reasonAllocs
-	for _, pkg := range []string{"accesslog", "compression", "etag", "logging", "metrics", "recovery", "tracing"} {
+	for _, pkg := range []string{
+		"accesslog", "compression", "cors", "etag", "logging", "metrics", "nosniff", "recovery", "tracing",
+	} {
 		serial["middleware/"+pkg+"/allocs_test.go:TestAllocs"] = reasonAllocs
 	}
 
@@ -81,7 +101,16 @@ func repoRules() testrules.Rules {
 			"the hijack on a real connection",
 	}
 
-	return testrules.Rules{Serial: serial, Names: names, Servers: servers}
+	const viaWrap = "an optional method of the wrapper, the rows of TestCtxSlot_Wrap and TestSlot_Wrap call it"
+	untested := map[string]string{}
+	for _, m := range []string{
+		"Context_AppendHeader", "Context_BodyWriter", "Context_SetHeader", "Context_SetStatus", "Context_WithContext",
+		"CtxSlot_Finish", "Slot_Finish",
+	} {
+		untested["internal/commitwriter:"+m] = viaWrap
+	}
+
+	return testrules.Rules{Serial: serial, Names: names, Servers: servers, Untested: untested}
 }
 
 type checkCase struct {

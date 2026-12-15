@@ -290,7 +290,11 @@ func eqClient(t *testing.T, c eqCfg, rq eqReq, srvURL string, out *strings.Build
 
 		return
 	}
-	resp, err := http.DefaultClient.Do(req)
+	// A client of its own for the request: the shared default client keeps idle connections to ports that an earlier
+	// server of another test closed, and a new server on the same port got a request on a dead connection (EOF).
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: transport}).Do(req)
 	if err != nil {
 		fmt.Fprintf(out, "client err: %v\n", err != nil)
 
