@@ -56,8 +56,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -155,7 +157,7 @@ func newMiddleware(cfg *config, keys []string) Middleware {
 		}
 
 		c := newCall(keys)
-		c.fill(hctx, next, route, keys)
+		c.fill(hctx, next, route, keys, cfg.trusted)
 
 		r := c.req.WithContext(context.WithValue(hctx.Context(), callKey{}, c))
 		inner.ServeHTTP(c, r)
@@ -291,7 +293,10 @@ func Handler(next http.Handler, opts ...Option) http.Handler {
 		return next
 	}
 
-	inner := otelhttp.NewHandler(recordingHandler(next, cfg.nameFormatter), operationName, cfg.otelOptions(true)...)
+	inner := otelhttp.NewHandler(
+		recordingHandler(next, cfg.nameFormatter),
+		operationName,
+		cfg.otelOptions(true)...)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// otelhttp serves a copy of the request, on which the router sets the pattern and a handler
@@ -299,6 +304,19 @@ func Handler(next http.Handler, opts ...Option) http.Handler {
 		// wrappers around it (and net/http, for the upload files) see them.
 		h := &routeHolder{}
 		r2 := r.WithContext(context.WithValue(r.Context(), routeKey{}, h))
+		if lines := r.Header[forwardedFor]; len(lines) > 0 {
+			// otelhttp reads the client from the first entry, before the sampler runs: it is given a request whose header
+			// holds the entry that can be believed (none: the peer), and recordingHandler gives the application the
+			// original header
+			h.header = r.Header
+			r2.Header = r.Header.Clone()
+			r2.Header.Del(forwardedFor)
+			if cfg.trusted {
+				if client := forwardedClient(lines[len(lines)-1]); client != "" {
+					r2.Header.Set(forwardedFor, client)
+				}
+			}
+		}
 		defer func() {
 			if r2.MultipartForm != nil {
 				r.MultipartForm = r2.MultipartForm
@@ -316,6 +334,8 @@ type routeKey struct{}
 // routeHolder carries the routing pattern out of the request copy of otelhttp.
 type routeHolder struct {
 	pattern string
+	// header is the header of the request as the client sent it, when the one of the request that otelhttp got differs.
+	header http.Header
 	// slot is the storage of the writer that notes whether the response started, held here so that it costs no
 	// allocation of its own when the logging middleware is not outside this one.
 	slot startwriter.Slot
@@ -351,6 +371,9 @@ func recordingHandler(next http.Handler, formatter func(method, route string) st
 		// Only Handler builds this handler, and it always puts the holder in the context.
 		h, _ := r.Context().Value(routeKey{}).(*routeHolder)
 		w, slot := reqlog.WrapStartIn(r.Context(), rw, &h.slot)
+		if h.header != nil {
+			r.Header = h.header
+		}
 		// The mux sets r.Pattern on this request while routing, after the span started: put the
 		// route on the span too (otelhttp only uses it for the span name and the metrics).
 		defer setRoute(trace.SpanFromContext(r.Context()), r)
@@ -382,7 +405,7 @@ func routeOf(ctx huma.Context) string {
 }
 
 func headerKeys(p propagation.TextMapPropagator) []string {
-	keys := []string{"User-Agent", "X-Forwarded-For"}
+	keys := []string{"User-Agent"}
 	for _, f := range p.Fields() {
 		k := http.CanonicalHeaderKey(f)
 		if !slices.Contains(keys, k) {
@@ -393,7 +416,7 @@ func headerKeys(p propagation.TextMapPropagator) []string {
 	return keys
 }
 
-func (c *call) fill(hctx huma.Context, next func(huma.Context), route string, keys []string) {
+func (c *call) fill(hctx huma.Context, next func(huma.Context), route string, keys []string, trusted bool) {
 	c.hctx, c.next = hctx, next
 	c.url = hctx.URL()
 	v := hctx.Version()
@@ -411,16 +434,57 @@ func (c *call) fill(hctx huma.Context, next func(huma.Context), route string, ke
 	}
 	if keys == nil {
 		hctx.EachHeader(c.each)
-
-		return
+	} else {
+		for i, k := range keys {
+			if val := hctx.Header(k); val != "" {
+				c.vals[i][0] = val
+				c.hdr[k] = c.vals[i][:]
+			}
+		}
 	}
-	for i, k := range keys {
-		if val := hctx.Header(k); val != "" {
-			c.vals[i][0] = val
-			c.hdr[k] = c.vals[i][:]
+	// any client can write it, and a propagator can name it in its fields: it is set below, from the one entry that can
+	// be believed, or not at all
+	delete(c.hdr, forwardedFor)
+	if trusted {
+		var last string
+		hctx.EachHeader(func(name, value string) {
+			if strings.EqualFold(name, forwardedFor) {
+				last = value
+			}
+		})
+		if ip := forwardedClient(last); ip != "" {
+			c.hdr[forwardedFor] = []string{ip}
 		}
 	}
 }
+
+const forwardedFor = "X-Forwarded-For"
+
+// forwardedClient returns the client address that a trusted caller wrote, from the value of the last X-Forwarded-For
+// line: its right-most entry. The caller is the peer of the connection and appends the address it saw, so the entries
+// on its left are what the client or hops before it claimed. It is empty when that entry is not an IP address (the peer
+// of the connection is used then). The work is bounded by the length of the entry, not of the header.
+func forwardedClient(value string) string {
+	entry := value
+	if _, after, found := strings.CutLast(value, ","); found {
+		entry = after
+	}
+	entry = strings.TrimSpace(entry)
+	if len(entry) > maxAddrLen {
+		return ""
+	}
+	if ap, err := netip.ParseAddrPort(entry); err == nil {
+		return ap.Addr().String()
+	}
+	if a, err := netip.ParseAddr(strings.Trim(entry, "[]")); err == nil {
+		return a.String()
+	}
+
+	return ""
+}
+
+// maxAddrLen is longer than any textual IP address with a port.
+const maxAddrLen = 64
 
 // addHeader copies one request header into the view, for propagators that are not known up front.
 func (c *call) addHeader(name, value string) {

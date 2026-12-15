@@ -436,7 +436,7 @@ func outcomeOf(t *testing.T, cd codec, rq outRequest) chainOutcome {
 	srv.Close()
 
 	got := chainOutcome{
-		etag: resp.Header.Get("ETag"), encoding: resp.Header.Get("Content-Encoding"),
+		etag: resp.Header.Get("ETag"), encoding: resp.Header.Get(headerCE),
 		status: resp.StatusCode, bodyBytes: len(body), readFailed: readErr != nil,
 		series: promtest.CountsByLabel(t, reg, "requests_total", "code"),
 	}

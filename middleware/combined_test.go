@@ -115,7 +115,7 @@ func TestCombined(t *testing.T) {
 				h.ServeHTTP(rec, req)
 
 				require.Equal(t, tt.wantStatus, rec.Code)
-				assert.Equal(t, tt.wantEncoding, rec.Header().Get("Content-Encoding"))
+				assert.Equal(t, tt.wantEncoding, rec.Header().Get(headerCE))
 
 				spans := exp.GetSpans()
 				require.Len(t, spans, 1)

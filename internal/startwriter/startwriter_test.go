@@ -128,6 +128,16 @@ func TestWrap(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	t.Run("http2 hijack refused", func(t *testing.T) {
+		t.Parallel()
+		runHTTP2HijackIsRefusedAndTheResponseHasNotStarted(t)
+	})
+
+	t.Run("panic midway counts as started", func(t *testing.T) {
+		t.Parallel()
+		runPanicMidwayCountsAsStarted(t)
+	})
+
 	t.Run("no read from", func(t *testing.T) {
 		t.Parallel()
 		w, _ := startwriter.Wrap(httptest.NewRecorder())

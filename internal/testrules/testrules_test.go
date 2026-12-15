@@ -73,6 +73,17 @@ func repoRules() testrules.Rules {
 		"middleware:TestCommitIfaces": "cross-package: optional interfaces of the writer, bare and wrapped",
 		"middleware:TestCommitPanics": "cross-package: recovered panic with the recovery on either side",
 		"middleware:TestCommitStacks": "cross-package: the chain in three orders through a real server",
+
+		"middleware:TestAuditRecoveryWrappers": "cross-package: each wrapper of the library inside and outside recovery",
+		"middleware:TestAuditStarted":          "cross-package: an operation that sends nothing does not start the response",
+		"middleware:TestAuditSharedState":      "cross-package: 1000 requests, no value shared between responses",
+		"middleware:TestAuditSharedStateHuma":  "cross-package: the same on the huma chain with the compressor",
+
+		"middleware:TestWrapperProtocols":    "cross-package: interfaces, flush and deadlines of every wrapper",
+		"middleware:TestWrapperTruth":        "cross-package: status and size recorded, recovery on either side",
+		"middleware:TestWrapperHostileInput": "cross-package: control bytes in the access log fields",
+		"middleware:TestWrapperPanicHeaders": "cross-package: metrics, CORS and nosniff around a recovered panic",
+		"middleware:TestWrapperHumaStream":   "cross-package: a flushed gzip stream through the huma forms of the wrappers",
 	}
 	all := []string{
 		"accesslog",

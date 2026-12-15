@@ -77,3 +77,27 @@ func ExampleHandler() {
 	fmt.Println(exporter.GetSpans()[0].Name)
 	// Output: GET /raw/{id}
 }
+
+func ExampleWithTrustedCaller() {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("example", "1.0.0"))
+	// The server is only reachable through a gateway of the operator, which names the trace and the client.
+	api.UseMiddleware(tracing.New(
+		tracing.WithTracerProvider(tp),
+		tracing.WithMeterProvider(metricnoop.NewMeterProvider()),
+		tracing.WithTrustedCaller(),
+	))
+	huma.Get(api, "/users", func(context.Context, *struct{}) (*struct{}, error) { return &struct{}{}, nil })
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/users", http.NoBody)
+	req.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	req.Header.Set("X-Forwarded-For", "203.0.113.9, 198.51.100.7")
+	mux.ServeHTTP(httptest.NewRecorder(), req)
+
+	span := exporter.GetSpans()[0]
+	fmt.Println(span.SpanContext.TraceID(), span.Parent.SpanID())
+	// Output: 4bf92f3577b34da6a3ce929d0e0e4736 00f067aa0ba902b7
+}

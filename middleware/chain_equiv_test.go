@@ -258,7 +258,7 @@ func eqChain(c eqCfg) eqRun {
 	}
 	h = logging.Handler(h, lopts...)
 	run.handler = tracing.Handler(h, tracing.WithTracerProvider(tp), tracing.WithMeterProvider(mp),
-		tracing.WithPropagators(propagation.TraceContext{}))
+		tracing.WithPropagators(propagation.TraceContext{}), tracing.WithTrustedCaller())
 	run.emitted = emitted
 
 	return run

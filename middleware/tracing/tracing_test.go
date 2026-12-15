@@ -187,6 +187,10 @@ func TestNew(t *testing.T) {
 		{name: "abort", run: runAbortMarksTheSpan},
 		{name: "clean views after a panic", run: runViewsAreCleanAfterAPanic},
 		{name: "recovery outside", run: runRecoveryOutsideTracing},
+		{name: "trust of the incoming trace", run: runTrustOfTheIncomingTrace},
+		{name: "client cannot force sampling", run: runClientCannotForceSampling},
+		{name: "client address from forwarded for", run: runClientAddressFromForwardedFor},
+		{name: "sampler sees the connection", run: runSamplerSeesTheClientAddressOfTheConnection},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -248,7 +252,7 @@ func runParentAndHandlerContext(t *testing.T) {
 	for an, b := range builders() {
 		t.Run(an, func(t *testing.T) {
 			t.Parallel()
-			f := newFixture(t, b)
+			f := newFixture(t, b, tracing.WithTrustedCaller())
 			rec := f.do("/users/42", "Traceparent", "00-"+wantTrace+"-"+wantSpan+"-01")
 			require.Equal(t, http.StatusOK, rec.Code)
 
@@ -290,7 +294,11 @@ func runViewsAreNeverShared(t *testing.T) {
 
 	exp := tracetest.NewInMemoryExporter()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
-	mw := tracing.New(tracing.WithTracerProvider(tp), tracing.WithPropagators(propagation.TraceContext{}))
+	mw := tracing.New(
+		tracing.WithTracerProvider(tp),
+		tracing.WithTrustedCaller(),
+		tracing.WithPropagators(propagation.TraceContext{}),
+	)
 	var wg sync.WaitGroup
 	const goroutines, perGoroutine = 8, 25
 	for g := range goroutines {
@@ -334,7 +342,11 @@ func runViewsAreCleanAfterAPanic(t *testing.T) {
 	api := humago.New(mux, huma.DefaultConfig("t", "1"))
 	api.UseMiddleware(
 		recovery.New(api, recovery.WithLogger(slog.New(slog.DiscardHandler))),
-		tracing.New(tracing.WithTracerProvider(tp), tracing.WithPropagators(propagation.TraceContext{})),
+		tracing.New(
+			tracing.WithTracerProvider(tp),
+			tracing.WithTrustedCaller(),
+			tracing.WithPropagators(propagation.TraceContext{}),
+		),
 	)
 	huma.Get(api, "/boom", func(context.Context, *struct{}) (*struct{}, error) { panic(panicMsg) })
 	huma.Get(api, "/ok", func(context.Context, *struct{}) (*struct{}, error) { return &struct{}{}, nil })
@@ -976,7 +988,7 @@ func runHandlerGivesBackWhatItsCopyLearned(t *testing.T) {
 	mux.HandleFunc("POST /upload/{id}", func(w http.ResponseWriter, r *http.Request) {
 		seen = r
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		assert.NoError(t, r.ParseMultipartForm(1)) //nolint:gosec // G120: the test body is a few bytes
+		assert.NoError(t, r.ParseMultipartForm(1))
 	})
 	h := tracing.Handler(mux, tracing.WithTracerProvider(tp))
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/upload/7", &body)

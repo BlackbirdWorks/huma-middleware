@@ -38,7 +38,7 @@ func FuzzHandler(f *testing.F) {
 	// the sampler's decision and not what the target checks.
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp), sdktrace.WithSampler(sdktrace.AlwaysSample()))
 	prop := propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{})
-	opts := []tracing.Option{tracing.WithTracerProvider(tp), tracing.WithPropagators(prop)}
+	opts := []tracing.Option{tracing.WithTracerProvider(tp), tracing.WithPropagators(prop), tracing.WithTrustedCaller()}
 	var seen trace.SpanContext
 	mw := tracing.New(opts...)
 	plain := tracing.Handler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
