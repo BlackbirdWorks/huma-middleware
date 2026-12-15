@@ -66,6 +66,7 @@ func repoRules() testrules.Rules {
 		"middleware:TestChainEquiv": "cross-package: the full server chain, every record, span and metric as before",
 		"middleware:TestSlots":      "cross-package: the slots of the request state of logging, one user each",
 		"middleware:TestReadme":     "cross-package: the README snippets mirror the compiled examples",
+		"middleware:TestCORSChain":  "cross-package: CORS and nosniff with recovery, etag, compression, metrics",
 	}
 	all := []string{"accesslog", "cleanpath", "compression", "etag", "logging", "metrics", "recovery", "tracing"}
 	for _, pkg := range all {

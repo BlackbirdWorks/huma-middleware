@@ -12,6 +12,8 @@ own package, so an application links only the dependencies of the ones it uses.
 | `middleware/recovery` | Recovers panics: logs them, marks the span, answers 500 | huma middleware |
 | `middleware/compression` | zstd, brotli and gzip response compression | huma middleware |
 | `middleware/metrics` | Prometheus request metrics: count, duration, request and response size, by route | `net/http` middleware |
+| `middleware/cors` | CORS: no access unless an origin is named, exact origins, safe preflight answers | `net/http` and huma middleware |
+| `middleware/nosniff` | `X-Content-Type-Options: nosniff` on every response | `net/http` and huma middleware |
 | `middleware/etag` | Entity tags and `If-None-Match` (weak comparison), and a validator for huma operations | helpers and huma middleware |
 
 The huma middlewares are written against the `huma.Context` interface only. They import no router adapter and behave
@@ -714,6 +716,121 @@ func ExampleValidator() {
 	mux.ServeHTTP(rec, req)
 	fmt.Println(rec.Code, rec.Header().Get("ETag"))
 	// Output: 304 "v1"
+}
+```
+
+## cors
+
+CORS for a server on the public internet, after the Fetch standard. With no option it grants nothing: no
+`Access-Control-Allow-Origin` is sent and every request passes through untouched. Access is explicit:
+
+- `cors.WithOrigins(...)`: the origins that may read the answers, exact matches (`scheme://host[:port]`; the scheme and
+  host are lower cased and a default port is dropped). The request `Origin` must equal an entry byte for byte, and what is
+  written back is the configured text, never the request's. There are no patterns and no suffix matches.
+- `cors.WithAnyOrigin()`: `Access-Control-Allow-Origin: *`, for a public API with no credentials.
+- `cors.WithCredentials()`: allows cookies. It needs a list of origins: with `*`, with the origin `null` or with
+  `WithAnyHeader`, `New` and `Handler` return an error (`*` never becomes a reflection of the origin).
+- `cors.WithMethods`, `WithHeaders`, `WithAnyHeader`, `WithExposeHeaders`, `WithMaxAge`: the preflight answer. Defaults:
+  GET, HEAD and POST, no extra request headers, `Access-Control-Max-Age` 10 minutes (at most 24 hours).
+
+A preflight (`OPTIONS` with `Access-Control-Request-Method` and an `Origin`) is always answered by the middleware and never
+reaches the handler: 204 with the grant when the origin, method and headers are allowed, else 403 with no CORS header. At
+most 64 requested header names and 4096 bytes are read; more is refused, not cut. `Vary: Origin` is added to every
+response (also when the origin is refused), and the preflight adds `Access-Control-Request-Method` and
+`Access-Control-Request-Headers`. Private Network Access is never granted. Names and origins are validated at
+construction (a CR, LF or any byte outside a header token is an error).
+
+<!-- example: cors ExampleHandler -->
+```go
+func ExampleHandler() {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /hello", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("hello")) })
+
+	// Nothing is granted by default: every origin that may read the answers is named.
+	mw, err := cors.Handler(
+		cors.WithOrigins("https://app.example.com"),
+		cors.WithHeaders("Content-Type"),
+	)
+	if err != nil {
+		panic(err)
+	}
+
+	// Around the router, so that it answers the preflight request of every route.
+	h := mw(mux)
+
+	pre := httptest.NewRequestWithContext(context.Background(), http.MethodOptions, "/hello", http.NoBody)
+	pre.Header.Set("Origin", "https://app.example.com")
+	pre.Header.Set("Access-Control-Request-Method", "GET")
+	pre.Header.Set("Access-Control-Request-Headers", "content-type")
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, pre)
+	fmt.Println(
+		rec.Code,
+		rec.Header().Get("Access-Control-Allow-Origin"),
+		rec.Header().Get("Access-Control-Allow-Headers"),
+	)
+
+	get := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/hello", http.NoBody)
+	get.Header.Set("Origin", "https://evil.example")
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, get)
+	fmt.Println(rec.Code, rec.Header().Get("Access-Control-Allow-Origin") == "", rec.Header().Get("Vary"))
+	// Output:
+	// 204 https://app.example.com content-type
+	// 200 true Origin
+}
+```
+
+The huma form (`cors.New`) is the same policy, but a router that has no `OPTIONS` route refuses the preflight before huma
+runs, so use `Handler` around the router when browsers call from other origins.
+
+<!-- example: cors ExampleNew -->
+```go
+func ExampleNew() {
+	mux := http.NewServeMux()
+	api := humago.New(mux, huma.DefaultConfig("example", "1.0.0"))
+
+	// A public API with no credentials may say that every origin can read it.
+	mw, err := cors.New(cors.WithAnyOrigin())
+	if err != nil {
+		panic(err)
+	}
+
+	api.UseMiddleware(mw)
+	huma.Get(api, "/hello", func(context.Context, *struct{}) (*struct{}, error) { return &struct{}{}, nil })
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/hello", http.NoBody)
+	req.Header.Set("Origin", "https://any.example")
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	fmt.Println(rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
+	// Output: 204 *
+}
+```
+
+Order: put CORS (and `nosniff`) outside everything that can answer on its own, so that the 401 of an authentication layer,
+a 304, a 429, a router 404 and the 500 of a recovered panic carry the headers (a browser hides the status of an answer
+without them): `nosniff`, `cors`, then metrics, logging, recovery and the rest. A CORS middleware inside `recovery` loses
+its headers on the 500 that recovery writes.
+
+## nosniff
+
+`nosniff.Handler()` (around the router) and `nosniff.New()` (huma) set `X-Content-Type-Options: nosniff` on every
+response with a single header set, never twice. It is the only header the package sets.
+
+<!-- example: nosniff ExampleHandler -->
+```go
+func ExampleHandler() {
+	// around the router, so that the 404 and the 405 of the router carry the header too
+	h := nosniff.Handler()(http.NotFoundHandler())
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", http.NoBody))
+	fmt.Println(rec.Code, rec.Header().Get("X-Content-Type-Options"))
+	// Output: 404 nosniff
 }
 ```
 
