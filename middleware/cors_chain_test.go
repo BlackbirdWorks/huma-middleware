@@ -90,7 +90,7 @@ func corsStack(t *testing.T, mk func() (http.Handler, huma.API), form string) ht
 			for name, value := range map[string]string{
 				"Content-Disposition": "attachment; filename=secret.txt",
 				"Set-Cookie":          "session=abc",
-				"Content-Encoding":    "gzip",
+				headerCE:              "gzip",
 				"Content-Length":      "999",
 				"ETag":                `"v9"`,
 				"Cache-Control":       "public, max-age=999",
@@ -169,7 +169,7 @@ func corsRows() []corsRow {
 		{
 			name: "recovered panic after headers", target: pathBoomHeaders, headers: from, wantStatus: 500,
 			wantOrigin: corsApp, cache: "no-store",
-			absent: []string{"Content-Disposition", "Set-Cookie", "Content-Encoding", "Content-Length", "ETag"},
+			absent: []string{"Content-Disposition", "Set-Cookie", headerCE, "Content-Length", "ETag"},
 		},
 		{name: "unauthorized", target: "/secret", headers: from, wantStatus: 401, wantOrigin: corsApp},
 		{name: "too many requests", target: "/limited", headers: from, wantStatus: 429, wantOrigin: corsApp},
@@ -240,7 +240,7 @@ func (tt corsRow) run(t *testing.T, mk func() (http.Handler, huma.API), form str
 	}
 
 	if tt.headers["Accept-Encoding"] != "" {
-		assert.Equal(t, "gzip", rec.Header().Get("Content-Encoding"))
+		assert.Equal(t, "gzip", rec.Header().Get(headerCE))
 		assert.Contains(t, strings.Join(rec.Header().Values("Vary"), ", "), "Accept-Encoding")
 	}
 }

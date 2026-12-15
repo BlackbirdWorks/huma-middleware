@@ -31,7 +31,7 @@ func TestReadme(t *testing.T) {
 		"cleanpath":   false,
 		nameMetrics:   false,
 		"etag":        false,
-		"cors":        false,
+		nameCORS:      false,
 		nosniffText:   false,
 	}
 	for _, s := range snippets {

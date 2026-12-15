@@ -78,17 +78,21 @@ func TestAuditRecoveryWrappers(t *testing.T) {
 	require.NoError(t, err)
 	gz, err := compression.New()
 	require.NoError(t, err)
+	corsMW, err := cors.New(cors.WithOrigins(corsApp))
+	require.NoError(t, err)
 
 	wrappers := []struct {
 		make func() func(huma.Context, func(huma.Context))
 		name string
 	}{
-		{name: "none", make: func() func(huma.Context, func(huma.Context)) {
+		{name: nameNone, make: func() func(huma.Context, func(huma.Context)) {
 			return func(c huma.Context, n func(huma.Context)) { n(c) }
 		}},
 		{name: "etag validator", make: func() func(huma.Context, func(huma.Context)) { return validator }},
 		{name: auCompress, make: func() func(huma.Context, func(huma.Context)) { return gz }},
 		{name: auTrace, make: func() func(huma.Context, func(huma.Context)) { return tracing.New() }},
+		{name: nameCORS, make: func() func(huma.Context, func(huma.Context)) { return corsMW }},
+		{name: nosniffText, make: nosniff.New},
 		{
 			name: nameAccess,
 			make: func() func(huma.Context, func(huma.Context)) { return accesslog.New(accesslog.WithLogger(quiet)) },
@@ -107,11 +111,29 @@ func TestAuditRecoveryWrappers(t *testing.T) {
 				}
 				t.Run(name, func(t *testing.T) {
 					t.Parallel()
-					auditPanicked(t, form, wr.make(), outer, quiet)
+					header := auditPanicked(t, form, wr.make(), outer, quiet)
+					assertGrant(t, wr.name, outer, header)
 				})
 			}
 		}
 	}
+}
+
+// assertGrant checks the CORS grant on the 500 of a recovered panic: the recovery gives the 500 the headers it saw, so
+// the grant is there only when the CORS middleware is outside the recovery.
+func assertGrant(t *testing.T, name string, corsOutside bool, header http.Header) {
+	t.Helper()
+
+	if name != nameCORS {
+		return
+	}
+
+	want := []string(nil)
+	if corsOutside {
+		want = []string{corsApp}
+	}
+
+	assert.Equal(t, want, header.Values(headerACAO))
 }
 
 // TestAuditStarted sends nothing (a failed hijack, an empty copy) and then panics: recovery answers 500, as the
@@ -215,7 +237,7 @@ func TestAuditSharedState(t *testing.T) {
 // readAnswer reads the body of an answer, decoding gzip, and returns what the reader reports (a bad checksum too).
 func readAnswer(res *http.Response) ([]byte, error) {
 	rd := io.Reader(res.Body)
-	if res.Header.Get("Content-Encoding") == gzipName {
+	if res.Header.Get(headerCE) == gzipName {
 		zr, err := gzip.NewReader(res.Body)
 		if err != nil {
 			return nil, fmt.Errorf("gzip header: %w", err)
@@ -322,7 +344,13 @@ func TestAuditSharedStateHuma(t *testing.T) {
 
 // auditPanicked serves a handler that sets headers of the answer it meant to send and panics, behind recovery and the
 // wrapper in the order given, and asserts that the 500 carries none of them.
-func auditPanicked(t *testing.T, form string, wrap func(huma.Context, func(huma.Context)), outer bool, l *slog.Logger) {
+func auditPanicked(
+	t *testing.T,
+	form string,
+	wrap func(huma.Context, func(huma.Context)),
+	outer bool,
+	l *slog.Logger,
+) http.Header {
 	t.Helper()
 
 	api, h := auditForm(form)
@@ -338,7 +366,7 @@ func auditPanicked(t *testing.T, form string, wrap func(huma.Context, func(huma.
 		ctx.SetHeader(auCookie, "session=1")
 		ctx.SetHeader("ETag", `"v1"`)
 		ctx.SetHeader(auDisp, "attachment; filename=x")
-		ctx.SetHeader("Content-Encoding", gzipName)
+		ctx.SetHeader(headerCE, gzipName)
 		ctx.SetHeader("Content-Length", "10")
 		ctx.SetHeader("Cache-Control", "public, max-age=31536000")
 		panic("boom")
@@ -348,6 +376,7 @@ func auditPanicked(t *testing.T, form string, wrap func(huma.Context, func(huma.
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/x", http.NoBody)
 	require.NoError(t, err)
 	req.Header.Set("Accept-Encoding", gzipName)
+	req.Header.Set("Origin", corsApp)
 	res, err := srv.Client().Do(req)
 	require.NoError(t, err)
 	defer func() { _ = res.Body.Close() }()
@@ -358,5 +387,7 @@ func auditPanicked(t *testing.T, form string, wrap func(huma.Context, func(huma.
 	}
 	assert.NotContains(t, res.Header.Get("Cache-Control"), "public")
 	assert.NotEqual(t, "10", res.Header.Get("Content-Length"))
-	assert.NotEqual(t, gzipName, res.Header.Get("Content-Encoding"))
+	assert.NotEqual(t, gzipName, res.Header.Get(headerCE))
+
+	return res.Header
 }
