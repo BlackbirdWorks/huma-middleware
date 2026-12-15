@@ -819,8 +819,8 @@ writes into a header reaches another request.
 
 Order: put CORS (and `nosniff`) outside everything that can answer on its own, so that the 401 of an authentication layer,
 a 304, a 429, a router 404 and the 500 of a recovered panic carry the headers (a browser hides the status of an answer
-without them): `nosniff`, `cors`, then metrics, logging, recovery and the rest. A panic that passes through CORS to a
-recovery further out still leaves the headers on the 500.
+without them): `nosniff`, `cors`, then metrics, logging, recovery and the rest. A recovery placed outside CORS gives the 500 the headers
+the response had when the request reached it, so that 500 carries `nosniff` (the recovery writes it) but no CORS grant.
 
 ## nosniff
 

@@ -50,7 +50,8 @@
 // The CORS headers must be on every answer an allowed page is to read, the 401 of an authentication layer, a 304, a 429
 // and the 500 of a recovered panic included: a browser hides the status of an answer without them. Put the middleware
 // outside (before) those layers and the recovery: net/http form around the router, or the first huma middleware. A
-// panic that goes through the middleware (a recovery further out writes the 500) still carries the headers. The
+// recovery further out than the middleware gives the 500 of a panic the headers the response had when the request
+// reached it, so that 500 has no CORS grant: keep the middleware outside the recovery. The
 // huma form does not answer a preflight request for a route the router does not match for OPTIONS (the router
 // refuses the method before huma runs): use [Handler] in front of the router to answer preflights for every route.
 package cors

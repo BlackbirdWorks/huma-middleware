@@ -32,7 +32,7 @@ func TestReadme(t *testing.T) {
 		nameMetrics:   false,
 		"etag":        false,
 		"cors":        false,
-		"nosniff":     false,
+		nosniffText:   false,
 	}
 	for _, s := range snippets {
 		wantPackages[s[1]] = true

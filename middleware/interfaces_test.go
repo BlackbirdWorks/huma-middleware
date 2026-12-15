@@ -75,7 +75,7 @@ func interfaceWrappers() []interfaceWrapper {
 	return []interfaceWrapper{
 		{name: "none", wrap: func(h http.Handler) http.Handler { return h }},
 		{name: "cors", wrap: corsMW},
-		{name: "nosniff", wrap: nosniff.Handler()},
+		{name: nosniffText, wrap: nosniff.Handler()},
 		{name: "cors and nosniff", wrap: func(h http.Handler) http.Handler { return nosniff.Handler()(corsMW(h)) }},
 		{name: "trace", wrap: func(h http.Handler) http.Handler { return tracing.Handler(h) }},
 		{

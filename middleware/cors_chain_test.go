@@ -2,6 +2,7 @@ package middleware_test
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -46,9 +47,13 @@ func corsStack(t *testing.T, mk func() (http.Handler, huma.API), form string) ht
 	auth := func(ctx huma.Context, _ func(huma.Context)) { ctx.SetStatus(http.StatusUnauthorized) }
 	rec := recovery.New(api, recovery.WithLogger(slog.New(slog.DiscardHandler)))
 
-	if form == formHuma {
+	switch form {
+	case formHuma:
 		api.UseMiddleware(nosniff.New(), cm, rec, compress)
-	} else {
+	case formHumaInner:
+		// not the recommended order: the recovery is outside the two middlewares
+		api.UseMiddleware(rec, compress, nosniff.New(), cm)
+	default:
 		api.UseMiddleware(rec, compress)
 	}
 
@@ -59,6 +64,24 @@ func corsStack(t *testing.T, mk func() (http.Handler, huma.API), form string) ht
 
 		return out, nil
 	})
+	huma.Get(api, "/stream", func(context.Context, *struct{}) (*huma.StreamResponse, error) {
+		return &huma.StreamResponse{Body: func(ctx huma.Context) {
+			ctx.SetHeader("Content-Type", "text/plain")
+			w := ctx.BodyWriter()
+			_, _ = io.WriteString(w, "a")
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			_, _ = io.WriteString(w, "b")
+		}}, nil
+	})
+	huma.Post(api, "/need", func(context.Context, *struct {
+		Body struct {
+			N int `json:"n" minimum:"1"`
+		}
+	}) (*corsDoc, error) {
+		return &corsDoc{}, nil
+	})
 	huma.Get(api, "/boom", func(context.Context, *struct{}) (*corsDoc, error) { panic("boom") })
 	huma.Get(api, "/limited", func(context.Context, *struct{}) (*corsDoc, error) {
 		return nil, huma.Error429TooManyRequests("slow down")
@@ -67,7 +90,7 @@ func corsStack(t *testing.T, mk func() (http.Handler, huma.API), form string) ht
 		OperationID: "secret", Method: http.MethodGet, Path: "/secret", Middlewares: huma.Middlewares{auth},
 	}, func(context.Context, *struct{}) (*corsDoc, error) { return &corsDoc{}, nil })
 	huma.Register(api, huma.Operation{
-		OperationID: "doc", Method: http.MethodGet, Path: "/doc", Middlewares: huma.Middlewares{validator},
+		OperationID: "doc", Method: http.MethodGet, Path: pathDoc, Middlewares: huma.Middlewares{validator},
 	}, func(ctx context.Context, _ *struct{}) (*corsDoc, error) {
 		if etag.Revalidate(ctx, `"v1"`) {
 			return &corsDoc{Status: http.StatusNotModified}, nil
@@ -76,7 +99,7 @@ func corsStack(t *testing.T, mk func() (http.Handler, huma.API), form string) ht
 		return &corsDoc{Status: http.StatusOK}, nil
 	})
 
-	if form == formHuma {
+	if form != formHTTP {
 		return router
 	}
 
@@ -100,9 +123,10 @@ type corsRow struct {
 }
 
 const (
-	pathOK     = "/ok"
-	formHuma   = "huma"
-	headerOrig = "Origin"
+	pathOK        = "/ok"
+	formHuma      = "huma"
+	formHumaInner = "huma-inner"
+	headerOrig    = "Origin"
 )
 
 func corsRows() []corsRow {
@@ -121,8 +145,8 @@ func corsRows() []corsRow {
 		{name: "unauthorized", target: "/secret", headers: from, wantStatus: 401, wantOrigin: corsApp},
 		{name: "too many requests", target: "/limited", headers: from, wantStatus: 429, wantOrigin: corsApp},
 		{
-			name:       "not modified",
-			target:     "/doc",
+			name:       "revalidated",
+			target:     pathDoc,
 			headers:    map[string]string{headerOrig: corsApp, "If-None-Match": `"v1"`},
 			wantStatus: 304,
 			wantOrigin: corsApp,
@@ -175,7 +199,7 @@ func (tt corsRow) run(t *testing.T, mk func() (http.Handler, huma.API), form str
 	assert.Contains(t, strings.Join(rec.Header().Values("Vary"), ", "), headerOrig)
 
 	if tt.wantStatus != http.StatusNotModified && tt.method == "" {
-		assert.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
+		assert.Equal(t, nosniffText, rec.Header().Get("X-Content-Type-Options"))
 	}
 
 	if tt.headers["Accept-Encoding"] != "" {
@@ -190,7 +214,7 @@ func TestCORSChain(t *testing.T) {
 	t.Parallel()
 
 	for name, mk := range adapterBuilders() {
-		for _, form := range []string{"http", formHuma} {
+		for _, form := range []string{formHTTP, formHuma} {
 			for _, tt := range corsRows() {
 				if tt.httpOnly && form == formHuma {
 					continue
