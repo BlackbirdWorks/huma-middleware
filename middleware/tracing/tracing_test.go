@@ -987,7 +987,7 @@ func runHandlerGivesBackWhatItsCopyLearned(t *testing.T) {
 	mux.HandleFunc("POST /upload/{id}", func(w http.ResponseWriter, r *http.Request) {
 		seen = r
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		assert.NoError(t, r.ParseMultipartForm(1)) //nolint:gosec // G120: the test body is a few bytes
+		assert.NoError(t, r.ParseMultipartForm(1))
 	})
 	h := tracing.Handler(mux, tracing.WithTracerProvider(tp))
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/upload/7", &body)
