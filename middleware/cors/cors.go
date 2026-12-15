@@ -17,7 +17,9 @@
 //     response is text that was validated at construction. There is no pattern and no suffix match.
 //   - `*` and the origin `null` can not be combined with credentials: [New] and [Handler] return [ErrCredentials], and
 //     `*` is never turned into the reflection of the origin. The origin `null` is allowed only when it is listed.
-//   - Vary: Origin is added (never replaced, never repeated) to every response that the middleware can grant, also when
+//   - Vary: Origin is added (never replaced; not repeated in the [net/http] form, and in the huma form not when the
+//     handler or a later middleware wrote it: a Vary: Origin that an earlier middleware wrote can stay twice, which is
+//     harmless) to every response that the middleware can grant, also when
 //     the origin is not allowed and when the request has no Origin, so that a cache does not serve the answer made for
 //     one origin to another. A preflight response also adds Vary: Access-Control-Request-Method and
 //     Access-Control-Request-Headers.

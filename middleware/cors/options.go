@@ -3,6 +3,7 @@ package cors
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -216,6 +217,10 @@ func canonicalOrigin(origin string) (string, error) {
 	}
 
 	host, port := strings.ToLower(u.Hostname()), u.Port()
+	if !canonicalHost(host) {
+		return "", fmt.Errorf("%w: %q", ErrOrigin, origin)
+	}
+
 	if strings.ContainsRune(host, ':') {
 		host = "[" + host + "]"
 	}
@@ -232,6 +237,36 @@ func canonicalOrigin(origin string) (string, error) {
 	}
 
 	return u.Scheme + "://" + host, nil
+}
+
+// canonicalHost reports whether an IP address host is written as a browser serializes it (an IPv6 address compressed
+// with no IPv4 tail, an IPv4 address in four decimal parts): a browser sends that form, so any other spelling of the
+// same address would be configured but never match. A name that is not an address is as it is.
+func canonicalHost(host string) bool {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return !addr.Is4In6() && addr.String() == host
+	}
+
+	// a last label that is a number is an IPv4 address in a short or other base spelling for a browser
+	last := host[strings.LastIndexByte(host, '.')+1:]
+
+	return last == "" || !numeric(last)
+}
+
+// numeric reports whether the label is decimal digits or a 0x hexadecimal number.
+func numeric(label string) bool {
+	digits := label
+	if len(label) > 2 && label[0] == '0' && (label[1] == 'x' || label[1] == 'X') {
+		digits = label[2:]
+	}
+
+	for i := range len(digits) {
+		if c := digits[i]; (c < '0' || c > '9') && (digits == label || (c < 'a' || c > 'f') && (c < 'A' || c > 'F')) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // parseOrigin is the parsed origin, or nil when the text is anything else than scheme://host[:port] with the scheme

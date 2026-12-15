@@ -51,6 +51,13 @@ func TestWithOrigins(t *testing.T) {
 		"https://example.com#f",
 		"https://user@example.com",
 		"https://*.example.com",
+		"http://[0:0:0:0:0:0:0:1]:8080",
+		"http://127.1:8080",
+		"http://[::ffff:1.2.3.4]",
+		"http://0x7f.0.0.1",
+		"http://2130706433",
+		"http://1.2.3",
+		"http://1.0x7F",
 		"*",
 		"https://example.com:0",
 		"https://example.com:65536",
@@ -76,7 +83,14 @@ func TestWithOrigins(t *testing.T) {
 		},
 		{
 			name: "other case and default port",
-			opts: []cors.Option{cors.WithOrigins("HTTP://Example.COM:80", "https://[::1]:443")},
+			opts: []cors.Option{
+				cors.WithOrigins(
+					"HTTP://Example.COM:80",
+					"https://[::1]:443",
+					"http://127.0.0.1:8080",
+					"http://a1.example.com",
+				),
+			},
 		},
 		{name: "empty list", opts: []cors.Option{cors.WithOrigins()}},
 	}...)

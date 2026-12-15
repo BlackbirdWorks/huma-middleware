@@ -177,8 +177,9 @@ func checkFuzzed(
 	}
 }
 
-// FuzzConfig checks that New never panics on any text given as an origin, a method or a header name, and that every
-// text it accepts is a valid header value.
+// FuzzConfig checks that New never panics on any text given as an origin, a method or a header name, that every text it
+// accepts is a valid header value, and that each accepted text reaches its response header: the request that uses it
+// is built for each option.
 func FuzzConfig(f *testing.F) {
 	for _, s := range []string{
 		app, nullText, "*", "https://a.com\r\nX: y", "HTTP://[::1]:80", "https://é.com", "a b", http.MethodGet, "x-token", "",
@@ -187,28 +188,70 @@ func FuzzConfig(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, text string) {
-		for _, opts := range [][]cors.Option{
-			{cors.WithOrigins(text)}, {cors.WithMethods(text)}, {cors.WithHeaders(text)}, {cors.WithExposeHeaders(text)},
-		} {
-			mw, err := cors.Handler(opts...)
-			if err != nil {
-				assert.Nil(t, mw)
-
-				continue
-			}
-
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodOptions, "/x", http.NoBody)
-			req.Header.Set("Origin", text)
-			req.Header.Set("Access-Control-Request-Method", text)
-
-			rec := httptest.NewRecorder()
-			mw(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(rec, req)
-
-			for name, values := range rec.Header() {
-				for _, v := range values {
-					assert.True(t, validHeaderValue(v), "%s: %q", name, v)
-				}
-			}
+		for _, arm := range configArms(text) {
+			checkArm(t, arm)
 		}
 	})
+}
+
+// configArm is one option given the fuzzed text, the request that uses it, and what an accepted text must give.
+type configArm struct {
+	headers map[string]string
+	want    map[string]string
+	opt     cors.Option
+	status  int
+}
+
+func configArms(text string) []configArm {
+	return []configArm{
+		{opt: cors.WithOrigins(text), headers: map[string]string{hOriginIn: text}},
+		{
+			opt:     cors.WithMethods(text),
+			headers: preflight(map[string]string{hReqM: text}),
+			status:  http.StatusNoContent, want: map[string]string{hMethods: text},
+		},
+		{
+			opt:     cors.WithHeaders(text),
+			headers: preflight(map[string]string{hReqH: text}),
+			status:  http.StatusNoContent, want: map[string]string{hHeaders: strings.ToLower(text)},
+		},
+		{
+			opt:     cors.WithExposeHeaders(text),
+			headers: map[string]string{hOriginIn: app},
+			status:  http.StatusOK, want: map[string]string{hExpose: text},
+		},
+	}
+}
+
+func checkArm(t *testing.T, arm configArm) {
+	t.Helper()
+
+	mw, err := cors.Handler(cors.WithOrigins(app), arm.opt)
+	if err != nil {
+		assert.Nil(t, mw)
+
+		return
+	}
+
+	method := http.MethodGet
+	if arm.headers[hReqM] != "" {
+		method = http.MethodOptions
+	}
+
+	rec := httptest.NewRecorder()
+	mw(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(rec, newRequest(method, arm.headers))
+
+	if arm.status != 0 {
+		assert.Equal(t, arm.status, rec.Code, "an accepted text works as configured")
+	}
+
+	for name, want := range arm.want {
+		assert.Equal(t, want, rec.Header().Get(name), name)
+	}
+
+	for name, values := range rec.Header() {
+		for _, v := range values {
+			assert.True(t, validHeaderValue(v), "%s: %q", name, v)
+		}
+	}
 }
