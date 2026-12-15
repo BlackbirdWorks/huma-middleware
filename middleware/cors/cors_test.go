@@ -1,8 +1,10 @@
 package cors_test
 
 import (
+	"iter"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -26,13 +28,19 @@ func TestNew(t *testing.T) {
 			rec := httptest.NewRecorder()
 			ctx := humatest.NewContext(
 				&huma.Operation{OperationID: "x", Path: "/x"},
-				newRequest(tt.method, tt.req),
+				tt.request(),
 				rec,
 			)
 			reached := false
 
 			mw(ctx, func(c huma.Context) {
 				reached = true
+
+				if tt.huma != nil {
+					tt.huma(c)
+
+					return
+				}
 
 				c.SetStatus(http.StatusOK)
 			})
@@ -42,6 +50,9 @@ func TestNew(t *testing.T) {
 			assert.Equal(t, tt.reached, reached)
 		})
 	}
+
+	t.Run("every order of the options that make credentials reachable fails", checkPermutations)
+	t.Run("lists given are copied", checkCopies)
 
 	errRows := []struct {
 		err  error
@@ -80,5 +91,81 @@ func TestNew(t *testing.T) {
 			require.ErrorIs(t, err, tt.err)
 			assert.Nil(t, mw)
 		})
+	}
+}
+
+func checkPermutations(t *testing.T) {
+	t.Parallel()
+
+	all := []cors.Option{cors.WithOrigins(app), cors.WithAnyOrigin(), cors.WithCredentials(), cors.WithAnyHeader()}
+
+	for perm := range permutations(all) {
+		mw, err := cors.New(perm...)
+		require.Error(t, err)
+		assert.Nil(t, mw)
+
+		hmw, err := cors.Handler(perm...)
+		require.Error(t, err)
+		assert.Nil(t, hmw)
+	}
+}
+
+func checkCopies(t *testing.T) {
+	t.Parallel()
+
+	origins := []string{app}
+	methods := []string{putText}
+	headers := []string{headerA}
+	expose := []string{"x-e"}
+	option := []cors.Option{
+		cors.WithOrigins(origins...), cors.WithMethods(methods...), cors.WithHeaders(headers...),
+		cors.WithExposeHeaders(expose...),
+	}
+
+	origins[0], methods[0], headers[0], expose[0] = evil, deleteText, "x-b", "x-f"
+
+	for range 2 { // the same option values used for two middlewares
+		mw, err := cors.Handler(option...)
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		mw(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(rec, newRequest(get,
+			map[string]string{hOriginIn: evil}))
+		assert.Empty(t, rec.Header().Get(hOrigin))
+
+		rec = httptest.NewRecorder()
+		mw(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(rec, newRequest(options,
+			preflight(map[string]string{hReqM: putText, hReqH: headerA})))
+		assert.Equal(t, http.StatusNoContent, rec.Code)
+		assert.Equal(t, putText, rec.Header().Get(hMethods))
+	}
+}
+
+// permutations yields every order of the list.
+func permutations[T any](list []T) iter.Seq[[]T] {
+	return func(yield func([]T) bool) {
+		var gen func(k int) bool
+
+		work := slices.Clone(list)
+
+		gen = func(k int) bool {
+			if k == len(work) {
+				return yield(slices.Clone(work))
+			}
+
+			for i := k; i < len(work); i++ {
+				work[k], work[i] = work[i], work[k]
+
+				if !gen(k + 1) {
+					return false
+				}
+
+				work[k], work[i] = work[i], work[k]
+			}
+
+			return true
+		}
+
+		gen(0)
 	}
 }

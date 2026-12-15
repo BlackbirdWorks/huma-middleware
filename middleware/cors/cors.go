@@ -30,14 +30,25 @@
 //     the preflight of a request to a private address.
 //   - Every configured name is validated at construction (a CR, LF or any byte outside a header token is an error), so
 //     no response header ever holds text from the configuration that was not checked.
-//   - A request without an Origin header costs one map lookup of the request and the Vary of the response (with a
-//     configured grant: the answer then depends on whether the request has an Origin, so a cache must be told).
+//   - The CORS headers belong to the middleware. They are written when the response headers are sent (a final status,
+//     the first body byte, a flush, a hijack, or the return of a handler that wrote nothing), after the handler had its
+//     say: a handler or a later middleware can not wipe the Vary (`Header().Set("Vary", ...)` leaves Origin in), can
+//     not
+//     add an Access-Control-* header of its own (the [net/http] form removes every one it set, in any case of the name;
+//     the huma form drops the write) and can not turn the grant of another origin into a looser one. Every value is a
+//     slice of its own for each response: nothing a handler writes into a header can reach another request.
+//   - A request with more than one Origin header line is never allowed (a preflight of it is refused): which of the
+//     lines a proxy or a cache looked at is not known. An empty first Origin counts as no Origin.
+//   - A request without an Origin header costs the Vary of the response (with a configured grant: the answer then
+//     depends on whether the request has an Origin, so a cache must be told). With [WithAnyOrigin] and no credentials
+//     the answer is `*` for everybody and Vary: Origin is not needed, but it is sent all the same: harmless.
 //
 // # Order
 //
 // The CORS headers must be on every answer an allowed page is to read, the 401 of an authentication layer, a 304, a 429
 // and the 500 of a recovered panic included: a browser hides the status of an answer without them. Put the middleware
-// outside (before) those layers and the recovery: net/http form around the router, or the first huma middleware. The
+// outside (before) those layers and the recovery: net/http form around the router, or the first huma middleware. A
+// panic that goes through the middleware (a recovery further out writes the 500) still carries the headers. The
 // huma form does not answer a preflight request for a route the router does not match for OPTIONS (the router
 // refuses the method before huma runs): use [Handler] in front of the router to answer preflights for every route.
 package cors
@@ -65,23 +76,21 @@ const (
 	headerAllowHeaders = "Access-Control-Allow-Headers"
 	headerExpose       = "Access-Control-Expose-Headers"
 	headerMaxAge       = "Access-Control-Max-Age"
+	headerStar         = "*"
+	ownedPrefix        = "Access-Control-"
 )
 
-// policy is the validated configuration, immutable after construction and shared by every request.
+// policy is the validated configuration, immutable after construction and shared by every request. It holds no slice
+// that a response carries: a header slice that is shared between responses can be written into by a handler.
 type policy struct {
-	// origins maps an allowed origin to the one element slice that is the value written for it.
-	origins       map[string][]string
+	// origins is the set of allowed origins, each mapped to the configured text that is written for it.
+	origins       map[string]string
 	methods       map[string]struct{}
 	headers       map[string]struct{}
-	star          []string
-	credentials   []string
-	allowMethods  []string
-	allowHeaders  []string
-	expose        []string
-	maxAge        []string
-	varyOrigin    []string
-	varyMethod    []string
-	varyHeaders   []string
+	allowMethods  string
+	allowHeaders  string
+	expose        string
+	maxAge        string
 	anyOrigin     bool
 	anyHeader     bool
 	credsOn       bool
@@ -113,17 +122,10 @@ func containsNull(origins []string) bool { return slices.Contains(origins, nullO
 
 // build makes the policy of a checked configuration: every value that a response carries is made once, here.
 func build(c *config) *policy {
-	one := func(s string) []string { return []string{s}[:1:1] }
-
 	p := &policy{
-		origins:       make(map[string][]string, len(c.origins)),
+		origins:       make(map[string]string, len(c.origins)),
 		methods:       map[string]struct{}{},
 		headers:       map[string]struct{}{},
-		star:          one("*"),
-		credentials:   one("true"),
-		varyOrigin:    one(headerOrigin),
-		varyMethod:    one(headerReqMethod),
-		varyHeaders:   one(headerReqHeaders),
 		anyOrigin:     c.anyOrigin,
 		anyHeader:     c.anyHeader,
 		credsOn:       c.credentials,
@@ -131,7 +133,7 @@ func build(c *config) *policy {
 	}
 
 	for _, o := range c.origins {
-		p.origins[o] = one(o)
+		p.origins[o] = o
 	}
 
 	methods := c.methods
@@ -143,22 +145,22 @@ func build(c *config) *policy {
 		p.methods[m] = struct{}{}
 	}
 
-	p.allowMethods = one(joinUnique(methods))
+	p.allowMethods = joinUnique(methods)
 
 	if len(c.headers) > 0 {
 		for _, h := range c.headers {
 			p.headers[h] = struct{}{}
 		}
 
-		p.allowHeaders = one(joinUnique(c.headers))
+		p.allowHeaders = joinUnique(c.headers)
 	}
 
 	if len(c.expose) > 0 {
-		p.expose = one(joinUnique(c.expose))
+		p.expose = joinUnique(c.expose)
 	}
 
 	if seconds := int(c.maxAge.Seconds()); seconds > 0 {
-		p.maxAge = one(strconv.Itoa(seconds))
+		p.maxAge = strconv.Itoa(seconds)
 	}
 
 	return p
@@ -180,54 +182,42 @@ func joinUnique(list []string) string {
 }
 
 // sink is where the decision of the core goes: the header map of a response, or a huma context. It is a type
-// parameter of [serve] so that the call costs nothing.
+// parameter of the functions below so that the call costs nothing.
 type sink interface {
-	// set writes a value that the policy owns: the slice is shared by every response and is not changed afterwards.
-	set(name string, value []string)
-	// setText writes a value built for this request.
-	setText(name, value string)
-	// vary adds the token (the only element of the slice) to Vary, unless Vary already has it.
-	vary(token []string)
+	// set writes a value for the response: the sink makes its own copy, nothing is shared between responses.
+	set(name, value string)
+	// vary adds the token to Vary, unless Vary already has it.
+	vary(token string)
 }
 
-// outcome is what the middleware does with the request after the headers were written.
-type outcome int
+// request is what the core needs of a request that has an Origin header.
+type request struct {
+	origin     string
+	reqMethod  string
+	reqHeaders string
+	// single is false when the request has more than one Origin header: it is never allowed.
+	single bool
+}
 
-const (
-	// pass sends the request on to the handler.
-	pass outcome = iota
-	// allow answers the preflight request with 204.
-	allow
-	// refuse answers the preflight request with 403.
-	refuse
-)
+// preflight answers a preflight request (OPTIONS with a request method): the Vary of the answer, and for an allowed
+// one the grant. The handler never sees it.
+func preflight[S sink](p *policy, s S, r request) bool {
+	s.vary(headerOrigin)
+	s.vary(headerReqMethod)
+	s.vary(headerReqHeaders)
 
-// serve decides a request that has an Origin header. preflight is true for OPTIONS with a request method.
-func serve[S sink](p *policy, s S, origin string, preflight bool, reqMethod, reqHeaders string) outcome {
-	value, allowed := p.originValue(origin)
-
-	if !preflight {
-		if allowed {
-			grant(p, s, value)
-		}
-
-		return pass
-	}
-
-	s.vary(p.varyMethod)
-	s.vary(p.varyHeaders)
-
+	value, allowed := p.originValue(r)
 	if !allowed {
-		return refuse
+		return false
 	}
 
-	if _, ok := p.methods[reqMethod]; !ok {
-		return refuse
+	if _, ok := p.methods[r.reqMethod]; !ok {
+		return false
 	}
 
-	reflected, ok := p.checkHeaders(reqHeaders)
+	reflected, ok := p.checkHeaders(r.reqHeaders)
 	if !ok {
-		return refuse
+		return false
 	}
 
 	s.set(headerAllowOrigin, value)
@@ -235,44 +225,63 @@ func serve[S sink](p *policy, s S, origin string, preflight bool, reqMethod, req
 
 	switch {
 	case reflected != "":
-		s.setText(headerAllowHeaders, reflected)
-	case p.allowHeaders != nil && reqHeaders != "":
+		s.set(headerAllowHeaders, reflected)
+	case p.allowHeaders != "" && r.reqHeaders != "":
 		s.set(headerAllowHeaders, p.allowHeaders)
 	}
 
 	if p.credsOn {
-		s.set(headerAllowCreds, p.credentials)
+		s.set(headerAllowCreds, "true")
 	}
 
-	if p.maxAge != nil {
+	if p.maxAge != "" {
 		s.set(headerMaxAge, p.maxAge)
 	}
 
-	return allow
+	return true
 }
 
-// grant writes the headers of an allowed request that is not a preflight.
-func grant[S sink](p *policy, s S, origin []string) {
-	s.set(headerAllowOrigin, origin)
-
-	if p.credsOn {
-		s.set(headerAllowCreds, p.credentials)
+// commit writes the headers that every response carries once the handler is done with its own: Vary (unless varied
+// already: the huma form tracks what the handler wrote), and the grant of an allowed origin (empty value: none).
+func commit[S sink](p *policy, s S, value string, varied bool) {
+	if !varied {
+		s.vary(headerOrigin)
 	}
 
-	if p.expose != nil {
+	if value == "" {
+		return
+	}
+
+	s.set(headerAllowOrigin, value)
+
+	if p.credsOn {
+		s.set(headerAllowCreds, "true")
+	}
+
+	if p.expose != "" {
 		s.set(headerExpose, p.expose)
 	}
 }
 
 // originValue is the value of Access-Control-Allow-Origin for the origin of a request, and whether it is allowed.
-func (p *policy) originValue(origin string) ([]string, bool) {
-	if p.anyOrigin {
-		return p.star, true
+func (p *policy) originValue(r request) (string, bool) {
+	if !r.single {
+		return "", false
 	}
 
-	value, ok := p.origins[origin]
+	if p.anyOrigin {
+		return headerStar, true
+	}
+
+	value, ok := p.origins[r.origin]
 
 	return value, ok
+}
+
+// owned reports whether the name is a CORS response header (any Access-Control-* name, in any case): the middleware
+// owns them and the handler can not set them.
+func owned(name string) bool {
+	return len(name) > len(ownedPrefix) && strings.EqualFold(name[:len(ownedPrefix)], ownedPrefix)
 }
 
 // checkHeaders checks the Access-Control-Request-Headers of a preflight request. When any header is allowed it
@@ -326,7 +335,8 @@ func (p *policy) checkHeaders(list string) (string, bool) {
 
 // New returns the huma middleware. It returns the error of an invalid option or of a combination that is not safe
 // ([ErrOrigin], [ErrToken], [ErrMaxAge], [ErrCredentials], [ErrConflict]). The Origin and the request headers are the
-// first values of the request headers, as ctx.Header gives them.
+// first values of the request headers, as ctx.Header gives them; a request with more than one Origin header is never
+// allowed.
 func New(opts ...Option) (Middleware, error) {
 	p, err := newPolicy(opts)
 	if err != nil {
@@ -340,30 +350,68 @@ func New(opts ...Option) (Middleware, error) {
 			return
 		}
 
-		s := humaSink{ctx: ctx}
-		s.vary(p.varyOrigin)
+		r := request{origin: ctx.Header(headerOrigin)}
+		if r.origin != "" {
+			r.single = originLines(ctx) == 1
+			if ctx.Method() == http.MethodOptions {
+				r.reqMethod = ctx.Header(headerReqMethod)
+			}
+		}
 
-		origin := ctx.Header(headerOrigin)
-		if origin == "" {
-			next(ctx)
+		if r.reqMethod != "" {
+			r.reqHeaders = ctx.Header(headerReqHeaders)
+			ctx.SetStatus(preflightStatus(preflight(p, humaSink{ctx: ctx}, r)))
 
 			return
 		}
 
-		reqMethod := ""
-		if ctx.Method() == http.MethodOptions {
-			reqMethod = ctx.Header(headerReqMethod)
+		req := &humaRequest{p: p}
+		if r.origin != "" {
+			req.value, _ = p.originValue(r)
 		}
 
-		switch serve(p, s, origin, reqMethod != "", reqMethod, ctx.Header(headerReqHeaders)) {
-		case allow:
-			ctx.SetStatus(http.StatusNoContent)
-		case refuse:
-			ctx.SetStatus(http.StatusForbidden)
-		case pass:
-			next(ctx)
-		}
+		defer req.slot.Finish()
+
+		next(req.slot.Wrap(ctx, req))
 	}, nil
+}
+
+// preflightStatus is the status of the answer to a preflight request.
+func preflightStatus(allowed bool) int {
+	if allowed {
+		return http.StatusNoContent
+	}
+
+	return http.StatusForbidden
+}
+
+// httpRequestOf is what the core needs of a [net/http] request.
+func httpRequestOf(hr *http.Request) request {
+	var r request
+
+	if values := hr.Header[headerOrigin]; len(values) > 0 {
+		r.origin, r.single = values[0], len(values) == 1
+	}
+
+	if r.origin != "" && hr.Method == http.MethodOptions {
+		r.reqMethod = hr.Header.Get(headerReqMethod)
+		r.reqHeaders = hr.Header.Get(headerReqHeaders)
+	}
+
+	return r
+}
+
+// originLines is the number of Origin headers of the request.
+func originLines(ctx huma.Context) int {
+	n := 0
+
+	ctx.EachHeader(func(name, _ string) {
+		if strings.EqualFold(name, headerOrigin) {
+			n++
+		}
+	})
+
+	return n
 }
 
 // Handler returns the [net/http] middleware, with the same options and errors as [New]. Around the router it answers
@@ -375,40 +423,28 @@ func Handler(opts ...Option) (func(http.Handler) http.Handler, error) {
 	}
 
 	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		return http.HandlerFunc(func(w http.ResponseWriter, hr *http.Request) {
 			if p.grantsNothing {
-				next.ServeHTTP(w, r)
+				next.ServeHTTP(w, hr)
 
 				return
 			}
 
-			s := httpSink{h: w.Header()}
-			s.vary(p.varyOrigin)
-
-			origin := ""
-			if values := r.Header[headerOrigin]; len(values) > 0 {
-				origin = values[0]
-			}
-
-			if origin == "" {
-				next.ServeHTTP(w, r)
+			r := httpRequestOf(hr)
+			if r.reqMethod != "" {
+				w.WriteHeader(preflightStatus(preflight(p, &httpSink{h: w.Header()}, r)))
 
 				return
 			}
 
-			reqMethod := ""
-			if r.Method == http.MethodOptions {
-				reqMethod = r.Header.Get(headerReqMethod)
+			req := &httpRequest{p: p}
+			if r.origin != "" {
+				req.value, _ = p.originValue(r)
 			}
 
-			switch serve(p, s, origin, reqMethod != "", reqMethod, r.Header.Get(headerReqHeaders)) {
-			case allow:
-				w.WriteHeader(http.StatusNoContent)
-			case refuse:
-				w.WriteHeader(http.StatusForbidden)
-			case pass:
-				next.ServeHTTP(w, r)
-			}
+			defer req.slot.Finish()
+
+			next.ServeHTTP(req.slot.Wrap(w, req), hr)
 		})
 	}, nil
 }

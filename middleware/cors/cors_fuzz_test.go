@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/humatest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -23,20 +25,20 @@ func validHeaderValue(v string) bool {
 func FuzzCORS(f *testing.F) {
 	for _, s := range [][5]string{
 		{http.MethodGet, app, "", "", ""},
-		{http.MethodOptions, app, "POST", "content-type", ""},
+		{http.MethodOptions, app, "POST", typeName, ""},
 		{http.MethodOptions, nullText, http.MethodGet, "", ""},
-		{http.MethodOptions, evil, "PUT", "x-a\r\nX-B: c", ""}, {"POST", "https://APP.example.com", "", "", "x"},
-		{http.MethodOptions, "http://localhost:3000", "DELETE", strings.Repeat("a,", 100), ""},
+		{http.MethodOptions, evil, putText, "x-a\r\nX-B: c", ""}, {"POST", "https://APP.example.com", "", "", "x"},
+		{http.MethodOptions, "http://localhost:3000", deleteText, strings.Repeat("a,", 100), ""},
 	} {
 		f.Add(s[0], s[1], s[2], s[3], s[4])
 	}
 
 	configs := [][]cors.Option{
-		{cors.WithOrigins(app, nullText, "http://localhost:3000"), cors.WithHeaders("content-type")},
+		{cors.WithOrigins(app, nullText, "http://localhost:3000"), cors.WithHeaders(typeName)},
 		{
 			cors.WithOrigins(app),
 			cors.WithCredentials(),
-			cors.WithMethods("PUT", "DELETE"),
+			cors.WithMethods(putText, deleteText),
 			cors.WithExposeHeaders("ETag"),
 		},
 		{cors.WithAnyOrigin(), cors.WithAnyHeader()},
@@ -44,18 +46,72 @@ func FuzzCORS(f *testing.F) {
 	}
 
 	handlers := make([]func(http.Handler) http.Handler, len(configs))
+	humas := make([]cors.Middleware, len(configs))
+
 	for i, opts := range configs {
 		h, err := cors.Handler(opts...)
 		require.NoError(f, err)
 
 		handlers[i] = h
+
+		m, err := cors.New(opts...)
+		require.NoError(f, err)
+
+		humas[i] = m
 	}
 
 	f.Fuzz(func(t *testing.T, method, origin, reqMethod, reqHeaders, extra string) {
 		for i, handler := range handlers {
 			checkFuzzed(t, handler, i == len(configs)-1, method, origin, reqMethod, reqHeaders, extra)
+			checkAgree(t, handler, humas[i], method, origin, reqMethod, reqHeaders, extra)
 		}
 	})
+}
+
+// fuzzRequest is the request of the fuzz inputs: the Origin twice (the second one empty text is a second line too).
+func fuzzRequest(t *testing.T, method, origin, reqMethod, reqHeaders, extra string) *http.Request {
+	t.Helper()
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/x", http.NoBody)
+	req.Method = method
+
+	for name, value := range map[string]string{hOriginIn: origin, hReqM: reqMethod, hReqH: reqHeaders} {
+		if value != "" {
+			req.Header.Set(name, value)
+		}
+	}
+
+	req.Header.Add(hOriginIn, extra)
+
+	return req
+}
+
+// checkAgree sends the request through both forms and checks that they answer the same: the status, the CORS headers
+// and whether the handler was reached.
+func checkAgree(
+	t *testing.T,
+	handler func(http.Handler) http.Handler,
+	mw cors.Middleware,
+	method, origin, reqMethod, reqHeaders, extra string,
+) {
+	t.Helper()
+
+	plainReached, humaReached := false, false
+	plain := httptest.NewRecorder()
+	handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { plainReached = true })).
+		ServeHTTP(plain, fuzzRequest(t, method, origin, reqMethod, reqHeaders, extra))
+
+	viaHuma := httptest.NewRecorder()
+	mw(humatest.NewContext(
+		&huma.Operation{OperationID: "x", Path: "/x"},
+		fuzzRequest(t, method, origin, reqMethod, reqHeaders, extra),
+		viaHuma,
+	), func(huma.Context) { humaReached = true })
+
+	assert.Equal(t, plainReached, humaReached, "both forms reach the handler or neither")
+	assert.Equal(t, plain.Code, viaHuma.Code, "both forms answer the same status")
+	assert.Equal(t, relevantNormalized(plain.Result().Header), relevantNormalized(viaHuma.Result().Header),
+		"both forms write the same CORS headers")
 }
 
 // fuzzAllowed are the values that Access-Control-Allow-Origin may take in FuzzCORS.

@@ -68,12 +68,25 @@ func repoRules() testrules.Rules {
 		"middleware:TestReadme":     "cross-package: the README snippets mirror the compiled examples",
 		"middleware:TestCORSChain":  "cross-package: CORS and nosniff with recovery, etag, compression, metrics",
 	}
-	all := []string{"accesslog", "cleanpath", "compression", "etag", "logging", "metrics", "recovery", "tracing"}
+	all := []string{
+		"accesslog",
+		"cleanpath",
+		"compression",
+		"etag",
+		"logging",
+		"metrics",
+		"recovery",
+		"tracing",
+		"cors",
+		"nosniff",
+	}
 	for _, pkg := range all {
 		names["middleware/"+pkg+":TestAllocs"] = reasonTotal
 	}
 	serial["middleware/cleanpath/cleanpath_test.go:TestAllocs"] = reasonAllocs
-	for _, pkg := range []string{"accesslog", "compression", "etag", "logging", "metrics", "recovery", "tracing"} {
+	for _, pkg := range []string{
+		"accesslog", "compression", "cors", "etag", "logging", "metrics", "nosniff", "recovery", "tracing",
+	} {
 		serial["middleware/"+pkg+"/allocs_test.go:TestAllocs"] = reasonAllocs
 	}
 
@@ -82,7 +95,16 @@ func repoRules() testrules.Rules {
 			"the hijack on a real connection",
 	}
 
-	return testrules.Rules{Serial: serial, Names: names, Servers: servers}
+	const viaWrap = "an optional method of the wrapper, the rows of TestCtxSlot_Wrap and TestSlot_Wrap call it"
+	untested := map[string]string{}
+	for _, m := range []string{
+		"Context_AppendHeader", "Context_BodyWriter", "Context_SetHeader", "Context_SetStatus", "Context_WithContext",
+		"CtxSlot_Finish", "Slot_Finish",
+	} {
+		untested["internal/commitwriter:"+m] = viaWrap
+	}
+
+	return testrules.Rules{Serial: serial, Names: names, Servers: servers, Untested: untested}
 }
 
 type checkCase struct {

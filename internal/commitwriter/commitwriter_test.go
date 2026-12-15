@@ -1,0 +1,339 @@
+package commitwriter_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/humatest"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/blackbirdworks/huma-middleware/internal/commitwriter"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/writers"
+)
+
+// hook counts its calls and writes a header, as a middleware does.
+type hook struct {
+	filtered []string
+	commits  int
+	drop     bool
+}
+
+func (h *hook) Commit(hd http.Header) {
+	h.commits++
+	hd.Set("X-Committed", "yes")
+}
+
+func (h *hook) Filter(name, _ string, _ bool) bool {
+	h.filtered = append(h.filtered, name)
+
+	return !h.drop
+}
+
+func (h *hook) CommitCtx(ctx huma.Context) {
+	h.commits++
+	ctx.SetHeader("X-Committed", "yes")
+}
+
+func TestSlot_Wrap(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		use         func(w http.ResponseWriter)
+		name        string
+		wantCommits int
+	}{
+		{name: "nothing", use: func(http.ResponseWriter) {}},
+		{
+			name: "controller deadline",
+			use: func(w http.ResponseWriter) {
+				// the recorder has no deadline: the controller asks it through Unwrap and is told so
+				require.ErrorIs(t, http.NewResponseController(w).SetWriteDeadline(time.Time{}), http.ErrNotSupported)
+			},
+		},
+		{name: "interim status", use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusEarlyHints) }},
+		{name: "status", use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusAccepted) }, wantCommits: 1},
+		{
+			name: "interim then final", wantCommits: 1,
+			use: func(w http.ResponseWriter) { w.WriteHeader(http.StatusEarlyHints); w.WriteHeader(http.StatusOK) },
+		},
+		{name: "body", use: func(w http.ResponseWriter) { _, _ = w.Write([]byte("x")) }, wantCommits: 1},
+		{name: "string body", use: func(w http.ResponseWriter) { _, _ = io.WriteString(w, "x") }, wantCommits: 1},
+		{name: "twice", use: func(w http.ResponseWriter) { _, _ = w.Write(nil); _, _ = w.Write(nil) }, wantCommits: 1},
+		{
+			name: "flush", wantCommits: 1,
+			use: func(w http.ResponseWriter) {
+				f, ok := w.(http.Flusher)
+				assert.True(t, ok)
+				f.Flush()
+			},
+		},
+		{
+			name: "controller flush", wantCommits: 1,
+			use: func(w http.ResponseWriter) { require.NoError(t, http.NewResponseController(w).Flush()) },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				slot commitwriter.Slot
+				h    hook
+			)
+
+			rec := httptest.NewRecorder()
+			w := slot.Wrap(rec, &h)
+			_, isHijacker := w.(http.Hijacker)
+			_, isReaderFrom := w.(io.ReaderFrom)
+			assert.False(t, isHijacker)
+			assert.False(t, isReaderFrom)
+
+			tt.use(w)
+			assert.Equal(t, tt.wantCommits, h.commits)
+
+			slot.Finish()
+			assert.Equal(t, 1, h.commits, "a response that the handler did not start is committed when it returns")
+			assert.Equal(t, "yes", rec.Header().Get("X-Committed"))
+			slot.Finish()
+			assert.Equal(t, 1, h.commits, "never twice")
+		})
+	}
+
+	t.Run("hijack", checkHijack)
+
+	t.Run("read from", checkReadFrom)
+
+	t.Run("hijack and read from", checkBoth)
+}
+
+// plainWriter is a body writer that can not flush.
+type plainWriter struct{ w io.Writer }
+
+func (p plainWriter) Write(b []byte) (int, error) { return p.w.Write(b) } //nolint:wrapcheck // test double
+
+// errFlush is what a body writer with FlushError reports.
+var errFlush = errors.New("flush failed")
+
+type flushErrWriter struct{ plainWriter }
+
+func (flushErrWriter) FlushError() error { return errFlush }
+
+// hctx lets bodyCtx embed the huma context without the field shadowing its Context method.
+type hctx = huma.Context
+
+// bodyCtx is a huma context with the body writer of the test.
+type bodyCtx struct {
+	hctx
+
+	body io.Writer
+}
+
+func (b bodyCtx) BodyWriter() io.Writer { return b.body }
+
+func TestCtxSlot_Wrap(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		use         func(c huma.Context) error
+		body        func(rec *httptest.ResponseRecorder) io.Writer
+		wantErr     error
+		name        string
+		wantCommits int
+	}{
+		{name: "nothing", use: func(huma.Context) error { return nil }},
+		{
+			name: "interim status",
+			use: func(c huma.Context) error {
+				c.SetStatus(http.StatusEarlyHints)
+
+				return nil
+			},
+		},
+		{
+			name: "status", wantCommits: 1,
+			use: func(c huma.Context) error {
+				c.SetStatus(http.StatusAccepted)
+
+				return nil
+			},
+		},
+		{
+			name: "body", wantCommits: 1,
+			use: func(c huma.Context) error {
+				_, err := c.BodyWriter().Write([]byte("x"))
+
+				return err
+			},
+		},
+		{
+			name: "flush", wantCommits: 1,
+			use: func(c huma.Context) error {
+				return flusher(t, c.BodyWriter()).FlushError()
+			},
+		},
+		{
+			name: "flush error", wantCommits: 1, wantErr: errFlush,
+			body: func(*httptest.ResponseRecorder) io.Writer { return flushErrWriter{plainWriter{io.Discard}} },
+			use: func(c huma.Context) error {
+				return flusher(t, c.BodyWriter()).FlushError()
+			},
+		},
+		{
+			name: "flush not supported", wantErr: http.ErrNotSupported,
+			body: func(*httptest.ResponseRecorder) io.Writer { return plainWriter{io.Discard} },
+			use: func(c huma.Context) error {
+				return flusher(t, c.BodyWriter()).FlushError()
+			},
+		},
+		{
+			name: "derived context", wantCommits: 1,
+			use: func(c huma.Context) error {
+				c.SetHeader("X-Own", "1")
+				d := huma.WithContext(c, context.Background())
+				d.SetStatus(http.StatusOK)
+
+				return nil
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				slot commitwriter.CtxSlot
+				h    hook
+			)
+
+			rec := httptest.NewRecorder()
+
+			base := newCtx(
+				&huma.Operation{OperationID: "x", Path: "/"},
+				httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", http.NoBody),
+				rec,
+			)
+			if tt.body != nil {
+				base = bodyCtx{hctx: base, body: tt.body(rec)}
+			}
+
+			c := slot.Wrap(base, &h)
+			require.ErrorIs(t, tt.use(c), tt.wantErr)
+			assert.Equal(t, tt.wantCommits, h.commits)
+
+			slot.Finish()
+			assert.Equal(t, 1, h.commits)
+			slot.Finish()
+			assert.Equal(t, 1, h.commits)
+		})
+	}
+
+	t.Run("filter drops", checkFilter)
+}
+
+// flusher is the FlushError of a body writer.
+func flusher(t *testing.T, w io.Writer) interface{ FlushError() error } {
+	t.Helper()
+
+	f, ok := w.(interface{ FlushError() error })
+	require.True(t, ok)
+
+	return f
+}
+
+func checkHijack(t *testing.T) {
+	t.Parallel()
+
+	var (
+		slot commitwriter.Slot
+		h    hook
+	)
+
+	w := slot.Wrap(&writers.Hijacker{ResponseRecorder: httptest.NewRecorder()}, &h)
+	hj, ok := w.(http.Hijacker)
+	require.True(t, ok)
+	_, isReaderFrom := w.(io.ReaderFrom)
+	assert.False(t, isReaderFrom)
+	_, _, err := hj.Hijack()
+	require.NoError(t, err)
+	assert.Equal(t, 1, h.commits)
+}
+
+func checkReadFrom(t *testing.T) {
+	t.Parallel()
+
+	var (
+		slot  commitwriter.Slot
+		h     hook
+		calls int
+	)
+
+	w := slot.Wrap(writers.ReaderFrom{ResponseRecorder: httptest.NewRecorder(), Calls: &calls}, &h)
+	_, isHijacker := w.(http.Hijacker)
+	assert.False(t, isHijacker)
+	rf, ok := w.(io.ReaderFrom)
+	require.True(t, ok)
+	_, err := rf.ReadFrom(strings.NewReader("abc"))
+	require.NoError(t, err)
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, 1, h.commits)
+}
+
+func checkBoth(t *testing.T) {
+	t.Parallel()
+
+	var (
+		slot  commitwriter.Slot
+		h     hook
+		calls int
+	)
+
+	w := slot.Wrap(
+		writers.Both{Hijacker: &writers.Hijacker{ResponseRecorder: httptest.NewRecorder()}, Calls: &calls},
+		&h,
+	)
+	hj, isHijacker := w.(http.Hijacker)
+	require.True(t, isHijacker)
+	rf, isReaderFrom := w.(io.ReaderFrom)
+	require.True(t, isReaderFrom)
+	_, err := rf.ReadFrom(strings.NewReader("abc"))
+	require.NoError(t, err)
+	_, _, err = hj.Hijack()
+	require.NoError(t, err)
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, 1, h.commits)
+}
+
+func checkFilter(t *testing.T) {
+	t.Parallel()
+
+	var (
+		slot commitwriter.CtxSlot
+		h    = hook{drop: true}
+	)
+
+	rec := httptest.NewRecorder()
+	c := slot.Wrap(humatest.NewContext(
+		&huma.Operation{OperationID: "x", Path: "/"},
+		httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/", http.NoBody),
+		rec,
+	), &h)
+	c.SetHeader("X-A", "1")
+	c.AppendHeader("X-B", "2")
+
+	assert.Equal(t, []string{"X-A", "X-B"}, h.filtered)
+	assert.Empty(t, rec.Header().Values("X-A"))
+	assert.Empty(t, rec.Header().Values("X-B"))
+}
+
+// newCtx is a huma context over the request and the recorder.
+func newCtx(op *huma.Operation, req *http.Request, rec *httptest.ResponseRecorder) huma.Context {
+	return humatest.NewContext(op, req, rec)
+}

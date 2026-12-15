@@ -10,27 +10,32 @@ import (
 	"strings"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
+
 	"github.com/blackbirdworks/huma-middleware/middleware/cors"
 )
 
 const (
-	app       = "https://app.example.com"
-	evil      = "https://evil.example"
-	hOriginIn = "Origin"
-	nullText  = "null"
-	trueText  = "true"
-	postText  = "POST"
-	listGHP   = "GET, HEAD, POST"
-	typeName  = "content-type"
-	hVary     = "Vary"
-	hOrigin   = "Access-Control-Allow-Origin"
-	hCreds    = "Access-Control-Allow-Credentials"
-	hMethods  = "Access-Control-Allow-Methods"
-	hHeaders  = "Access-Control-Allow-Headers"
-	hExpose   = "Access-Control-Expose-Headers"
-	hMaxAge   = "Access-Control-Max-Age"
-	hReqM     = "Access-Control-Request-Method"
-	hReqH     = "Access-Control-Request-Headers"
+	app        = "https://app.example.com"
+	evil       = "https://evil.example"
+	hOriginIn  = "Origin"
+	nullText   = "null"
+	trueText   = "true"
+	postText   = "POST"
+	listGHP    = "GET, HEAD, POST"
+	typeName   = "content-type"
+	putText    = "PUT"
+	deleteText = "DELETE"
+	headerA    = "x-a"
+	hVary      = "Vary"
+	hOrigin    = "Access-Control-Allow-Origin"
+	hCreds     = "Access-Control-Allow-Credentials"
+	hMethods   = "Access-Control-Allow-Methods"
+	hHeaders   = "Access-Control-Allow-Headers"
+	hExpose    = "Access-Control-Expose-Headers"
+	hMaxAge    = "Access-Control-Max-Age"
+	hReqM      = "Access-Control-Request-Method"
+	hReqH      = "Access-Control-Request-Headers"
 )
 
 // corsHeaders are the response headers that CORS decides.
@@ -74,10 +79,16 @@ func relevantNormalized(h http.Header) map[string][]string {
 
 // row is one request through the middleware, shared by the huma form and the net/http form.
 type row struct {
+	// plain and huma are what the handler does in each form (nil: it answers 200).
+	plain func(w http.ResponseWriter)
+	huma  func(c huma.Context)
+	// more are further Origin header lines of the request.
+	more    []string
 	vary    []string
 	req     map[string]string
 	want    map[string][]string
 	name    string
+	body    string
 	method  string
 	opts    []cors.Option
 	status  int
@@ -91,6 +102,16 @@ func newRequest(method string, headers map[string]string) *http.Request {
 	}
 
 	return r
+}
+
+// request is the request of the row.
+func (r row) request() *http.Request {
+	req := newRequest(r.method, r.req)
+	for _, o := range r.more {
+		req.Header.Add(hOriginIn, o)
+	}
+
+	return req
 }
 
 // names makes n distinct header names, for the preflight that asks for too many.
@@ -330,12 +351,12 @@ func rows3() []row {
 			name:   "preflight method not allowed",
 			opts:   opts(),
 			method: options,
-			req:    preflight(map[string]string{hReqM: "PUT"}),
+			req:    preflight(map[string]string{hReqM: putText}),
 			status: 403,
 			want:   deniedWant(),
 		},
 		{
-			name: "preflight method in other case", opts: opts(cors.WithMethods("PUT")), method: options,
+			name: "preflight method in other case", opts: opts(cors.WithMethods(putText)), method: options,
 			req: preflight(map[string]string{hReqM: "put"}), status: 403, want: deniedWant(),
 		},
 	}
@@ -344,9 +365,12 @@ func rows3() []row {
 func rows4() []row {
 	return []row{
 		{
-			name: "preflight methods listed", opts: opts(cors.WithMethods("PUT", "DELETE", "PUT")), method: options,
-			req: preflight(map[string]string{hReqM: "DELETE"}), status: 204,
-			want: map[string][]string{hVary: pfVary(), hOrigin: {app}, hMethods: {"PUT, DELETE"}, hMaxAge: {"600"}},
+			name:   "preflight methods listed",
+			opts:   opts(cors.WithMethods(putText, deleteText, putText)),
+			method: options,
+			req:    preflight(map[string]string{hReqM: deleteText}),
+			status: 204,
+			want:   map[string][]string{hVary: pfVary(), hOrigin: {app}, hMethods: {"PUT, DELETE"}, hMaxAge: {"600"}},
 		},
 		{
 			name:   "preflight header allowed in other case",
@@ -375,7 +399,7 @@ func rows4() []row {
 		{
 			name: "preflight empty names", opts: opts(cors.WithHeaders("X-A")), method: options,
 			req: preflight(map[string]string{hReqH: " , x-a ,,"}), status: 204,
-			want: preflightOK(map[string][]string{hHeaders: {"x-a"}}),
+			want: preflightOK(map[string][]string{hHeaders: {headerA}}),
 		},
 		{
 			name: "preflight any header", opts: opts(cors.WithAnyHeader()), method: options,
@@ -500,5 +524,9 @@ func rows6() []row {
 }
 
 func sharedRows() []row {
+	return slices.Concat(baseRows(), attackRows())
+}
+
+func baseRows() []row {
 	return slices.Concat(rows1(), rows2(), rows3(), rows4(), rows5(), rows6())
 }

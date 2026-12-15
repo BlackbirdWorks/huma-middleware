@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -19,8 +20,10 @@ import (
 
 	"github.com/blackbirdworks/huma-middleware/middleware/accesslog"
 	"github.com/blackbirdworks/huma-middleware/middleware/cleanpath"
+	"github.com/blackbirdworks/huma-middleware/middleware/cors"
 	"github.com/blackbirdworks/huma-middleware/middleware/logging"
 	"github.com/blackbirdworks/huma-middleware/middleware/metrics"
+	"github.com/blackbirdworks/huma-middleware/middleware/nosniff"
 	"github.com/blackbirdworks/huma-middleware/middleware/recovery"
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
 )
@@ -157,6 +160,8 @@ func BenchmarkChain(b *testing.B) {
 		l.LogAttrs(ctx, slog.LevelInfo, "request", slog.Int("status", r.Status), slog.String("route", r.Route))
 	})
 	skip := accesslog.WithRequestSkip(func(r *http.Request) bool { return r.URL.Path == "/health" })
+	run("plain/noop/small-cors-nosniff", chainCORS(b, chainPlain(noop, chainSmall)), "")
+	run("plain/noop/small-cors-nosniff-origin", chainCORS(b, chainPlain(noop, chainSmall)), "")
 	run("plain/noop/small-metrics", chainMetrics(b, noop, chainSmall), "")
 	run("plain/never/small-record-func", chainPlain(chainTracers()[1].tp, chainSmall, recFn, skip), "")
 	run("plain/noop/bulk", chainPlain(noop, chainBulk), "")
@@ -165,9 +170,22 @@ func BenchmarkChain(b *testing.B) {
 	run("huma/always/bulk-gzip", chainHuma(b, always, chainBulk), encGzip)
 }
 
+// chainCORS puts nosniff and CORS (an allowed origin) outside a chain, as the README orders them.
+func chainCORS(tb testing.TB, h http.Handler) http.Handler {
+	tb.Helper()
+
+	mw, err := cors.Handler(cors.WithOrigins("https://app.example.com"))
+	require.NoError(tb, err)
+
+	return nosniff.Handler()(mw(h))
+}
+
 func runChain(b *testing.B, h http.Handler, ae string) {
 	b.Helper()
 	req := chainRequest("/v1/items", ae)
+	if strings.HasSuffix(b.Name(), "-origin") {
+		req.Header.Set("Origin", "https://app.example.com")
+	}
 	w := nullWriter{h: http.Header{}}
 	b.ReportAllocs()
 	for b.Loop() {

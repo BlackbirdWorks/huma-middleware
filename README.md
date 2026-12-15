@@ -811,15 +811,23 @@ func ExampleNew() {
 }
 ```
 
+The CORS headers belong to the middleware: they are written when the response headers are sent, after the handler, and
+the handler can not wipe the `Vary: Origin` (a `Header().Set("Vary", ...)` keeps it), nor set an `Access-Control-*`
+header of its own (the `net/http` form removes it in any case of the name, the huma form drops the write). A request with
+more than one `Origin` line is never allowed, and no header value is shared between responses, so nothing a handler
+writes into a header reaches another request.
+
 Order: put CORS (and `nosniff`) outside everything that can answer on its own, so that the 401 of an authentication layer,
 a 304, a 429, a router 404 and the 500 of a recovered panic carry the headers (a browser hides the status of an answer
-without them): `nosniff`, `cors`, then metrics, logging, recovery and the rest. A CORS middleware inside `recovery` loses
-its headers on the 500 that recovery writes.
+without them): `nosniff`, `cors`, then metrics, logging, recovery and the rest. A panic that passes through CORS to a
+recovery further out still leaves the headers on the 500.
 
 ## nosniff
 
 `nosniff.Handler()` (around the router) and `nosniff.New()` (huma) set `X-Content-Type-Options: nosniff` on every
-response with a single header set, never twice. It is the only header the package sets.
+response, never twice, written when the headers are sent: a handler can not turn it off by setting another value or
+deleting it (in the huma form its write is dropped). It costs one allocation per request and is the only header the
+package sets.
 
 <!-- example: nosniff ExampleHandler -->
 ```go

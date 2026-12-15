@@ -29,7 +29,6 @@ const (
 	defaultPortHTTP  = 80
 	defaultPortHTTPS = 443
 	maxPort          = 65535
-	headerStar       = "*"
 )
 
 var (
@@ -76,6 +75,8 @@ type config struct {
 // `https://example.com:443` from a client that is not a browser is not allowed for `https://example.com`: no match is
 // the safe side). Called more than once the lists add up. An invalid entry is [ErrOrigin] at construction.
 func WithOrigins(origins ...string) Option {
+	origins = slices.Clone(origins)
+
 	return func(c *config) error {
 		for _, origin := range origins {
 			canonical, err := canonicalOrigin(origin)
@@ -107,6 +108,8 @@ func WithAnyOrigin() Option {
 // so are CONNECT, TRACE and TRACK, which a browser never sends across origins ([ErrToken]). Called more than once the
 // lists add up.
 func WithMethods(methods ...string) Option {
+	methods = slices.Clone(methods)
+
 	return func(c *config) error {
 		for _, method := range methods {
 			if !isToken(method) || method == headerStar ||
@@ -128,6 +131,8 @@ func WithMethods(methods ...string) Option {
 // (Content-Type: application/json, Authorization, a custom header) is refused until it is named here. Each name is an
 // HTTP token ([ErrToken]); `*` is refused, see [WithAnyHeader]. Called more than once the lists add up.
 func WithHeaders(headers ...string) Option {
+	headers = slices.Clone(headers)
+
 	return func(c *config) error {
 		for _, header := range headers {
 			if !isToken(header) || header == headerStar {
@@ -157,6 +162,8 @@ func WithAnyHeader() Option {
 // (Access-Control-Expose-Headers). Each name is an HTTP token ([ErrToken]); `*` is refused. Called more than once the
 // lists add up.
 func WithExposeHeaders(headers ...string) Option {
+	headers = slices.Clone(headers)
+
 	return func(c *config) error {
 		for _, header := range headers {
 			if !isToken(header) || header == headerStar {

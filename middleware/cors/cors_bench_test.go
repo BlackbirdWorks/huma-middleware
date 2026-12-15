@@ -3,6 +3,7 @@ package cors_test
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"testing"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -21,10 +22,16 @@ func (d *discard) WriteHeader(int)             {}
 // BenchmarkCORS measures a request with no Origin, one from an allowed origin and a preflight, in both forms.
 func BenchmarkCORS(b *testing.B) {
 	opts := []cors.Option{cors.WithOrigins(app, "https://other.example.com"), cors.WithHeaders("Content-Type")}
+	hundred := make([]string, 100)
+	for i := range hundred {
+		hundred[i] = "X-Field-" + strconv.Itoa(i)
+	}
+
 	rows := []struct {
 		headers map[string]string
 		name    string
 		method  string
+		vary    []string
 	}{
 		{name: "no origin", method: http.MethodGet},
 		{name: "allowed origin", method: http.MethodGet, headers: map[string]string{hOriginIn: app}},
@@ -33,8 +40,13 @@ func BenchmarkCORS(b *testing.B) {
 			method:  http.MethodGet,
 			headers: map[string]string{hOriginIn: evil},
 		},
+		{name: "64 KiB origin", method: http.MethodGet, headers: map[string]string{hOriginIn: hostileOrigins()[24]}},
+		{name: "100 vary lines", method: http.MethodGet, headers: map[string]string{hOriginIn: app}, vary: hundred},
+		{name: "preflight 64 names", method: http.MethodOptions, headers: map[string]string{
+			hOriginIn: app, hReqM: postText, hReqH: names(cors.MaxRequestHeaders),
+		}},
 		{name: "preflight", method: http.MethodOptions, headers: map[string]string{
-			hOriginIn: app, hReqM: postText, hReqH: "content-type",
+			hOriginIn: app, hReqM: postText, hReqH: typeName,
 		}},
 	}
 
@@ -53,6 +65,11 @@ func BenchmarkCORS(b *testing.B) {
 
 			for b.Loop() {
 				clear(hdr)
+
+				if tt.vary != nil {
+					hdr[hVary] = tt.vary
+				}
+
 				h.ServeHTTP(w, req)
 			}
 		})
