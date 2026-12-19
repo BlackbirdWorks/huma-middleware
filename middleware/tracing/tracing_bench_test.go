@@ -12,6 +12,7 @@ import (
 	"github.com/danielgtaylor/huma/v2/humatest"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 
@@ -105,5 +106,54 @@ func BenchmarkTracingPanicPath(b *testing.B) {
 			defer func() { _ = recover() }()
 			mw(hctx, func(huma.Context) { panic("boom") })
 		}()
+	}
+}
+
+// BenchmarkHandler is the cost of [tracing.Handler] around a mux, for the four ways a request meets the sampler.
+func BenchmarkHandler(b *testing.B) {
+	remoteUnsampled := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+	tests := []struct {
+		name        string
+		sampler     sdktrace.Sampler
+		opts        []tracing.Option
+		traceparent string
+	}{
+		{name: "bare"},
+		{name: "never metrics off", sampler: sdktrace.NeverSample(), opts: []tracing.Option{tracing.WithMeterProvider(metricnoop.NewMeterProvider())}},
+		{name: "never metrics on", sampler: sdktrace.NeverSample(), opts: []tracing.Option{tracing.WithMeterProvider(sdkmetric.NewMeterProvider())}},
+		{name: "always metrics off", sampler: sdktrace.AlwaysSample(), opts: []tracing.Option{tracing.WithMeterProvider(metricnoop.NewMeterProvider())}},
+		{
+			name:    "parent unsampled trusted",
+			sampler: sdktrace.ParentBased(sdktrace.AlwaysSample()),
+			opts: []tracing.Option{
+				tracing.WithMeterProvider(metricnoop.NewMeterProvider()),
+				tracing.WithTrustedCaller(),
+			},
+			traceparent: remoteUnsampled,
+		},
+	}
+	for _, tt := range tests {
+		b.Run(tt.name, func(b *testing.B) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /users/{id}", func(http.ResponseWriter, *http.Request) {})
+			var h http.Handler = mux
+			if tt.sampler != nil {
+				tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(tt.sampler))
+				b.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+				h = tracing.Handler(mux, append(tt.opts, tracing.WithTracerProvider(tp))...)
+			}
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/users/42?a=b", http.NoBody)
+			req.Header.Set("User-Agent", "bench")
+			if tt.traceparent != "" {
+				req.Header.Set("Traceparent", tt.traceparent)
+			}
+			w := discardWriter{h: http.Header{}}
+			b.ReportAllocs()
+			for b.Loop() {
+				clear(w.h)
+				req.Pattern = ""
+				h.ServeHTTP(w, req)
+			}
+		})
 	}
 }

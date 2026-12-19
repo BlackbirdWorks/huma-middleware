@@ -62,7 +62,6 @@ import (
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
@@ -72,10 +71,6 @@ import (
 	"github.com/blackbirdworks/huma-middleware/internal/reqlog"
 	"github.com/blackbirdworks/huma-middleware/internal/startwriter"
 )
-
-// operationName is the otelhttp "operation" argument. It is unused because the
-// span name always comes from the span name formatter.
-const operationName = "huma"
 
 type callKey struct{}
 
@@ -146,7 +141,8 @@ func newCall(keys []string) *call {
 
 // newMiddleware builds the huma middleware.
 func newMiddleware(cfg *config, keys []string) Middleware {
-	inner := otelhttp.NewHandler(http.HandlerFunc(serveCall), operationName, cfg.otelOptions(false)...)
+	srv := newServer(cfg, false)
+	inner := http.HandlerFunc(serveCall)
 
 	return func(hctx huma.Context, next func(huma.Context)) {
 		route := routeOf(hctx)
@@ -160,7 +156,7 @@ func newMiddleware(cfg *config, keys []string) Middleware {
 		c.fill(hctx, next, route, keys, cfg.trusted)
 
 		r := c.req.WithContext(context.WithValue(hctx.Context(), callKey{}, c))
-		inner.ServeHTTP(c, r)
+		srv.serve(c, r, inner, nil, firstEntry(c.hdr.Get(forwardedFor)))
 		if c.panicked {
 			panic(c.panicValue)
 		}
@@ -293,39 +289,16 @@ func Handler(next http.Handler, opts ...Option) http.Handler {
 		return next
 	}
 
-	inner := otelhttp.NewHandler(
-		recordingHandler(next, cfg.nameFormatter),
-		operationName,
-		cfg.otelOptions(true)...)
+	srv := newServer(cfg, true)
+	traced := recordingHandler(next, cfg.nameFormatter)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// otelhttp serves a copy of the request, on which the router sets the pattern and a handler
-		// parses the multipart form: give both back to the request this handler received, so the
-		// wrappers around it (and net/http, for the upload files) see them.
-		h := &routeHolder{}
-		r2 := r.WithContext(context.WithValue(r.Context(), routeKey{}, h))
-		if lines := r.Header[forwardedFor]; len(lines) > 0 {
-			// otelhttp reads the client from the first entry, before the sampler runs: it is given a request whose header
-			// holds the entry that can be believed (none: the peer), and recordingHandler gives the application the
-			// original header
-			h.header = r.Header
-			r2.Header = r.Header.Clone()
-			r2.Header.Del(forwardedFor)
-			if cfg.trusted {
-				if client := forwardedClient(lines[len(lines)-1]); client != "" {
-					r2.Header.Set(forwardedFor, client)
-				}
-			}
+		client := ""
+		if lines := r.Header[forwardedFor]; cfg.trusted && len(lines) > 0 {
+			// the client is the entry that can be believed (none: the peer); without trust the header is not read
+			client = forwardedClient(lines[len(lines)-1])
 		}
-		defer func() {
-			if r2.MultipartForm != nil {
-				r.MultipartForm = r2.MultipartForm
-			}
-			if h.pattern != "" {
-				r.Pattern = h.pattern
-			}
-		}()
-		inner.ServeHTTP(w, r2)
+		srv.serve(w, r, traced, &routeHolder{}, client)
 	})
 }
 
@@ -333,9 +306,6 @@ type routeKey struct{}
 
 // routeHolder carries the routing pattern out of the request copy of otelhttp.
 type routeHolder struct {
-	pattern string
-	// header is the header of the request as the client sent it, when the one of the request that otelhttp got differs.
-	header http.Header
 	// slot is the storage of the writer that notes whether the response started, held here so that it costs no
 	// allocation of its own when the logging middleware is not outside this one.
 	slot startwriter.Slot
@@ -371,13 +341,9 @@ func recordingHandler(next http.Handler, formatter func(method, route string) st
 		// Only Handler builds this handler, and it always puts the holder in the context.
 		h, _ := r.Context().Value(routeKey{}).(*routeHolder)
 		w, slot := reqlog.WrapStartIn(r.Context(), rw, &h.slot)
-		if h.header != nil {
-			r.Header = h.header
-		}
 		// The mux sets r.Pattern on this request while routing, after the span started: put the
 		// route on the span too (otelhttp only uses it for the span name and the metrics).
 		defer setRoute(trace.SpanFromContext(r.Context()), r)
-		defer func() { h.pattern = r.Pattern }()
 		defer func() {
 			if v := recover(); v != nil {
 				// otelhttp names the span after the handler returns, not after it panicked or aborted.
@@ -500,4 +466,12 @@ func (c *call) addHeader(name, value string) {
 	c.vals[c.used][0] = value
 	c.hdr[key] = c.vals[c.used][:]
 	c.used++
+}
+
+// firstEntry is the first entry of an X-Forwarded-For value: what the view of [New] holds is one address that can be
+// believed, or nothing.
+func firstEntry(value string) string {
+	entry, _, _ := strings.Cut(value, ",")
+
+	return entry
 }
