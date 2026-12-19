@@ -6,7 +6,7 @@ own package, so an application links only the dependencies of the ones it uses.
 | Package | What | Kind |
 | --- | --- | --- |
 | `middleware/cleanpath` | Cleans the request path (`//a/../b` to `/b`) before routing | `net/http` middleware, in front of the router |
-| `middleware/tracing` | OpenTelemetry server spans and HTTP server metrics, through `otelhttp` | huma middleware |
+| `middleware/tracing` | OpenTelemetry server spans and the HTTP server duration metric | huma middleware |
 | `middleware/logging` | Request-scoped `log/slog` logger in the context, with enrichment | huma middleware |
 | `middleware/accesslog` | One access log record per request | huma middleware |
 | `middleware/recovery` | Recovers panics: logs them, marks the span, answers 500 | huma middleware |
@@ -32,7 +32,7 @@ go get github.com/blackbirdworks/huma-middleware
 
 ## tracing
 
-OpenTelemetry server spans and the otelhttp HTTP server metrics for a huma API, reusing `otelhttp`. Spans are named
+OpenTelemetry server spans and the HTTP server request duration metric for a huma API (the attributes and the metric are the ones `otelhttp` exports; the package no longer calls it). Spans are named
 `METHOD /route/{template}`, continue the incoming `traceparent`, and are visible to handlers through the context; 5xx
 sets the span status to error. The server span carries `http.route` in both forms (for `Handler` it is taken from the
 `ServeMux` pattern after routing, without the method and host); an unmatched request has none and a low-cardinality
@@ -67,8 +67,11 @@ func ExampleNew() {
 
 Options: `WithTracerProvider`, `WithMeterProvider`, `WithPropagators`, `WithSpanNameFormatter(func(method, route string) string)`,
 `WithFilter(func(huma.Context) bool)`, `WithRequestFilter` (for `Handler`), `WithSkipOperations(ids...)`,
-`WithSkipPaths(routes...)`, `WithTrustedCaller()`, `WithServerName`, `WithSpanOptions`, `WithEnabled`, `WithLogger`.
+`WithSkipPaths(routes...)`, `WithTrustedCaller()`, `WithServerName`, `WithSpanOptions`, `WithEnabled`, `WithLogger`, `WithoutMetrics()`.
 `tracing.Handler(next, opts...)` is the same for plain `net/http` routes.
+`WithoutMetrics()` turns the duration metric off. A request that is not sampled and has the metrics off keeps the response
+writer it was given and costs about 11 allocations over the bare handler (a no-op meter provider does the same); with
+the metrics on, or when the request is sampled, a small writer wrapper notes the status and the sizes.
 
 On the public internet a client chooses its `traceparent` and `X-Forwarded-For`. By default every request therefore starts a
 new trace (the incoming one is a link) and `client.address` is the peer of the connection. `WithTrustedCaller()` continues
@@ -83,12 +86,12 @@ option `WithPublicEndpoint` is removed; the old default (continue the trace) is 
 
 **Panics.** When the rest of the chain panics, the panic is recorded on the span (exception event with the stack and
 error status), the span is ended, and the panic continues with its original value for a
-recovery middleware to answer. Status code 500 is set on the span, and reported to otelhttp for its metrics, only when
+recovery middleware to answer. Status code 500 is set on the span, and reported to the metrics, only when
 the response had not started; after a started response the real status stays. In the huma form (`tracing.New`),
 "started" means a final status was set on the huma context: a handler that writes a body without setting a status, and
 then panics, is not seen as started (the span gets the 500 although the client got a 200). In `tracing.Handler`, a
 final status, a body write, a flush, a `ReadFrom` copy or a hijack count. `http.ErrAbortHandler` is passed through
-unrecorded. `tracing.Handler` records the panic the same way but cannot report a status to otelhttp without writing a
+unrecorded. `tracing.Handler` records the panic the same way but cannot report a status to the metrics without writing a
 500 itself, so that request is missing from the metrics.
 
 **Disabled.** When both providers are no-op the middleware is a pass-through: it adds no allocation, and logs one line at construction (level Info, through `WithLogger`, `slog.Default()` when nil).
@@ -118,12 +121,12 @@ only one of the two being a no-op (it then works normally). Pass providers expli
 propagator declares are copied into the view; without it every request header is visible to the global propagator,
 so one registered after the middleware was built still works.
 
-How it reuses otelhttp: one `otelhttp` handler is built at construction. Per request the middleware fills an
+How it works: one instrumentation core is built at construction. Per request the middleware fills an
 `http.Request` view (allocated for each request, never reused) of the `huma.Context` (method, URL, host, remote address, protocol, TLS, the propagator headers,
-`User-Agent`, `X-Forwarded-For`, and the route as the request `Pattern`, which is how otelhttp learns `http.route`),
-the inner handler calls the rest of the chain, and reports `ctx.Status()` back to otelhttp.
+`User-Agent`, `X-Forwarded-For`, and the route as the request `Pattern`, which is how the core learns `http.route`),
+the inner handler calls the rest of the chain, and reports `ctx.Status()` back to the core.
 
-Limits compared with otelhttp on a real handler: request and response body sizes are 0 (huma reads and writes the
+Limits compared with the otelhttp handler on a real handler: request and response body sizes are 0 (huma reads and writes the
 bodies); `WithMessageEvents` is not available; requests that do not reach huma (404, 405, raw `net/http` routes) are not
 seen, wrap those with `tracing.Handler`.
 
@@ -1008,9 +1011,9 @@ How to read it, per middleware (allocations on top of `bare`):
   encoder comes from the store of free encoders, so a compressed response costs about 27 µs and 10 kB with gzip on one CPU (`BenchmarkGzip -cpu 1`; a little more when a
   garbage collection has emptied the pool), not the 1 to 2 MB of a new encoder).
 - `cleanpath` adds 0 on a clean path, including an encoded one, and 2 on a rewrite (the request copy and the new path).
-- `tracing` adds 0 when disabled or filtered. An enabled middleware adds 38 in all: 10 of its own, which its
-  design needs (the view of the request with its header maps, the context value, the request copy handed to otelhttp and huma's two context wrappers), and the rest
-  `otelhttp`'s.
+- `tracing` adds 0 when disabled or filtered. An enabled `New` adds 20 on a request that is not sampled and 28 on a
+  recorded one, mostly the OpenTelemetry SDK's own. `Handler` with the sampler never sampling and the metrics off
+  (`WithoutMetrics()`) adds 11 over the bare handler (12 in all): the response writer is not wrapped then.
 
 Nothing that a handler, a callback or the framework can hold is pooled: the response wrapper, the guard and the view
 are made for each request. The one pool kept is the compression encoder, which no handler can reach (see "Encoder

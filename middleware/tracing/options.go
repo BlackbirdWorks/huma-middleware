@@ -51,13 +51,13 @@ func newConfig(opts []Option) *config {
 }
 
 // WithTracerProvider sets the tracer provider. The default is the global one,
-// as in otelhttp.
+// as in OpenTelemetry instrumentation generally.
 func WithTracerProvider(tp trace.TracerProvider) Option {
 	return func(c *config) { c.tracerProvider = tp }
 }
 
-// WithMeterProvider sets the meter provider used for the otelhttp HTTP server
-// metrics. The default is the global one.
+// WithMeterProvider sets the meter provider used for the HTTP server
+// request duration metric. The default is the global one.
 func WithMeterProvider(mp metric.MeterProvider) Option {
 	return func(c *config) { c.meterProvider = mp }
 }

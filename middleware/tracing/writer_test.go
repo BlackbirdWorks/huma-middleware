@@ -78,6 +78,9 @@ func (p unwrapProbe) Unwrap() http.ResponseWriter { return p.ResponseWriter }
 // nilText is what fmt prints for a nil error.
 const nilText = "<nil>"
 
+// copiedFive is what the handler reports after it copied "hello" into the writer.
+const copiedFive = "5 <nil>"
+
 // writerCase is one writer below the instrumentation and what the handler does with the writer it gets.
 type writerCase struct {
 	name       string
@@ -195,7 +198,7 @@ func copyCases() []writerCase {
 
 				return fmt.Sprint(n, err)
 			},
-			want:       "5 <nil>",
+			want:       copiedFive,
 			wantCalls:  []string{"write"},
 			wantStatus: "200",
 			wantSize:   "5",
@@ -212,43 +215,8 @@ func copyCases() []writerCase {
 
 				return fmt.Sprint(n, err)
 			},
-			want:       "5 <nil>",
+			want:       copiedFive,
 			wantCalls:  []string{"write"},
-			wantStatus: "200",
-			wantSize:   "5",
-		},
-		{
-			name: "read from with support",
-			build: func() (http.ResponseWriter, *[]string) {
-				p := newProbe()
-
-				return readFromProbe{p}, p.calls
-			},
-			handle: func(w http.ResponseWriter) string {
-				n, err := io.Copy(w, struct{ io.Reader }{strings.NewReader("hello")}) // no WriterTo: ReadFrom is used
-
-				return fmt.Sprint(n, err)
-			},
-			want:       "5 <nil>",
-			wantCalls:  []string{"readfrom"},
-			wantStatus: "200",
-			wantSize:   "5",
-		},
-		{
-			name: "hijack and read from",
-			build: func() (http.ResponseWriter, *[]string) {
-				p := newProbe()
-
-				return bothProbe{p}, p.calls
-			},
-			handle: func(w http.ResponseWriter) string {
-				_, hijacker := w.(http.Hijacker)
-				n, err := io.Copy(w, struct{ io.Reader }{strings.NewReader("hello")}) // no WriterTo: ReadFrom is used
-
-				return fmt.Sprint(hijacker, n, err)
-			},
-			want:       "true 5 <nil>",
-			wantCalls:  []string{"readfrom"},
 			wantStatus: "200",
 			wantSize:   "5",
 		},
@@ -287,12 +255,53 @@ func copyCases() []writerCase {
 	}
 }
 
+// readFromCases are the cases of a writer below that is an [io.ReaderFrom].
+func readFromCases() []writerCase {
+	return []writerCase{
+		{
+			name: "read from with support",
+			build: func() (http.ResponseWriter, *[]string) {
+				p := newProbe()
+
+				return readFromProbe{p}, p.calls
+			},
+			handle: func(w http.ResponseWriter) string {
+				n, err := io.Copy(w, struct{ io.Reader }{strings.NewReader("hello")}) // no WriterTo: ReadFrom is used
+
+				return fmt.Sprint(n, err)
+			},
+			want:       copiedFive,
+			wantCalls:  []string{"readfrom"},
+			wantStatus: "200",
+			wantSize:   "5",
+		},
+		{
+			name: "hijack and read from",
+			build: func() (http.ResponseWriter, *[]string) {
+				p := newProbe()
+
+				return bothProbe{p}, p.calls
+			},
+			handle: func(w http.ResponseWriter) string {
+				_, hijacker := w.(http.Hijacker)
+				n, err := io.Copy(w, struct{ io.Reader }{strings.NewReader("hello")}) // no WriterTo: ReadFrom is used
+
+				return fmt.Sprint(hijacker, n, err)
+			},
+			want:       "true 5 <nil>",
+			wantCalls:  []string{"readfrom"},
+			wantStatus: "200",
+			wantSize:   "5",
+		},
+	}
+}
+
 // runHandlerWriter checks the writer that the handler of the sampled request gets: the optional interfaces of the
 // writer below are there when it has them and only then, and the calls arrive below.
 func runHandlerWriter(t *testing.T) {
 	t.Helper()
 
-	tests := slices.Concat(hijackFlushCases(), copyCases())
+	tests := slices.Concat(hijackFlushCases(), copyCases(), readFromCases())
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

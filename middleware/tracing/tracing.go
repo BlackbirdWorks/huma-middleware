@@ -1,6 +1,6 @@
 // Package tracing is OpenTelemetry server instrumentation for huma v2: a server span and the HTTP server request
 // duration metric for every request, with the attributes and the metric of the OpenTelemetry HTTP semantic conventions
-// (the ones the otelhttp instrumentation exports).
+// (the same ones as the otelhttp instrumentation, which this package no longer calls).
 //
 // # How the span is started
 //
@@ -16,41 +16,42 @@
 // state and the few request headers it reads (the propagator fields, User-Agent and X-Forwarded-For) go in; the
 // status code comes back out. The inner handler calls next with the span context attached via [huma.WithContext].
 //
-// The route template is handed to otelhttp as the request Pattern, which is
-// how otelhttp learns http.route for net/http routers. The span is therefore
+// The route template is handed to the instrumentation as the request Pattern, which is
+// how it learns http.route for net/http routers. The span is therefore
 // named "METHOD /path/{template}" from the start (low cardinality) and the
 // metrics carry the same http.route label.
 //
 // # Limits
 //
 // With [Handler], a panicking request is recorded on its span but is missing
-// from the HTTP server metrics: reporting the 500 to otelhttp would mean writing
+// from the HTTP server metrics: reporting the 500 would mean writing
 // it to the client before a recovery middleware decides on the response. [New]
 // reports it, because its response view is not the client's.
 //
 // A huma middleware sees neither the raw request body nor the raw response
-// writer, so compared with otelhttp on a real [http.Handler]:
+// writer, so compared with the otelhttp handler on a real [http.Handler]:
 //
 //   - http.server.request.body.size and http.server.response.body.size
 //     (and the matching span attributes) are reported as 0: the bytes are
 //     read and written by huma, not through the view.
-//   - With [Handler], the response body size of a HEAD request is the bytes that the handler wrote (otelhttp counts
-//     what the handler hands to the writer), though net/http sends none of them: the access log and the metrics say 0.
+//   - With [Handler], the response body size of a HEAD request is the bytes that the handler wrote (the otelhttp
+//     handler counted what the handler hands to the writer), though net/http sends none of them: the access log and
+//     the metrics say 0.
 //   - WithMessageEvents ("read"/"write" span events) is not offered.
 //   - Requests that never reach huma (unmatched routes: 404/405, raw
 //     net/http handlers) are not seen; wrap those with [Handler].
 //   - Only the request headers listed above are visible to the view, so a
 //     custom propagator that reads other headers than the ones it declares in
 //     Fields will not find them.
-//   - A panic in a handler is not recorded as an error status by otelhttp.
+//   - A panic in a handler is not recorded as an error status.
 //   - A panic is recorded with status code 500 on the span only when the response had not started. In [New] a response
 //     counts as started when a final status was set on the huma context; a body written without a status is not seen
 //     (the span gets the 500 although the client got a 200).
 //
 // # Cost
 //
-// The view is allocated for each request (nothing in it is pooled: otelhttp and the handlers can still hold it
-// when the request ends), and a filtered request never enters otelhttp. See the benchmarks in this package.
+// The view is allocated for each request (nothing in it is pooled: the span processors and the handlers can still hold
+// it when the request ends), and a filtered request is not traced at all. See the benchmarks in this package.
 package tracing
 
 import (
@@ -79,7 +80,7 @@ type callKey struct{}
 // Middleware is the huma middleware signature.
 type Middleware = func(ctx huma.Context, next func(huma.Context))
 
-// call is the request/response view handed to otelhttp.
+// call is the request/response view handed to the instrumentation.
 type call struct {
 	req        http.Request
 	hctx       huma.Context
@@ -113,7 +114,7 @@ func (c *call) WriteHeader(code int) { c.status = code }
 // panic is recorded on the span (exception event with a stack trace, error
 // status), the span is ended, and the panic then continues with its original
 // value for a recovery middleware to handle. Status code 500 is set on the
-// span, and reported to otelhttp for its metrics, only when the response had
+// span, and reported to the metrics, only when the response had
 // not started; otherwise the real status stays. Here "started" means that a
 // final status was set on the huma context: a body written without setting a
 // status is not seen (use [Handler] around the router when that matters). An [http.ErrAbortHandler] is not a panic of
@@ -132,7 +133,7 @@ func New(opts ...Option) Middleware {
 	return newMiddleware(cfg, keys)
 }
 
-// newCall returns the view of one request. It is allocated for each request and never reused: otelhttp, the span
+// newCall returns the view of one request. It is allocated for each request and never reused: the span
 // processors and the next handler (through the request context) can still hold it when the request ends.
 func newCall(keys []string) *call {
 	c := &call{hdr: make(http.Header, len(keys)), vals: make([][1]string, len(keys)), rhdr: http.Header{}}
@@ -168,8 +169,8 @@ func newMiddleware(cfg *config, keys []string) Middleware {
 // passthrough is the middleware when tracing is disabled.
 func passthrough(ctx huma.Context, next func(huma.Context)) { next(ctx) }
 
-// serveCall runs the rest of the huma chain from inside the otelhttp handler
-// and reports the status to otelhttp. A request that does not carry a call is
+// serveCall runs the rest of the huma chain from inside the instrumentation
+// and reports the status to it. A request that does not carry a call is
 // not one of ours and is ignored.
 func serveCall(w http.ResponseWriter, r *http.Request) {
 	c, ok := r.Context().Value(callKey{}).(*call)
@@ -177,8 +178,8 @@ func serveCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() {
-		// Recover so otelhttp finishes the span and records the metrics; the
-		// panic is raised again by New once otelhttp returned.
+		// Recover so the span is finished and the metrics are recorded; the
+		// panic is raised again by New once the instrumentation returned.
 		if v := recover(); v != nil {
 			c.panicked, c.panicValue = true, v
 			c.report(w, r, v)
@@ -190,8 +191,8 @@ func serveCall(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// report tells otelhttp the status of a request that ended by the panic v, and records the panic on the span unless it
-// is an abort.
+// report tells the instrumentation the status of a request that ended by the panic v, and records the panic on the span
+// unless it is an abort.
 func (c *call) report(w http.ResponseWriter, r *http.Request, v any) {
 	status := c.hctx.Status()
 	// a status outside 100 to 999 was refused by the writer (a handler that recovered that panic and then aborted): the
@@ -200,7 +201,7 @@ func (c *call) report(w http.ResponseWriter, r *http.Request, v any) {
 
 	if isAbort(v) {
 		// The client got a cut-short answer, or none: the span is an error with the abort as its exception, and has
-		// the status that was sent (a 500 when nothing was, as for any panic). otelhttp reads the status only when the
+		// the status that was sent (a 500 when nothing was, as for any panic). the status is read only when the
 		// handler returns, so the abort is raised again by New, as every panic is.
 		abortErr, _ := v.(error)
 		span := trace.SpanFromContext(r.Context())
@@ -281,7 +282,7 @@ func recordPanic(span trace.Span, v any, started bool) {
 // have no effect here; use [WithRequestFilter] instead of [WithFilter].
 //
 // A panic in next is recorded on the span like in [New] and raised again. Unlike
-// [New], the response status is not reported to otelhttp (writing a 500 would
+// [New], the response status is not reported to the metrics (writing a 500 would
 // pre-empt the recovery middleware), so the panicking request is missing from
 // the HTTP server metrics, and an SDK that records panics when a span ends
 // adds its own exception event next to this one.
@@ -306,7 +307,7 @@ func Handler(next http.Handler, opts ...Option) http.Handler {
 
 type routeKey struct{}
 
-// routeHolder carries the routing pattern out of the request copy of otelhttp.
+// routeHolder carries the routing pattern out of the request copy of the instrumentation.
 type routeHolder struct {
 	// slot is the storage of the writer that notes whether the response started, held here so that it costs no
 	// allocation of its own when the logging middleware is not outside this one.
@@ -324,7 +325,7 @@ func setRoute(span trace.Span, r *http.Request) {
 	span.SetAttributes(attribute.String("http.route", route))
 }
 
-// nameSpan names the span after the route the router matched. otelhttp does it after the handler returns, but not
+// nameSpan names the span after the route the router matched. it is done after the handler returns, but not
 // when the handler panicked, so the panic path does it here.
 func nameSpan(span trace.Span, r *http.Request, formatter func(method, route string) string) {
 	route := routePart(r.Pattern)
@@ -344,11 +345,11 @@ func recordingHandler(next http.Handler, formatter func(method, route string) st
 		h, _ := r.Context().Value(routeKey{}).(*routeHolder)
 		w, slot := reqlog.WrapStartIn(r.Context(), rw, &h.slot)
 		// The mux sets r.Pattern on this request while routing, after the span started: put the
-		// route on the span too (otelhttp only uses it for the span name and the metrics).
+		// route on the span too (the instrumentation only uses it for the span name and the metrics).
 		defer setRoute(trace.SpanFromContext(r.Context()), r)
 		defer func() {
 			if v := recover(); v != nil {
-				// otelhttp names the span after the handler returns, not after it panicked or aborted.
+				// the span is named after the handler returns, not after it panicked or aborted.
 				nameSpan(trace.SpanFromContext(r.Context()), r, formatter)
 				if isAbort(v) {
 					// the SDK adds the exception event when the span ends; the status is the error of a cut-short answer
