@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/metric"
@@ -36,6 +35,7 @@ type config struct {
 	spanOptions        []trace.SpanStartOption
 	explicitPropagator bool
 	trusted            bool
+	noMetrics          bool
 }
 
 func newConfig(opts []Option) *config {
@@ -51,16 +51,25 @@ func newConfig(opts []Option) *config {
 }
 
 // WithTracerProvider sets the tracer provider. The default is the global one,
-// as in otelhttp.
+// as in OpenTelemetry instrumentation generally.
 func WithTracerProvider(tp trace.TracerProvider) Option {
 	return func(c *config) { c.tracerProvider = tp }
 }
 
-// WithMeterProvider sets the meter provider used for the otelhttp HTTP server
-// metrics. The default is the global one.
+// WithMeterProvider sets the meter provider used for the HTTP server
+// request duration metric. The default is the global one.
 func WithMeterProvider(mp metric.MeterProvider) Option {
 	return func(c *config) { c.meterProvider = mp }
 }
+
+// WithoutMetrics turns the HTTP server metrics off: no meter is used and the duration is not recorded. A request that
+// is not sampled then keeps the response writer it was given, which is what makes it cheap. It is the default when
+// [WithMeterProvider] was given a no-op provider (go.opentelemetry.io/otel/metric/noop). Without either, the metrics go
+// to the global meter provider, as they always did.
+func WithoutMetrics() Option { return func(c *config) { c.noMetrics = true } }
+
+// metricsOff reports whether the duration is not recorded.
+func (c *config) metricsOff() bool { return c.noMetrics || isNoopMeter(c.meterProvider) }
 
 // WithPropagators sets the propagator used to extract the incoming trace
 // context. The default is the global one; then every request header is made
@@ -137,49 +146,6 @@ func (c *config) admit(ctx huma.Context, route string) bool {
 	return c.filter == nil || c.filter(ctx)
 }
 
-func (c *config) otelOptions(handlerForm bool) []otelhttp.Option {
-	propagator := c.propagator
-	if !c.trusted {
-		propagator = untrusted{propagator}
-	}
-	opts := []otelhttp.Option{otelhttp.WithPropagators(propagator)}
-	if c.tracerProvider != nil {
-		opts = append(opts, otelhttp.WithTracerProvider(c.tracerProvider))
-	}
-	if c.meterProvider != nil {
-		opts = append(opts, otelhttp.WithMeterProvider(c.meterProvider))
-	}
-	if c.nameFormatter != nil {
-		f := c.nameFormatter
-		opts = append(opts, otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
-			return f(r.Method, routePart(r.Pattern))
-		}))
-	}
-	// In the huma form the filters ran before otelhttp, on the route template; the request
-	// filter here sees the concrete URL path and only belongs to the net/http form.
-	if handlerForm && (c.requestFilter != nil || len(c.skipPaths) > 0) {
-		f, paths := c.requestFilter, c.skipPaths
-		opts = append(opts, otelhttp.WithFilter(func(r *http.Request) bool {
-			if slices.Contains(paths, r.URL.Path) {
-				return false
-			}
-
-			return f == nil || f(r)
-		}))
-	}
-	if !c.trusted {
-		opts = append(opts, otelhttp.WithPublicEndpointFn(func(*http.Request) bool { return true }))
-	}
-	if c.serverName != "" {
-		opts = append(opts, otelhttp.WithServerName(c.serverName))
-	}
-	if len(c.spanOptions) > 0 {
-		opts = append(opts, otelhttp.WithSpanOptions(c.spanOptions...))
-	}
-
-	return opts
-}
-
 // untrusted is a propagator that extracts the trace of the request but not its baggage: the baggage of a client on the
 // public internet would otherwise be in the context of the handler and be sent on by every call it makes. Baggage that
 // the context carried before the request was read (set by the operator) stays.
@@ -187,7 +153,14 @@ type untrusted struct{ propagation.TextMapPropagator }
 
 // Extract implements [propagation.TextMapPropagator].
 func (u untrusted) Extract(ctx context.Context, carrier propagation.TextMapCarrier) context.Context {
-	return baggage.ContextWithBaggage(u.TextMapPropagator.Extract(ctx, carrier), baggage.FromContext(ctx))
+	before := baggage.FromContext(ctx)
+	extracted := u.TextMapPropagator.Extract(ctx, carrier)
+	if before.Len() == 0 && baggage.FromContext(extracted).Len() == 0 {
+		// nothing to take out: the common case (no baggage header) costs no allocation
+		return extracted
+	}
+
+	return baggage.ContextWithBaggage(extracted, before)
 }
 
 // routePart strips the optional "METHOD " prefix of a [http.ServeMux] pattern.

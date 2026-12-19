@@ -56,6 +56,8 @@ func repoRules() testrules.Rules {
 		"middleware/tracing/options_test.go:TestWithPropagators": "sets the process wide propagator",
 	}
 	names := map[string]string{
+		"middleware/tracing:TestDifferential": "Handler and New against the otelhttp versions they replaced: spans, metrics",
+
 		"middleware:TestStack":        "cross-package: the handlers stacked in front of one router",
 		"middleware:TestInterfaces":   "cross-package: Flush, deadline, ReadFrom, Hijack through each wrapper",
 		"middleware:TestLogs":         "cross-package: request logger and access log together, both orders",
