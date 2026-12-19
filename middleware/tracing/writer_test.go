@@ -333,8 +333,7 @@ func readFromCases() []writerCase {
 				return fmt.Sprint(n, err)
 			},
 			want:       copiedFive,
-			// a short copy goes through Write first, as in net/http: the status is final
-			wantCalls:  []string{callWrite},
+			wantCalls:  []string{callWrite}, // a short copy goes through Write first, as net/http does
 			wantStatus: "200",
 			wantSize:   "5",
 		},
