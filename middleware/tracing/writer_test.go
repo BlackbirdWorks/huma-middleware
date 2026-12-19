@@ -12,8 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -34,7 +34,7 @@ func newProbe() *probe { return &probe{header: http.Header{}, calls: &[]string{}
 func (p *probe) Header() http.Header { return p.header }
 
 func (p *probe) Write(b []byte) (int, error) {
-	*p.calls = append(*p.calls, "write")
+	*p.calls = append(*p.calls, callWrite)
 
 	return len(b), nil
 }
@@ -67,7 +67,7 @@ func (p bothProbe) ReadFrom(r io.Reader) (int64, error) { return readFromProbe(p
 type flushProbe struct{ *probe }
 
 func (p flushProbe) FlushError() error {
-	*p.calls = append(*p.calls, "flush")
+	*p.calls = append(*p.calls, callFlush)
 
 	return nil
 }
@@ -75,6 +75,13 @@ func (p flushProbe) FlushError() error {
 type unwrapProbe struct{ http.ResponseWriter }
 
 func (p unwrapProbe) Unwrap() http.ResponseWriter { return p.ResponseWriter }
+
+// The calls that the probes note, and the text of a true answer.
+const (
+	callWrite = "write"
+	callFlush = "flush"
+	textTrue  = "true"
+)
 
 // nilText is what fmt prints for a nil error.
 const nilText = "<nil>"
@@ -143,56 +150,8 @@ func hijackFlushCases() []writerCase {
 
 				return strconv.FormatBool(errors.Is(http.NewResponseController(w).Flush(), http.ErrNotSupported))
 			},
-			want:       "true",
+			want:       textTrue,
 			wantStatus: "200",
-		},
-		{
-			name: "flush without support then status",
-			build: func() (http.ResponseWriter, *[]string) {
-				p := newProbe()
-
-				return p, p.calls
-			},
-			handle: func(w http.ResponseWriter) string {
-				err := http.NewResponseController(w).Flush()
-				w.WriteHeader(http.StatusInternalServerError)
-
-				return strconv.FormatBool(errors.Is(err, http.ErrNotSupported))
-			},
-			want:       "true",
-			wantCalls:  []string{"header 500"},
-			wantStatus: "500",
-		},
-		{
-			name: "flush then status",
-			build: func() (http.ResponseWriter, *[]string) {
-				p := newProbe()
-
-				return flushProbe{p}, p.calls
-			},
-			handle: func(w http.ResponseWriter) string {
-				err := http.NewResponseController(w).Flush()
-				w.WriteHeader(http.StatusInternalServerError)
-
-				return fmt.Sprint(err)
-			},
-			want:       nilText,
-			wantCalls:  []string{"flush", "header 500"},
-			wantStatus: "200", // the flush started the response: a real writer ignores the late status
-		},
-		{
-			name: "deadline through unwrap",
-			build: func() (http.ResponseWriter, *[]string) {
-				p := newProbe()
-
-				return p, p.calls
-			},
-			handle: func(w http.ResponseWriter) string {
-				return strconv.FormatBool(
-					errors.Is(http.NewResponseController(w).SetWriteDeadline(time.Time{}), http.ErrNotSupported),
-				)
-			},
-			want: "true",
 		},
 		{
 			name: "flush with error flush",
@@ -209,7 +168,7 @@ func hijackFlushCases() []writerCase {
 				return fmt.Sprint(http.NewResponseController(w).Flush())
 			},
 			want:       nilText,
-			wantCalls:  []string{"flush", "flush"},
+			wantCalls:  []string{callFlush, callFlush},
 			wantStatus: "200",
 		},
 		{
@@ -232,6 +191,60 @@ func hijackFlushCases() []writerCase {
 	}
 }
 
+// flushStatusCases are the cases of a flush followed by a status, and of the deadline of the writer below.
+func flushStatusCases() []writerCase {
+	return []writerCase{
+		{
+			name: "flush without support then status",
+			build: func() (http.ResponseWriter, *[]string) {
+				p := newProbe()
+
+				return p, p.calls
+			},
+			handle: func(w http.ResponseWriter) string {
+				err := http.NewResponseController(w).Flush()
+				w.WriteHeader(http.StatusInternalServerError)
+
+				return strconv.FormatBool(errors.Is(err, http.ErrNotSupported))
+			},
+			want:       textTrue,
+			wantCalls:  []string{"header 500"},
+			wantStatus: "500",
+		},
+		{
+			name: "flush then status",
+			build: func() (http.ResponseWriter, *[]string) {
+				p := newProbe()
+
+				return flushProbe{p}, p.calls
+			},
+			handle: func(w http.ResponseWriter) string {
+				err := http.NewResponseController(w).Flush()
+				w.WriteHeader(http.StatusInternalServerError)
+
+				return fmt.Sprint(err)
+			},
+			want:       nilText,
+			wantCalls:  []string{callFlush, "header 500"},
+			wantStatus: "200", // the flush started the response: a real writer ignores the late status
+		},
+		{
+			name: "deadline through unwrap",
+			build: func() (http.ResponseWriter, *[]string) {
+				p := newProbe()
+
+				return p, p.calls
+			},
+			handle: func(w http.ResponseWriter) string {
+				return strconv.FormatBool(
+					errors.Is(http.NewResponseController(w).SetWriteDeadline(time.Time{}), http.ErrNotSupported),
+				)
+			},
+			want: textTrue,
+		},
+	}
+}
+
 // copyCases are the cases of [io.Copy] into the writer, and of the status.
 func copyCases() []writerCase {
 	return []writerCase{
@@ -248,7 +261,7 @@ func copyCases() []writerCase {
 				return fmt.Sprint(n, err)
 			},
 			want:       copiedFive,
-			wantCalls:  []string{"write"},
+			wantCalls:  []string{callWrite},
 			wantStatus: "200",
 			wantSize:   "5",
 		},
@@ -265,7 +278,7 @@ func copyCases() []writerCase {
 				return fmt.Sprint(n, err)
 			},
 			want:       copiedFive,
-			wantCalls:  []string{"write"},
+			wantCalls:  []string{callWrite},
 			wantStatus: "200",
 			wantSize:   "5",
 		},
@@ -320,7 +333,7 @@ func readFromCases() []writerCase {
 				return fmt.Sprint(n, err)
 			},
 			want:       copiedFive,
-			wantCalls:  []string{"write"}, // a short copy goes through Write first, as in net/http: the status is final
+			wantCalls:  []string{callWrite}, // a short copy goes through Write first, as in net/http: the status is final
 			wantStatus: "200",
 			wantSize:   "5",
 		},
@@ -337,7 +350,7 @@ func readFromCases() []writerCase {
 				return fmt.Sprint(n, err)
 			},
 			want:       "700 <nil>",
-			wantCalls:  []string{"write", "readfrom"},
+			wantCalls:  []string{callWrite, "readfrom"},
 			wantStatus: "200",
 			wantSize:   "700",
 		},
@@ -355,7 +368,7 @@ func readFromCases() []writerCase {
 				return fmt.Sprint(n, err)
 			},
 			want:       copiedFive,
-			wantCalls:  []string{"write", "readfrom"},
+			wantCalls:  []string{callWrite, "readfrom"},
 			wantStatus: "200",
 			wantSize:   "6",
 		},
@@ -373,7 +386,7 @@ func readFromCases() []writerCase {
 				return fmt.Sprint(hijacker, n, err)
 			},
 			want:       "true 5 <nil>",
-			wantCalls:  []string{"write"},
+			wantCalls:  []string{callWrite},
 			wantStatus: "200",
 			wantSize:   "5",
 		},
@@ -385,7 +398,7 @@ func readFromCases() []writerCase {
 func runHandlerWriter(t *testing.T) {
 	t.Helper()
 
-	tests := slices.Concat(hijackFlushCases(), copyCases(), readFromCases())
+	tests := slices.Concat(hijackFlushCases(), flushStatusCases(), copyCases(), readFromCases())
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

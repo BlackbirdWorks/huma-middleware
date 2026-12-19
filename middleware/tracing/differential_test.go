@@ -314,7 +314,8 @@ func corpusMux() *http.ServeMux {
 	mux.HandleFunc("/panic", func(http.ResponseWriter, *http.Request) { panic("boom") })
 	mux.HandleFunc("/copy-late-status", func(w http.ResponseWriter, _ *http.Request) {
 		// the source asks for a 500 while the copy runs, after the first byte committed the 200
-		_, _ = io.Copy(w, &statusReader{w: w, chunks: []string{"first", "second"}, code: http.StatusInternalServerError})
+		src := &statusReader{w: w, chunks: []string{"first", "second"}, code: http.StatusInternalServerError}
+		_, _ = io.Copy(w, src)
 	})
 	mux.HandleFunc("/copy-then-status", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.Copy(w, &statusReader{w: w, chunks: []string{"body"}})
@@ -429,6 +430,9 @@ func (e signalExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOn
 	return err
 }
 
+// diffRow is one request of the corpus. wantCode is the status that the span must carry and wantClient the one a real
+// client must read (both empty when the row only compares the two implementations); plain hides what the connection
+// can do (flush, hijack, read from) from the handler: the writer has the three methods of http.ResponseWriter.
 type diffRow struct {
 	proto       [3]string
 	name        string
@@ -437,6 +441,8 @@ type diffRow struct {
 	host        string
 	remote      string
 	body        string
+	wantCode    string
+	wantClient  string
 	headers     [][2]string
 	wantSpans   int
 	https       bool
@@ -446,13 +452,7 @@ type diffRow struct {
 	handlerOnly bool
 	viaHuma     bool
 	real        bool
-	// plain hides what the connection can do (flush, hijack, read from) from the handler: the writer has the three
-	// methods of http.ResponseWriter.
-	plain bool
-	// wantCode is the status that the span must carry, and wantClient the one a real client must read; both empty
-	// when the row only compares the two implementations.
-	wantCode   string
-	wantClient string
+	plain       bool
 }
 
 func (row diffRow) request(ctx context.Context) *http.Request {
