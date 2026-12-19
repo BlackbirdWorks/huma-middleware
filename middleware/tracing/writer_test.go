@@ -243,10 +243,10 @@ func runHandlerWriter(t *testing.T) {
 				wantStatus = "200" // nothing written: the status of the response is the default one
 			}
 			require.True(t, found)
-			assert.Equal(t, wantStatus, status.Emit())
+			assert.Equal(t, wantStatus, status.String())
 			size, found := attr(spans[0].Attributes, "http.response.body.size")
 			assert.Equal(t, tt.wantSize != "", found)
-			assert.Equal(t, tt.wantSize, strings.TrimSuffix(size.Emit(), "<invalid Value type INVALID>"))
+			assert.Equal(t, tt.wantSize, strings.TrimSuffix(size.String(), "<invalid Value type INVALID>"))
 		})
 	}
 }

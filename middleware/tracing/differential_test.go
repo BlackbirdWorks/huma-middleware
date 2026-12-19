@@ -27,6 +27,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/blackbirdworks/huma-middleware/middleware/tracing"
+	"github.com/blackbirdworks/huma-middleware/testhelpers/httpserver"
 )
 
 // The differential test runs one corpus of requests through [tracing.Handler] and through the handler it replaced,
@@ -49,7 +50,12 @@ func (u legacyUntrusted) Extract(ctx context.Context, c propagation.TextMapCarri
 }
 
 // legacyHandler is the otelhttp based Handler of the package before it started the span itself.
-func legacyHandler(next http.Handler, tp *sdktrace.TracerProvider, mp *sdkmetric.MeterProvider, trusted bool) http.Handler {
+func legacyHandler(
+	next http.Handler,
+	tp *sdktrace.TracerProvider,
+	mp *sdkmetric.MeterProvider,
+	trusted bool,
+) http.Handler {
 	var prop propagation.TextMapPropagator = propagation.TraceContext{}
 	opts := []otelhttp.Option{otelhttp.WithTracerProvider(tp), otelhttp.WithMeterProvider(mp)}
 	if !trusted {
@@ -61,7 +67,8 @@ func legacyHandler(next http.Handler, tp *sdktrace.TracerProvider, mp *sdkmetric
 		// the route of the pattern the mux matched goes on the span, and a panic is recorded, as the package did
 		defer func() {
 			if r.Pattern != "" {
-				trace.SpanFromContext(r.Context()).SetAttributes(attribute.String("http.route", r.Pattern[strings.IndexByte(r.Pattern, '/'):]))
+				trace.SpanFromContext(r.Context()).
+					SetAttributes(attribute.String("http.route", r.Pattern[strings.IndexByte(r.Pattern, '/'):]))
 			}
 		}()
 		defer func() {
@@ -156,7 +163,7 @@ type snapshot struct {
 func attrStrings(kvs []attribute.KeyValue, mask map[string]bool) []string {
 	out := make([]string, 0, len(kvs))
 	for _, kv := range kvs {
-		v := kv.Value.Emit()
+		v := kv.Value.String()
 		if mask[string(kv.Key)] {
 			v = "*"
 		}
@@ -204,8 +211,11 @@ func metricSnapshot(t *testing.T, reader *sdkmetric.ManualReader, mask map[strin
 			h, ok := m.Data.(metricdata.Histogram[float64])
 			require.True(t, ok, m.Name)
 			for _, dp := range h.DataPoints {
-				out = append(out, fmt.Sprintf("%s unit=%s desc=%q count=%d bounds=%v attrs=%v", m.Name, m.Unit, m.Description,
-					dp.Count, dp.Bounds, attrStrings(dp.Attributes.ToSlice(), mask)))
+				out = append(
+					out,
+					fmt.Sprintf("%s unit=%s desc=%q count=%d bounds=%v attrs=%v", m.Name, m.Unit, m.Description,
+						dp.Count, dp.Bounds, attrStrings(dp.Attributes.ToSlice(), mask)),
+				)
 			}
 		}
 	}
@@ -292,7 +302,7 @@ func (row diffRow) run(t *testing.T, legacy bool) observed {
 	t.Helper()
 	exp := signalExporter{tracetest.NewInMemoryExporter(), make(chan struct{}, 8)}
 	reader := sdkmetric.NewManualReader()
-	var sampler sdktrace.Sampler = sdktrace.AlwaysSample()
+	sampler := sdktrace.Sampler(sdktrace.AlwaysSample())
 	if row.parentBased {
 		sampler = sdktrace.ParentBased(sdktrace.AlwaysSample())
 	}
@@ -308,7 +318,11 @@ func (row diffRow) run(t *testing.T, legacy bool) observed {
 		h = legacyHandler(corpusMux(), tp, mp, row.trusted)
 	} else {
 		opts := []tracing.Option{
-			tracing.WithTracerProvider(tp), tracing.WithMeterProvider(mp), tracing.WithPropagators(propagation.TraceContext{}),
+			tracing.WithTracerProvider(
+				tp,
+			),
+			tracing.WithMeterProvider(mp),
+			tracing.WithPropagators(propagation.TraceContext{}),
 		}
 		if row.trusted {
 			opts = append(opts, tracing.WithTrustedCaller())
@@ -318,8 +332,7 @@ func (row diffRow) run(t *testing.T, legacy bool) observed {
 
 	mask := map[string]bool{}
 	if row.real {
-		srv := httptest.NewServer(h)
-		t.Cleanup(srv.Close)
+		srv := httpserver.Start(t, h)
 		row.exchange(t, srv.Listener.Addr().String())
 		<-exp.done
 		for _, k := range []string{"network.peer.port", "server.port", "server.address", "client.address", "network.peer.address"} {
@@ -370,7 +383,13 @@ func TestDifferential(t *testing.T) {
 		{name: "get", target: "/users/42"},
 		{name: "get with query", target: "/users/42?a=b&c=d"},
 		{name: "signed query is redacted", target: "/users/42?X-Amz-Signature=abc&sig=zzz&ok=1;sig=q&%73ig=w"},
-		{name: "post body", method: http.MethodPost, target: "/users/1", body: "hello world", headers: [][2]string{{"Content-Type", "text/plain"}}},
+		{
+			name:    "post body",
+			method:  http.MethodPost,
+			target:  "/users/1",
+			body:    "hello world",
+			headers: [][2]string{{"Content-Type", "text/plain"}},
+		},
 		{name: "put chunked", method: http.MethodPut, target: "/users/1", body: "chunked body", chunked: true},
 		{name: "delete", method: http.MethodDelete, target: "/users/1"},
 		{name: "head", method: http.MethodHead, target: "/users/1"},
@@ -378,9 +397,23 @@ func TestDifferential(t *testing.T) {
 		{name: "made up method", method: "BREW", target: "/users/1"},
 		{name: "lower case method", method: "get", target: "/users/1"},
 		{name: "user agent", target: "/users/1", headers: [][2]string{{"User-Agent", "curl/8.0"}}},
-		{name: "forwarded for untrusted", target: "/users/1", headers: [][2]string{{"X-Forwarded-For", "203.0.113.9, 198.51.100.2"}}},
-		{name: "forwarded for trusted", target: "/users/1", trusted: true, headers: [][2]string{{"X-Forwarded-For", "203.0.113.9, 198.51.100.2"}}},
-		{name: "forwarded header ignored", target: "/users/1", trusted: true, headers: [][2]string{{"Forwarded", "for=203.0.113.9"}}},
+		{
+			name:    "forwarded for untrusted",
+			target:  "/users/1",
+			headers: [][2]string{{"X-Forwarded-For", "203.0.113.9, 198.51.100.2"}},
+		},
+		{
+			name:    "forwarded for trusted",
+			target:  "/users/1",
+			trusted: true,
+			headers: [][2]string{{"X-Forwarded-For", "203.0.113.9, 198.51.100.2"}},
+		},
+		{
+			name:    "forwarded header ignored",
+			target:  "/users/1",
+			trusted: true,
+			headers: [][2]string{{"Forwarded", "for=203.0.113.9"}},
+		},
 		{name: "ipv6 peer", target: "/users/1", remote: "[2001:db8::1]:4321"},
 		{name: "ipv4 peer without port", target: "/users/1", remote: "192.0.2.7"},
 		{name: "host with port", target: "/users/1", host: "example.com:8080"},
@@ -412,17 +445,50 @@ func TestDifferential(t *testing.T) {
 		{name: "streamed response", target: "/stream"},
 		{name: "no route", target: "/nowhere"},
 		{name: "panic", target: "/panic"},
-		{name: "remote sampled parent trusted", target: "/users/1", trusted: true, headers: [][2]string{{"Traceparent", sampled}}},
-		{name: "remote unsampled parent trusted", target: "/users/1", trusted: true, parentBased: true, wantSpans: -1, headers: [][2]string{{"Traceparent", unsampled}}},
-		{name: "remote sampled parent trusted parent based", target: "/users/1", trusted: true, parentBased: true, headers: [][2]string{{"Traceparent", sampled}}},
+		{
+			name:    "remote sampled parent trusted",
+			target:  "/users/1",
+			trusted: true,
+			headers: [][2]string{{"Traceparent", sampled}},
+		},
+		{
+			name:        "remote unsampled parent trusted",
+			target:      "/users/1",
+			trusted:     true,
+			parentBased: true,
+			wantSpans:   -1,
+			headers:     [][2]string{{"Traceparent", unsampled}},
+		},
+		{
+			name:        "remote sampled parent trusted parent based",
+			target:      "/users/1",
+			trusted:     true,
+			parentBased: true,
+			headers:     [][2]string{{"Traceparent", sampled}},
+		},
 		{name: "remote sampled parent untrusted", target: "/users/1", headers: [][2]string{{"Traceparent", sampled}}},
-		{name: "remote unsampled parent untrusted", target: "/users/1", parentBased: true, headers: [][2]string{{"Traceparent", unsampled}}},
+		{
+			name:        "remote unsampled parent untrusted",
+			target:      "/users/1",
+			parentBased: true,
+			headers:     [][2]string{{"Traceparent", unsampled}},
+		},
 		{name: "no parent", target: "/users/1", trusted: true},
-		{name: "baggage untrusted", target: "/users/1", headers: [][2]string{{"Baggage", "k=v"}, {"Traceparent", sampled}}},
+		{
+			name:    "baggage untrusted",
+			target:  "/users/1",
+			headers: [][2]string{{"Baggage", "k=v"}, {"Traceparent", sampled}},
+		},
 		{name: "real stream", target: "/stream", real: true},
 		{name: "real hijack", target: "/hijack", real: true},
 		{name: "real chunked", method: http.MethodPost, target: "/users/9?x=1", chunked: true, real: true},
-		{name: "real forwarded for trusted", target: "/users/9", trusted: true, real: true, headers: [][2]string{{"X-Forwarded-For", "203.0.113.9"}}},
+		{
+			name:    "real forwarded for trusted",
+			target:  "/users/9",
+			trusted: true,
+			real:    true,
+			headers: [][2]string{{"X-Forwarded-For", "203.0.113.9"}},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

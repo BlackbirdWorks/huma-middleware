@@ -15,7 +15,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -482,6 +486,58 @@ func TestPanicError_Error(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			assert.EqualError(t, &tracing.PanicError{Value: tt.value}, tt.want)
+		})
+	}
+}
+
+// TestWithoutMetrics covers the duration metric: recorded by default, not with the option or a no-op meter provider,
+// and the spans do not depend on it.
+func TestWithoutMetrics(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		meter       func(sdkmetric.Reader) metric.MeterProvider
+		opts        []tracing.Option
+		wantMetrics int
+	}{
+		{name: "default records", wantMetrics: 1},
+		{name: "option", opts: []tracing.Option{tracing.WithoutMetrics()}},
+		{
+			name:  "noop meter provider",
+			meter: func(sdkmetric.Reader) metric.MeterProvider { return metricnoop.NewMeterProvider() },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			exp := tracetest.NewInMemoryExporter()
+			tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+			reader := sdkmetric.NewManualReader()
+			var mp metric.MeterProvider = sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+			if tt.meter != nil {
+				mp = tt.meter(reader)
+			}
+			h := tracing.Handler(
+				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) }),
+				append([]tracing.Option{tracing.WithTracerProvider(tp), tracing.WithMeterProvider(mp)}, tt.opts...)...)
+			h.ServeHTTP(
+				httptest.NewRecorder(),
+				httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody),
+			)
+
+			var rm metricdata.ResourceMetrics
+			require.NoError(t, reader.Collect(context.Background(), &rm))
+			count := 0
+			for _, sm := range rm.ScopeMetrics {
+				count += len(sm.Metrics)
+			}
+			assert.Equal(t, tt.wantMetrics, count)
+			spans := exp.GetSpans()
+			require.Len(t, spans, 1)
+			code, found := attr(spans[0].Attributes, "http.response.status_code")
+			require.True(t, found)
+			assert.Equal(t, "418", code.String())
 		})
 	}
 }

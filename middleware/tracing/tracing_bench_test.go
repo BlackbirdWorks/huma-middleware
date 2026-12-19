@@ -119,9 +119,21 @@ func BenchmarkHandler(b *testing.B) {
 		traceparent string
 	}{
 		{name: "bare"},
-		{name: "never metrics off", sampler: sdktrace.NeverSample(), opts: []tracing.Option{tracing.WithMeterProvider(metricnoop.NewMeterProvider())}},
-		{name: "never metrics on", sampler: sdktrace.NeverSample(), opts: []tracing.Option{tracing.WithMeterProvider(sdkmetric.NewMeterProvider())}},
-		{name: "always metrics off", sampler: sdktrace.AlwaysSample(), opts: []tracing.Option{tracing.WithMeterProvider(metricnoop.NewMeterProvider())}},
+		{
+			name:    "never metrics off",
+			sampler: sdktrace.NeverSample(),
+			opts:    []tracing.Option{tracing.WithMeterProvider(metricnoop.NewMeterProvider())},
+		},
+		{
+			name:    "never metrics on",
+			sampler: sdktrace.NeverSample(),
+			opts:    []tracing.Option{tracing.WithMeterProvider(sdkmetric.NewMeterProvider())},
+		},
+		{
+			name:    "always metrics off",
+			sampler: sdktrace.AlwaysSample(),
+			opts:    []tracing.Option{tracing.WithMeterProvider(metricnoop.NewMeterProvider())},
+		},
 		{
 			name:    "parent unsampled trusted",
 			sampler: sdktrace.ParentBased(sdktrace.AlwaysSample()),
