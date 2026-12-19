@@ -1,18 +1,20 @@
-// Package tracing is OpenTelemetry server instrumentation for huma v2 built on
-// [go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp].
+// Package tracing is OpenTelemetry server instrumentation for huma v2: a server span and the HTTP server request
+// duration metric for every request, with the attributes and the metric of the OpenTelemetry HTTP semantic conventions
+// (the ones the otelhttp instrumentation exports).
 //
-// # How otelhttp is reused
+// # How the span is started
 //
-// otelhttp only offers an [http.Handler]; huma middleware sees a [huma.Context].
-// New therefore builds one otelhttp handler at construction time and, per
-// request, drives it through a thin [http.Request] and
-// [http.ResponseWriter] view of the huma context: method, URL, host, remote
-// address, protocol, TLS state and the few request headers otelhttp reads (the
-// propagator fields, User-Agent and X-Forwarded-For) go in; the status code
-// comes back out. The inner handler calls next with the span context attached
-// via [huma.WithContext] and reports [huma.Context.Status] to otelhttp, so
-// span naming, attributes, status mapping (5xx is an error), propagation and
-// the HTTP server metrics are otelhttp's own code, not a copy of it.
+// The package starts the span itself, with the attributes of the request given at start, so that a sampler sees them. A
+// request that is not sampled keeps the response writer it was given when the metrics are off (see [WithoutMetrics]),
+// and costs a few allocations. A sampled request, or any request while the metrics are on, gets a small wrapper that
+// notes the status and the size of the response; it keeps http.Hijacker only when the writer below has it, and
+// Flush, FlushError, ReadFrom and Unwrap ([http.ResponseController]) always. The instrumentation scope is the import
+// path of this package.
+//
+// A huma middleware sees a [huma.Context], not an [http.Request]. [New] therefore hands the core a thin
+// [http.Request] and [http.ResponseWriter] view of the huma context: method, URL, host, remote address, protocol, TLS
+// state and the few request headers it reads (the propagator fields, User-Agent and X-Forwarded-For) go in; the
+// status code comes back out. The inner handler calls next with the span context attached via [huma.WithContext].
 //
 // The route template is handed to otelhttp as the request Pattern, which is
 // how otelhttp learns http.route for net/http routers. The span is therefore

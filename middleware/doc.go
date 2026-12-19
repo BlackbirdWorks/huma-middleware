@@ -5,7 +5,7 @@
 //
 //   - cleanpath: a net/http middleware, in front of the router, that cleans the
 //     request path (not a huma middleware: it must run before routing).
-//   - tracing: OpenTelemetry server spans and metrics through otelhttp.
+//   - tracing: OpenTelemetry server spans and metrics without otelhttp on the request path.
 //   - logging: a request-scoped log/slog logger and an access log.
 //   - recovery: recovers panics, logs them, marks the span and answers 500.
 //   - compression: zstd, brotli and gzip response compression.
