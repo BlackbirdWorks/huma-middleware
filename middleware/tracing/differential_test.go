@@ -261,6 +261,28 @@ func humaHandler(mw tracing.Middleware) http.Handler {
 }
 
 // corpusMux is the application of the corpus: the answers of the rows.
+// statusReader is a source without WriterTo: it gives its chunks, one per Read, and asks for code on the Read that
+// ends it, as a source that fails late does.
+type statusReader struct {
+	w      http.ResponseWriter
+	chunks []string
+	code   int
+}
+
+func (r *statusReader) Read(p []byte) (int, error) {
+	if len(r.chunks) == 0 {
+		if r.code != 0 {
+			r.w.WriteHeader(r.code)
+		}
+
+		return 0, io.EOF
+	}
+	n := copy(p, r.chunks[0])
+	r.chunks = r.chunks[1:]
+
+	return n, nil
+}
+
 func corpusMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/users/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -290,6 +312,22 @@ func corpusMux() *http.ServeMux {
 		w.WriteHeader(http.StatusAccepted)
 	})
 	mux.HandleFunc("/panic", func(http.ResponseWriter, *http.Request) { panic("boom") })
+	mux.HandleFunc("/copy-late-status", func(w http.ResponseWriter, _ *http.Request) {
+		// the source asks for a 500 while the copy runs, after the first byte committed the 200
+		_, _ = io.Copy(w, &statusReader{w: w, chunks: []string{"first", "second"}, code: http.StatusInternalServerError})
+	})
+	mux.HandleFunc("/copy-then-status", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.Copy(w, &statusReader{w: w, chunks: []string{"body"}})
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	mux.HandleFunc("/copy-empty", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.Copy(w, &statusReader{w: w})
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	mux.HandleFunc("/flush-then-status", func(w http.ResponseWriter, _ *http.Request) {
+		_ = http.NewResponseController(w).Flush()
+		w.WriteHeader(http.StatusInternalServerError)
+	})
 	mux.HandleFunc("/hijack", func(w http.ResponseWriter, _ *http.Request) {
 		conn, rw, err := http.NewResponseController(w).Hijack()
 		if err != nil {
@@ -408,6 +446,13 @@ type diffRow struct {
 	handlerOnly bool
 	viaHuma     bool
 	real        bool
+	// plain hides what the connection can do (flush, hijack, read from) from the handler: the writer has the three
+	// methods of http.ResponseWriter.
+	plain bool
+	// wantCode is the status that the span must carry, and wantClient the one a real client must read; both empty
+	// when the row only compares the two implementations.
+	wantCode   string
+	wantClient string
 }
 
 func (row diffRow) request(ctx context.Context) *http.Request {
@@ -447,12 +492,29 @@ func (row diffRow) request(ctx context.Context) *http.Request {
 
 // observed is what one implementation exported for a row.
 type observed struct {
+	client  string
 	spans   []snapshot
 	metrics []string
 }
 
 // handler is the implementation under test around the application of the corpus.
 func (row diffRow) handler(
+	tp *sdktrace.TracerProvider,
+	mp *sdkmetric.MeterProvider,
+	legacy, viaHuma bool,
+) http.Handler {
+	h := row.instrumented(tp, mp, legacy, viaHuma)
+	if !row.plain {
+		return h
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(struct{ http.ResponseWriter }{w}, r)
+	})
+}
+
+// instrumented is the implementation under test around the application of the corpus.
+func (row diffRow) instrumented(
 	tp *sdktrace.TracerProvider,
 	mp *sdkmetric.MeterProvider,
 	legacy, viaHuma bool,
@@ -498,9 +560,10 @@ func (row diffRow) run(t *testing.T, legacy, viaHuma bool) observed {
 	h := row.handler(tp, mp, legacy, viaHuma)
 
 	mask := map[string]bool{}
+	var client string
 	if row.real {
 		srv := httpserver.Start(t, h)
-		row.exchange(t, srv.Listener.Addr().String())
+		client = row.exchange(t, srv.Listener.Addr().String())
 		<-exp.done
 		for _, k := range maskedOnRealConnection() {
 			mask[k] = true
@@ -512,7 +575,7 @@ func (row diffRow) run(t *testing.T, legacy, viaHuma bool) observed {
 		}()
 	}
 
-	var out observed
+	out := observed{client: client}
 	for _, s := range exp.GetSpans() {
 		out.spans = append(out.spans, spanSnapshot(s, mask))
 	}
@@ -526,8 +589,8 @@ func maskedOnRealConnection() []string {
 	return []string{"network.peer.port", "server.port", "server.address", "client.address", "network.peer.address"}
 }
 
-// exchange sends the request of the row over a real connection and reads the answer to its end.
-func (row diffRow) exchange(t *testing.T, addr string) {
+// exchange sends the request of the row over a real connection, reads the answer to its end and returns its status.
+func (row diffRow) exchange(t *testing.T, addr string) string {
 	t.Helper()
 	conn, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", addr)
 	require.NoError(t, err)
@@ -548,7 +611,14 @@ func (row diffRow) exchange(t *testing.T, addr string) {
 	default:
 		_, _ = fmt.Fprint(conn, "\r\n")
 	}
-	_, _ = io.Copy(io.Discard, bufio.NewReader(conn))
+	br := bufio.NewReader(conn)
+	line, _ := br.ReadString('\n')
+	_, _ = io.Copy(io.Discard, br)
+	if f := strings.Fields(line); len(f) > 1 {
+		return f[1]
+	}
+
+	return ""
 }
 
 // requestRows is the methods, queries, bodies and headers.
@@ -683,6 +753,17 @@ func connectionRows() []diffRow {
 	return []diffRow{
 		{name: "real stream", target: "/stream", real: true},
 		{name: "real hijack", target: "/hijack", real: true},
+		{
+			name: "real copy with a late status", target: "/copy-late-status", real: true,
+			wantCode: "200", wantClient: "200",
+		},
+		{name: "real copy then status", target: "/copy-then-status", real: true, wantCode: "200", wantClient: "200"},
+		{name: "real empty copy then status", target: "/copy-empty", real: true, wantCode: "503", wantClient: "503"},
+		{
+			name: "real flush then status", target: "/flush-then-status", real: true,
+			wantCode: "200", wantClient: "200",
+		},
+		{name: "flush not supported then status", target: "/flush-then-status", handlerOnly: true, plain: true, wantCode: "500"},
 		{name: "real chunked", method: http.MethodPost, target: "/users/9?x=1", chunked: true, real: true},
 		{
 			name:    "real forwarded for trusted",
@@ -760,6 +841,14 @@ func TestDifferential(t *testing.T) {
 				assert.Empty(t, want.spans, "legacy span count")
 			}
 			assert.Equal(t, want.spans, got.spans, "spans")
+			assert.Equal(t, want.client, got.client, "status the client read")
+			if tt.wantClient != "" {
+				assert.Equal(t, tt.wantClient, got.client, "status the client read")
+			}
+			if tt.wantCode != "" {
+				require.Len(t, got.spans, 1)
+				assert.Contains(t, got.spans[0].Attrs, "http.response.status_code="+tt.wantCode, "status on the span")
+			}
 			assert.Equal(t, want.metrics, got.metrics, "metrics")
 		})
 	}

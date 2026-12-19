@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -146,6 +147,54 @@ func hijackFlushCases() []writerCase {
 			wantStatus: "200",
 		},
 		{
+			name: "flush without support then status",
+			build: func() (http.ResponseWriter, *[]string) {
+				p := newProbe()
+
+				return p, p.calls
+			},
+			handle: func(w http.ResponseWriter) string {
+				err := http.NewResponseController(w).Flush()
+				w.WriteHeader(http.StatusInternalServerError)
+
+				return strconv.FormatBool(errors.Is(err, http.ErrNotSupported))
+			},
+			want:       "true",
+			wantCalls:  []string{"header 500"},
+			wantStatus: "500",
+		},
+		{
+			name: "flush then status",
+			build: func() (http.ResponseWriter, *[]string) {
+				p := newProbe()
+
+				return flushProbe{p}, p.calls
+			},
+			handle: func(w http.ResponseWriter) string {
+				err := http.NewResponseController(w).Flush()
+				w.WriteHeader(http.StatusInternalServerError)
+
+				return fmt.Sprint(err)
+			},
+			want:       nilText,
+			wantCalls:  []string{"flush", "header 500"},
+			wantStatus: "200", // the flush started the response: a real writer ignores the late status
+		},
+		{
+			name: "deadline through unwrap",
+			build: func() (http.ResponseWriter, *[]string) {
+				p := newProbe()
+
+				return p, p.calls
+			},
+			handle: func(w http.ResponseWriter) string {
+				return strconv.FormatBool(
+					errors.Is(http.NewResponseController(w).SetWriteDeadline(time.Time{}), http.ErrNotSupported),
+				)
+			},
+			want: "true",
+		},
+		{
 			name: "flush with error flush",
 			build: func() (http.ResponseWriter, *[]string) {
 				p := newProbe()
@@ -271,9 +320,44 @@ func readFromCases() []writerCase {
 				return fmt.Sprint(n, err)
 			},
 			want:       copiedFive,
-			wantCalls:  []string{"readfrom"},
+			wantCalls:  []string{"write"}, // a short copy goes through Write first, as in net/http: the status is final
 			wantStatus: "200",
 			wantSize:   "5",
+		},
+		{
+			name: "read from past the prefix",
+			build: func() (http.ResponseWriter, *[]string) {
+				p := newProbe()
+
+				return readFromProbe{p}, p.calls
+			},
+			handle: func(w http.ResponseWriter) string {
+				n, err := io.Copy(w, struct{ io.Reader }{strings.NewReader(strings.Repeat("x", 700))})
+
+				return fmt.Sprint(n, err)
+			},
+			want:       "700 <nil>",
+			wantCalls:  []string{"write", "readfrom"},
+			wantStatus: "200",
+			wantSize:   "700",
+		},
+		{
+			name: "read from after a write",
+			build: func() (http.ResponseWriter, *[]string) {
+				p := newProbe()
+
+				return readFromProbe{p}, p.calls
+			},
+			handle: func(w http.ResponseWriter) string {
+				_, _ = io.WriteString(w, "a")
+				n, err := io.Copy(w, struct{ io.Reader }{strings.NewReader("hello")})
+
+				return fmt.Sprint(n, err)
+			},
+			want:       copiedFive,
+			wantCalls:  []string{"write", "readfrom"},
+			wantStatus: "200",
+			wantSize:   "6",
 		},
 		{
 			name: "hijack and read from",
@@ -289,7 +373,7 @@ func readFromCases() []writerCase {
 				return fmt.Sprint(hijacker, n, err)
 			},
 			want:       "true 5 <nil>",
-			wantCalls:  []string{"readfrom"},
+			wantCalls:  []string{"write"},
 			wantStatus: "200",
 			wantSize:   "5",
 		},

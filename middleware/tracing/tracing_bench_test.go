@@ -12,6 +12,7 @@ import (
 	"github.com/danielgtaylor/huma/v2/humatest"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	"go.opentelemetry.io/otel/propagation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace/noop"
@@ -139,6 +140,7 @@ func BenchmarkHandler(b *testing.B) {
 			sampler: sdktrace.ParentBased(sdktrace.AlwaysSample()),
 			opts: []tracing.Option{
 				tracing.WithMeterProvider(metricnoop.NewMeterProvider()),
+				tracing.WithPropagators(propagation.TraceContext{}),
 				tracing.WithTrustedCaller(),
 			},
 			traceparent: remoteUnsampled,
