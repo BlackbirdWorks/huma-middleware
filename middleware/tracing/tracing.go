@@ -7,9 +7,9 @@
 // The package starts the span itself, with the attributes of the request given at start, so that a sampler sees them. A
 // request that is not sampled keeps the response writer it was given when the metrics are off (see [WithoutMetrics]),
 // and costs a few allocations. A sampled request, or any request while the metrics are on, gets a small wrapper that
-// notes the status and the size of the response; it keeps [http.Hijacker] only when the writer below has it, and
-// Flush, FlushError, ReadFrom and Unwrap ([http.ResponseController]) always. The instrumentation scope is the import
-// path of this package.
+// notes the status and the size of the response; it keeps [http.Hijacker] and [io.ReaderFrom] only when the writer
+// below has them, and Flush, FlushError and Unwrap ([http.ResponseController]) always. The instrumentation scope is the
+// import path of this package.
 //
 // A huma middleware sees a [huma.Context], not an [http.Request]. [New] therefore hands the core a thin
 // [http.Request] and [http.ResponseWriter] view of the huma context: method, URL, host, remote address, protocol, TLS
@@ -43,7 +43,6 @@
 //   - Only the request headers listed above are visible to the view, so a
 //     custom propagator that reads other headers than the ones it declares in
 //     Fields will not find them.
-//   - A panic in a handler is not recorded as an error status.
 //   - A panic is recorded with status code 500 on the span only when the response had not started. In [New] a response
 //     counts as started when a final status was set on the huma context; a body written without a status is not seen
 //     (the span gets the 500 although the client got a 200).

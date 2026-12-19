@@ -130,6 +130,36 @@ Limits compared with the otelhttp handler on a real handler: request and respons
 bodies); `WithMessageEvents` is not available; requests that do not reach huma (404, 405, raw `net/http` routes) are not
 seen, wrap those with `tracing.Handler`.
 
+### Why this package does not use otelhttp
+
+The package starts the server span and records the metric itself, because `otelhttp` does its per-request work before
+the sampler has decided, and a service that samples few requests pays for spans nobody keeps.
+
+- `otelhttp` copies the request, wraps the response writer and builds the span attributes on every request, sampled or
+  not.
+- This package starts the span itself. When the span does not record and the metrics are off (`WithoutMetrics()`), it
+  calls the next handler with the original writer. The writer wrapper and the attributes set at the end of the request
+  exist only for a recording span or when the metrics are on.
+- Measured with `BenchmarkHandler` of this repository (6 runs, one pinned CPU, `benchstat`; before is the `otelhttp`
+  based handler, after is this one):
+
+  | case | time | allocations per request |
+  | --- | --- | --- |
+  | never sampled, metrics off | -61% | 37 to 12 |
+  | never sampled, metrics on | -38% | 37 to 16 |
+  | always sampled, metrics off | -44% | 40 to 18 |
+
+  That is about 60% less time when nothing is sampled and metrics are off, about 40% with metrics on, and about 45% when everything is sampled.
+- What stays the same: span name, kind, status, the attribute keys and values and the `http.server.request.duration`
+  metric are equal to what `otelhttp` produces for the pinned OpenTelemetry versions. `TestDifferential`
+  (`middleware/tracing/differential_test.go`) runs the same requests through an `otelhttp` handler and through this
+  package and fails on any difference in the spans, the metrics or the status the client read, so an OpenTelemetry
+  upgrade that changes the conventions shows up as a test failure.
+- What differs: the instrumentation scope name is the import path of this package. The `otelhttp` extras that this
+  package never exposed are not there (`Labeler`, `ContextWithStartTime`, the opt-in body size metrics).
+  `http.Pusher` is not passed through.
+- Prefer `otelhttp` if you need those extras, or if the per-request cost does not matter to you.
+
 ## logging
 
 A request-scoped `log/slog` logger in the context. It writes no access log: that is `accesslog`.

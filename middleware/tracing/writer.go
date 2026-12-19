@@ -2,6 +2,7 @@ package tracing
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -70,16 +71,28 @@ func (w *respWriter) hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return h.Hijack() //nolint:wrapcheck // the writer's own error
 }
 
+// sniffLen is the prefix that net/http copies through Write before it hands the rest to its own ReadFrom.
+const sniffLen = 512
+
 // readFrom copies src through the wrapped writer, which is an [io.ReaderFrom] for the types that call it.
+//
+// Until a final status was seen, a prefix goes through the tracking Write first, as net/http does itself (and as the
+// otelhttp wrapper does): the response is marked as started with the first byte, so that a status that the source sets
+// while the copy runs is not recorded when net/http ignores it, and an empty copy leaves the response unstarted.
 func (w *respWriter) readFrom(src io.Reader) (int64, error) {
+	var prefix int64
+	if !w.wrote {
+		var err error
+		prefix, err = io.Copy(w, io.LimitReader(src, sniffLen))
+		if err != nil || prefix < sniffLen {
+			return prefix, err //nolint:wrapcheck // the writer's own error
+		}
+	}
 	rf, _ := w.ResponseWriter.(io.ReaderFrom)
 	n, err := rf.ReadFrom(src)
 	w.written += n
-	if n > 0 {
-		w.wrote = true
-	}
 
-	return n, err //nolint:wrapcheck // the writer's own error
+	return prefix + n, err //nolint:wrapcheck // the writer's own error
 }
 
 // Unwrap returns the wrapped writer, for [http.ResponseController].
@@ -105,9 +118,14 @@ func (w *respWriter) Write(p []byte) (int, error) {
 
 // FlushError flushes the wrapped writer, or what it wraps, and says when none can.
 func (w *respWriter) FlushError() error {
-	w.wrote = true
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	// A flush that nothing supports sends nothing: the response has not started, and a status set later is the one the
+	// client gets. Anything else (a flush that went out, a failure) may have sent the headers.
+	if !errors.Is(err, http.ErrNotSupported) {
+		w.wrote = true
+	}
 
-	return http.NewResponseController(w.ResponseWriter).Flush()
+	return err //nolint:wrapcheck // the writer's own error
 }
 
 // bodyCounter counts the bytes read from a request body.
