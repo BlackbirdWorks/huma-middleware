@@ -7,7 +7,7 @@
 // The package starts the span itself, with the attributes of the request given at start, so that a sampler sees them. A
 // request that is not sampled keeps the response writer it was given when the metrics are off (see [WithoutMetrics]),
 // and costs a few allocations. A sampled request, or any request while the metrics are on, gets a small wrapper that
-// notes the status and the size of the response; it keeps http.Hijacker only when the writer below has it, and
+// notes the status and the size of the response; it keeps [http.Hijacker] only when the writer below has it, and
 // Flush, FlushError, ReadFrom and Unwrap ([http.ResponseController]) always. The instrumentation scope is the import
 // path of this package.
 //

@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +20,14 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// Capacities of the slices that carry options and attributes: the most that one request adds.
+const (
+	extraStartOptions = 2 // WithNewRoot and WithLinks, on top of the attributes and the configured options.
+	endAttrCap        = 3 // request body size, response body size, status code.
+	startAttrCap      = 14
+	metricAttrCap     = 8
+)
+
 // scopeName is the instrumentation scope of the spans and of the metrics: the import path of this package.
 const scopeName = "github.com/blackbirdworks/huma-middleware/middleware/tracing"
 
@@ -27,17 +36,13 @@ const scopeName = "github.com/blackbirdworks/huma-middleware/middleware/tracing"
 type server struct {
 	tracer     trace.Tracer
 	propagator propagation.TextMapPropagator
-	// filter is nil when every request is traced.
-	filter func(*http.Request) bool
-	// formatter is nil for the default name, "METHOD /route".
+	duration   httpconv.ServerRequestDuration
+	filter     func(*http.Request) bool
 	formatter  func(method, route string) string
 	serverName string
 	spanOpts   []trace.SpanStartOption
-	duration   httpconv.ServerRequestDuration
-	// public makes every request start a new trace, linked to the incoming one.
-	public bool
-	// metrics is false when the duration is not recorded: then an unsampled request keeps the writer it was given.
-	metrics bool
+	public     bool
+	metrics    bool
 }
 
 // newServer builds the instrumentation of cfg. handlerForm is true for [Handler], where the filters see the request.
@@ -61,10 +66,8 @@ func newServer(cfg *config, handlerForm bool) *server {
 	if handlerForm && (cfg.requestFilter != nil || len(cfg.skipPaths) > 0) {
 		f, paths := cfg.requestFilter, cfg.skipPaths
 		s.filter = func(r *http.Request) bool {
-			for _, p := range paths {
-				if p == r.URL.Path {
-					return false
-				}
+			if slices.Contains(paths, r.URL.Path) {
+				return false
 			}
 
 			return f == nil || f(r)
@@ -78,10 +81,7 @@ func newServer(cfg *config, handlerForm bool) *server {
 		var err error
 		s.duration, err = httpconv.NewServerRequestDuration(
 			mp.Meter(scopeName),
-			metric.WithExplicitBucketBoundaries(
-				0.005, 0.01, 0.025, 0.05, 0.075, 0.1,
-				0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10,
-			),
+			metric.WithExplicitBucketBoundaries(durationBuckets()...),
 		)
 		if err != nil {
 			otel.Handle(err)
@@ -96,12 +96,7 @@ func newServer(cfg *config, handlerForm bool) *server {
 // A panic of next ends the span and goes on; neither status nor metrics are recorded for it.
 func (s *server) serve(w http.ResponseWriter, r *http.Request, next http.Handler, hold *routeHolder, client string) {
 	if s.filter != nil && !s.filter(r) {
-		rc := r
-		if hold != nil {
-			rc = r.WithContext(context.WithValue(r.Context(), routeKey{}, hold))
-		}
-		defer giveBack(r, rc)
-		next.ServeHTTP(w, rc)
+		s.passThrough(w, r, next, hold)
 
 		return
 	}
@@ -112,26 +107,7 @@ func (s *server) serve(w http.ResponseWriter, r *http.Request, next http.Handler
 	}
 
 	ctx := s.propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
-	opts := make([]trace.SpanStartOption, 0, len(s.spanOpts)+2)
-	opts = append(opts, trace.WithAttributes(s.startAttrs(r, client)...))
-	opts = append(opts, s.spanOpts...)
-	if s.public {
-		opts = append(opts, trace.WithNewRoot())
-		if sc := trace.SpanContextFromContext(ctx); sc.IsValid() && sc.IsRemote() {
-			opts = append(opts, trace.WithLinks(trace.Link{SpanContext: sc}))
-		}
-	}
-
-	tracer := s.tracer
-	if tracer == nil {
-		tp := otel.GetTracerProvider()
-		if span := trace.SpanFromContext(r.Context()); span.SpanContext().IsValid() {
-			tp = span.TracerProvider()
-		}
-		tracer = tp.Tracer(scopeName)
-	}
-
-	ctx, span := tracer.Start(ctx, s.spanName(r), opts...)
+	ctx, span := s.tracerOf(r).Start(ctx, s.spanName(r), s.startOptions(ctx, r, client)...)
 	defer span.End()
 	if hold != nil {
 		ctx = context.WithValue(ctx, routeKey{}, hold)
@@ -148,26 +124,86 @@ func (s *server) serve(w http.ResponseWriter, r *http.Request, next http.Handler
 
 	rw, ww := wrapWriter(w)
 	var body *bodyCounter
-	if recording && rc.Body != nil && rc.Body != http.NoBody {
-		body = &bodyCounter{ReadCloser: rc.Body}
-		rc.Body = body
+	if recording {
+		body = countBody(rc)
 	}
 	next.ServeHTTP(ww, rc)
 
 	if recording {
-		if rc.Pattern != "" {
-			span.SetName(s.spanName(rc))
-		}
-		span.SetStatus(spanStatus(rw.status))
-		var read int64
-		if body != nil {
-			read = body.read
-		}
-		span.SetAttributes(responseAttrs(rw.status, read, rw.written)...)
+		s.finishSpan(span, rc, rw, body)
 	}
 	if s.metrics {
 		s.record(ctx, rc, rw.status, time.Since(started))
 	}
+}
+
+// passThrough runs next for a request that the filter left out: no span, no metrics.
+func (s *server) passThrough(w http.ResponseWriter, r *http.Request, next http.Handler, hold *routeHolder) {
+	rc := r
+	if hold != nil {
+		rc = r.WithContext(context.WithValue(r.Context(), routeKey{}, hold))
+	}
+	defer giveBack(r, rc)
+	next.ServeHTTP(w, rc)
+}
+
+// startOptions are the options of the server span: the request attributes given at start, so that a sampler sees
+// them, the configured options and, for a public endpoint, a new root linked to the propagated remote span.
+func (s *server) startOptions(ctx context.Context, r *http.Request, client string) []trace.SpanStartOption {
+	opts := make([]trace.SpanStartOption, 0, len(s.spanOpts)+extraStartOptions)
+	opts = append(opts, trace.WithAttributes(s.startAttrs(r, client)...))
+	opts = append(opts, s.spanOpts...)
+	if s.public {
+		opts = append(opts, trace.WithNewRoot())
+		if sc := trace.SpanContextFromContext(ctx); sc.IsValid() && sc.IsRemote() {
+			opts = append(opts, trace.WithLinks(trace.Link{SpanContext: sc}))
+		}
+	}
+
+	return opts
+}
+
+// tracerOf is the tracer of the configured provider; without one, the provider of the span already in the request, or
+// the global provider.
+func (s *server) tracerOf(r *http.Request) trace.Tracer {
+	if s.tracer != nil {
+		return s.tracer
+	}
+	tp := otel.GetTracerProvider()
+	if span := trace.SpanFromContext(r.Context()); span.SpanContext().IsValid() {
+		tp = span.TracerProvider()
+	}
+
+	return tp.Tracer(scopeName)
+}
+
+// countBody puts a counter on the request body, when there is one to count.
+func countBody(rc *http.Request) *bodyCounter {
+	if rc.Body == nil || rc.Body == http.NoBody {
+		return nil
+	}
+	body := &bodyCounter{ReadCloser: rc.Body}
+	rc.Body = body
+
+	return body
+}
+
+// finishSpan names the span after the route the handler matched, and records the status and the sizes.
+func (s *server) finishSpan(span trace.Span, rc *http.Request, rw *respWriter, body *bodyCounter) {
+	if rc.Pattern != "" {
+		span.SetName(s.spanName(rc))
+	}
+	span.SetStatus(spanStatus(rw.status))
+	var read int64
+	if body != nil {
+		read = body.read
+	}
+	span.SetAttributes(responseAttrs(rw.status, read, rw.written)...)
+}
+
+// durationBuckets are the bucket bounds, in seconds, of the request duration histogram (the ones of otelhttp).
+func durationBuckets() []float64 {
+	return []float64{0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10}
 }
 
 // giveBack hands what the handler learned on its copy of the request to the request the caller holds: otelhttp-style
@@ -204,7 +240,7 @@ func spanStatus(code int) (codes.Code, string) {
 	if code < 100 || code >= 600 {
 		return codes.Error, "Invalid HTTP status code " + strconv.Itoa(code)
 	}
-	if code >= 500 {
+	if code >= http.StatusInternalServerError {
 		return codes.Error, ""
 	}
 
@@ -212,7 +248,7 @@ func spanStatus(code int) (codes.Code, string) {
 }
 
 func responseAttrs(status int, read, written int64) []attribute.KeyValue {
-	attrs := make([]attribute.KeyValue, 0, 3)
+	attrs := make([]attribute.KeyValue, 0, endAttrCap)
 	if read > 0 {
 		attrs = append(attrs, semconv.HTTPRequestBodySize(int(read)))
 	}
@@ -228,6 +264,25 @@ func responseAttrs(status int, read, written int64) []attribute.KeyValue {
 
 // startAttrs are the attributes that the sampler sees: the ones of the request, known before the handler runs.
 func (s *server) startAttrs(r *http.Request, client string) []attribute.KeyValue {
+	method, original := requestMethod(r.Method)
+	attrs := make([]attribute.KeyValue, 0, startAttrCap)
+	attrs = s.appendEndpoint(attrs, r)
+	attrs = append(attrs, method)
+	if original != (attribute.KeyValue{}) {
+		attrs = append(attrs, original)
+	}
+	attrs = appendPeer(attrs, r, client)
+	attrs = appendTarget(attrs, r)
+	attrs = appendProtocol(attrs, r.Proto)
+	if route := routePart(r.Pattern); route != "" {
+		attrs = append(attrs, semconv.HTTPRoute(route))
+	}
+
+	return attrs
+}
+
+// appendEndpoint adds the server address, the scheme and the port, in that order.
+func (s *server) appendEndpoint(attrs []attribute.KeyValue, r *http.Request) []attribute.KeyValue {
 	tls := r.TLS != nil
 	var host string
 	var port int
@@ -239,57 +294,67 @@ func (s *server) startAttrs(r *http.Request, client string) []attribute.KeyValue
 			_, port = splitHostPort(r.Host)
 		}
 	}
-	port = requiredPort(tls, port)
-	method, original := requestMethod(r.Method)
-	peer, peerPort := splitHostPort(r.RemoteAddr)
-	agent := r.UserAgent()
-	if client == "" {
-		client = peer
-	}
-	protoName, protoVersion := netProtocol(r.Proto)
-	route := routePart(r.Pattern)
-
-	attrs := make([]attribute.KeyValue, 0, 14)
-	attrs = append(attrs, semconv.ServerAddress(host), method)
-	if tls {
-		attrs = append(attrs, semconv.URLScheme("https"))
-	} else {
-		attrs = append(attrs, semconv.URLScheme("http"))
-	}
-	if port > 0 {
+	attrs = append(attrs, semconv.ServerAddress(host), schemeAttr(tls))
+	if port = requiredPort(tls, port); port > 0 {
 		attrs = append(attrs, semconv.ServerPort(port))
 	}
-	if original != (attribute.KeyValue{}) {
-		attrs = append(attrs, original)
+
+	return attrs
+}
+
+func schemeAttr(tls bool) attribute.KeyValue {
+	if tls {
+		return semconv.URLScheme("https")
 	}
+
+	return semconv.URLScheme("http")
+}
+
+// appendPeer adds the peer, the user agent and the client address (client, or the peer when client is empty).
+func appendPeer(attrs []attribute.KeyValue, r *http.Request, client string) []attribute.KeyValue {
+	peer, peerPort := splitHostPort(r.RemoteAddr)
 	if peer != "" {
 		attrs = append(attrs, semconv.NetworkPeerAddress(peer))
 		if peerPort > 0 {
 			attrs = append(attrs, semconv.NetworkPeerPort(peerPort))
 		}
 	}
-	if agent != "" {
+	if agent := r.UserAgent(); agent != "" {
 		attrs = append(attrs, semconv.UserAgentOriginal(agent))
+	}
+	if client == "" {
+		client = peer
 	}
 	if client != "" {
 		attrs = append(attrs, semconv.ClientAddress(client))
 	}
-	if r.URL != nil {
-		if r.URL.Path != "" {
-			attrs = append(attrs, semconv.URLPath(r.URL.Path))
-		}
-		if r.URL.RawQuery != "" {
-			attrs = append(attrs, semconv.URLQuery(redactQuery(r.URL.RawQuery)))
-		}
+
+	return attrs
+}
+
+// appendTarget adds the path and the redacted query.
+func appendTarget(attrs []attribute.KeyValue, r *http.Request) []attribute.KeyValue {
+	if r.URL == nil {
+		return attrs
 	}
-	if protoName != "" && protoName != "http" {
-		attrs = append(attrs, semconv.NetworkProtocolName(protoName))
+	if r.URL.Path != "" {
+		attrs = append(attrs, semconv.URLPath(r.URL.Path))
 	}
-	if protoVersion != "" {
-		attrs = append(attrs, semconv.NetworkProtocolVersion(protoVersion))
+	if r.URL.RawQuery != "" {
+		attrs = append(attrs, semconv.URLQuery(redactQuery(r.URL.RawQuery)))
 	}
-	if route != "" {
-		attrs = append(attrs, semconv.HTTPRoute(route))
+
+	return attrs
+}
+
+// appendProtocol adds the protocol name (not the default "http") and the version.
+func appendProtocol(attrs []attribute.KeyValue, proto string) []attribute.KeyValue {
+	name, version := netProtocol(proto)
+	if name != "" && name != "http" {
+		attrs = append(attrs, semconv.NetworkProtocolName(name))
+	}
+	if version != "" {
+		attrs = append(attrs, semconv.NetworkProtocolVersion(version))
 	}
 
 	return attrs
@@ -297,7 +362,7 @@ func (s *server) startAttrs(r *http.Request, client string) []attribute.KeyValue
 
 // record records the request duration with the attributes of the HTTP server metrics.
 func (s *server) record(ctx context.Context, r *http.Request, status int, d time.Duration) {
-	attrs := make([]attribute.KeyValue, 0, 8)
+	attrs := make([]attribute.KeyValue, 0, metricAttrCap)
 	attrs = append(attrs, semconv.HTTPRequestMethodKey.String(standardMethodOf(r.Method)))
 	if r.TLS != nil {
 		attrs = append(attrs, semconv.URLScheme("https"))

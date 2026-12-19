@@ -53,7 +53,7 @@ func FuzzHandler(f *testing.F) {
 		seen = trace.SpanContext{}
 		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody)
 		h := http.Header{}
-		for k, v := range map[string]string{"Traceparent": traceparent, "Tracestate": tracestate, "Baggage": baggage} {
+		for k, v := range map[string]string{headerTraceparent: traceparent, "Tracestate": tracestate, "Baggage": baggage} {
 			if v != "" {
 				h[k] = []string{v}
 			}

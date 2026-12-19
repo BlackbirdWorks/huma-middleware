@@ -159,7 +159,7 @@ func runGlobalPropagatorRegisteredAfterConstruction(t *testing.T) {
 			huma.Get(api, "/users/{id}", func(context.Context, *idIn) (*out, error) { return &out{}, nil })
 			otel.SetTextMapPropagator(propagation.TraceContext{})
 
-			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/users/1", http.NoBody)
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, pathUsersOne, http.NoBody)
 			req.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
 			req.Header.Add("X-Multi", "a")
 			req.Header.Add("X-Multi", "b")
@@ -206,7 +206,7 @@ func TestWithSkipPaths(t *testing.T) {
 		{
 			name:  "keeps others",
 			opts:  []tracing.Option{tracing.WithSkipPaths(pathHealth)},
-			check: spanCount("/users/1", 1),
+			check: spanCount(pathUsersOne, 1),
 		},
 		{name: "no filter", check: spanCount(pathHealth, 1)},
 		{
@@ -245,7 +245,7 @@ func TestWithSkipOperations(t *testing.T) {
 		{
 			name:  "keeps others",
 			opts:  []tracing.Option{tracing.WithSkipOperations("get-healthz")},
-			check: spanCount("/users/1", 1),
+			check: spanCount(pathUsersOne, 1),
 		},
 	}
 	for _, tt := range tests {
@@ -326,7 +326,7 @@ func TestWithSpanNameFormatter(t *testing.T) {
 			t.Parallel()
 			eachBuilder(t, []tracing.Option{tracing.WithSpanNameFormatter(tt.fn)}, func(t *testing.T, f fixture) {
 				t.Helper()
-				f.do("/users/1")
+				f.do(pathUsersOne)
 				spans := f.spans.GetSpans()
 				require.Len(t, spans, 1)
 				assert.Equal(t, tt.want, spans[0].Name)
@@ -344,7 +344,7 @@ func TestWithTracerProvider(t *testing.T) {
 		path string
 		want int
 	}{
-		{name: "one request one span", path: "/users/1", want: 1},
+		{name: "one request one span", path: pathUsersOne, want: 1},
 		{name: "health", path: pathHealth, want: 1},
 	}
 	for _, tt := range tests {
@@ -383,7 +383,7 @@ func TestWithMeterProvider(t *testing.T) {
 func firstSpan(t *testing.T, f fixture) tracetest.SpanStub {
 	t.Helper()
 
-	f.do("/users/1", "Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+	f.do(pathUsersOne, "Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
 		"X-Forwarded-For", "6.6.6.6, 7.7.7.7")
 	spans := f.spans.GetSpans()
 	require.Len(t, spans, 1)

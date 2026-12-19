@@ -10,38 +10,76 @@ import (
 // respWriter is the response writer that the instrumentation hands to the handler when something needs the status or
 // the size of the response. It forwards everything and notes the first final status and the bytes written.
 //
-// The optional interfaces of the writer it wraps are kept like this: Flush, FlushError and ReadFrom are always there
-// (they fall back to what the wrapped writer can do), Unwrap gives [http.ResponseController] the writer below, and
-// http.Hijacker is only on the type that wrapWriter returns when the wrapped writer has it, so a type assertion on the
-// wrapper says the truth. http.Pusher is not kept: HTTP/2 server push is deprecated, and the writer of the logging
-// layer below this one does not keep it either.
+// The optional interfaces of the writer it wraps are kept like this, as every other wrapper of the library does:
+// FlushError is always there, for [http.ResponseController] (it falls back to what the wrapped writer can do), Unwrap
+// gives [http.ResponseController] the writer below, and [http.Hijacker] and [io.ReaderFrom] are there exactly when
+// the wrapped writer has them (wrapWriter returns one of four types), so a type assertion on the wrapper gives the
+// answer it gives on the writer below. [http.Pusher] and [http.CloseNotifier] are not kept: both are deprecated, and
+// the writer of the logging layer below this one does not keep them either.
 type respWriter struct {
 	http.ResponseWriter
+
 	written int64
 	status  int
 	// wrote is true once a final status was seen.
 	wrote bool
 }
 
-type hijackWriter struct{ respWriter }
+// hijackWriter is the writer given out when the wrapped writer is an [http.Hijacker].
+type hijackWriter struct{ *respWriter }
 
 // Hijack implements [http.Hijacker]. wrapWriter only returns this type when the wrapped writer has Hijack.
-func (w *hijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	h, _ := w.ResponseWriter.(http.Hijacker)
+func (w hijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) { return w.hijack() }
 
-	return h.Hijack()
-}
+// readFromWriter is the writer given out when the wrapped writer is an [io.ReaderFrom].
+type readFromWriter struct{ *respWriter }
+
+// ReadFrom implements [io.ReaderFrom] and keeps the sendfile path of [io.Copy] and [http.ServeContent].
+func (w readFromWriter) ReadFrom(src io.Reader) (int64, error) { return w.readFrom(src) }
+
+// hijackReadFromWriter is the writer given out when the wrapped writer is both.
+type hijackReadFromWriter struct{ *respWriter }
+
+// Hijack implements [http.Hijacker].
+func (w hijackReadFromWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) { return w.hijack() }
+
+// ReadFrom implements [io.ReaderFrom].
+func (w hijackReadFromWriter) ReadFrom(src io.Reader) (int64, error) { return w.readFrom(src) }
 
 // wrapWriter wraps w and returns the wrapper to read the result from, and the writer to give to the handler.
 func wrapWriter(w http.ResponseWriter) (*respWriter, http.ResponseWriter) {
-	if _, ok := w.(http.Hijacker); ok {
-		x := &hijackWriter{respWriter{ResponseWriter: w, status: http.StatusOK}}
-
-		return &x.respWriter, x
+	rw := &respWriter{ResponseWriter: w, status: http.StatusOK}
+	_, hijacker := w.(http.Hijacker)
+	_, readerFrom := w.(io.ReaderFrom)
+	switch {
+	case hijacker && readerFrom:
+		return rw, hijackReadFromWriter{rw}
+	case hijacker:
+		return rw, hijackWriter{rw}
+	case readerFrom:
+		return rw, readFromWriter{rw}
 	}
-	x := &respWriter{ResponseWriter: w, status: http.StatusOK}
 
-	return x, x
+	return rw, rw
+}
+
+// hijack hands the connection over; the types that call it have a wrapped writer that is a Hijacker.
+func (w *respWriter) hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, _ := w.ResponseWriter.(http.Hijacker)
+
+	return h.Hijack() //nolint:wrapcheck // the writer's own error
+}
+
+// readFrom copies src through the wrapped writer, which is an [io.ReaderFrom] for the types that call it.
+func (w *respWriter) readFrom(src io.Reader) (int64, error) {
+	rf, _ := w.ResponseWriter.(io.ReaderFrom)
+	n, err := rf.ReadFrom(src)
+	w.written += n
+	if n > 0 {
+		w.wrote = true
+	}
+
+	return n, err //nolint:wrapcheck // the writer's own error
 }
 
 // Unwrap returns the wrapped writer, for [http.ResponseController].
@@ -65,27 +103,6 @@ func (w *respWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// ReadFrom implements [io.ReaderFrom]; the wrapped writer's own ReadFrom is used when it has one.
-func (w *respWriter) ReadFrom(src io.Reader) (int64, error) {
-	rf, ok := w.ResponseWriter.(io.ReaderFrom)
-	if !ok {
-		return io.Copy(writerOnly{w}, src)
-	}
-	n, err := rf.ReadFrom(src)
-	w.written += n
-	if n > 0 {
-		w.wrote = true
-	}
-
-	return n, err
-}
-
-// writerOnly hides ReadFrom so io.Copy goes through Write.
-type writerOnly struct{ io.Writer }
-
-// Flush implements [http.Flusher].
-func (w *respWriter) Flush() { _ = w.FlushError() }
-
 // FlushError flushes the wrapped writer, or what it wraps, and says when none can.
 func (w *respWriter) FlushError() error {
 	w.wrote = true
@@ -96,6 +113,7 @@ func (w *respWriter) FlushError() error {
 // bodyCounter counts the bytes read from a request body.
 type bodyCounter struct {
 	io.ReadCloser
+
 	read int64
 }
 

@@ -64,8 +64,8 @@ func WithMeterProvider(mp metric.MeterProvider) Option {
 
 // WithoutMetrics turns the HTTP server metrics off: no meter is used and the duration is not recorded. A request that
 // is not sampled then keeps the response writer it was given, which is what makes it cheap. It is the default when
-// [WithMeterProvider] was given a no-op provider (go.opentelemetry.io/otel/metric/noop). Without either, the metrics go to the
-// global meter provider, as they always did.
+// [WithMeterProvider] was given a no-op provider (go.opentelemetry.io/otel/metric/noop). Without either, the metrics go
+// to the global meter provider, as they always did.
 func WithoutMetrics() Option { return func(c *config) { c.noMetrics = true } }
 
 // metricsOff reports whether the duration is not recorded.

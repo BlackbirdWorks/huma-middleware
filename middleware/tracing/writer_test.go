@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -54,6 +56,13 @@ func (p readFromProbe) ReadFrom(r io.Reader) (int64, error) {
 	return io.Copy(io.Discard, r)
 }
 
+// bothProbe is a writer that is both an [http.Hijacker] and an [io.ReaderFrom].
+type bothProbe struct{ *probe }
+
+func (p bothProbe) Hijack() (net.Conn, *bufio.ReadWriter, error) { return hijackProbe(p).Hijack() }
+
+func (p bothProbe) ReadFrom(r io.Reader) (int64, error) { return readFromProbe(p).ReadFrom(r) }
+
 type flushProbe struct{ *probe }
 
 func (p flushProbe) FlushError() error {
@@ -66,20 +75,23 @@ type unwrapProbe struct{ http.ResponseWriter }
 
 func (p unwrapProbe) Unwrap() http.ResponseWriter { return p.ResponseWriter }
 
-// runHandlerWriter checks the writer that the handler of the sampled request gets: the optional interfaces of the
-// writer below are there when it has them and only then, and the calls arrive below.
-func runHandlerWriter(t *testing.T) {
-	t.Helper()
+// nilText is what fmt prints for a nil error.
+const nilText = "<nil>"
 
-	tests := []struct {
-		name       string
-		build      func() (http.ResponseWriter, *[]string)
-		handle     func(w http.ResponseWriter) string
-		want       string
-		wantCalls  []string
-		wantStatus string
-		wantSize   string
-	}{
+// writerCase is one writer below the instrumentation and what the handler does with the writer it gets.
+type writerCase struct {
+	name       string
+	build      func() (http.ResponseWriter, *[]string)
+	handle     func(w http.ResponseWriter) string
+	want       string
+	wantStatus string
+	wantSize   string
+	wantCalls  []string
+}
+
+// hijackFlushCases are the cases of the optional interfaces Hijack and Flush.
+func hijackFlushCases() []writerCase {
+	return []writerCase{
 		{
 			name: "plain has no hijack",
 			build: func() (http.ResponseWriter, *[]string) {
@@ -90,7 +102,7 @@ func runHandlerWriter(t *testing.T) {
 			handle: func(w http.ResponseWriter) string {
 				_, hijacker := w.(http.Hijacker)
 
-				return fmt.Sprint(hijacker)
+				return strconv.FormatBool(hijacker)
 			},
 			want: "false",
 		},
@@ -102,11 +114,15 @@ func runHandlerWriter(t *testing.T) {
 				return hijackProbe{p}, p.calls
 			},
 			handle: func(w http.ResponseWriter) string {
-				_, _, err := w.(http.Hijacker).Hijack()
+				hijacker, ok := w.(http.Hijacker)
+				if !ok {
+					return "no hijacker"
+				}
+				_, _, err := hijacker.Hijack()
 
 				return fmt.Sprint(err)
 			},
-			want:      "<nil>",
+			want:      nilText,
 			wantCalls: []string{"hijack"},
 		},
 		{
@@ -117,9 +133,11 @@ func runHandlerWriter(t *testing.T) {
 				return p, p.calls
 			},
 			handle: func(w http.ResponseWriter) string {
-				w.(http.Flusher).Flush()
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
 
-				return fmt.Sprint(errors.Is(http.NewResponseController(w).Flush(), http.ErrNotSupported))
+				return strconv.FormatBool(errors.Is(http.NewResponseController(w).Flush(), http.ErrNotSupported))
 			},
 			want:       "true",
 			wantStatus: "200",
@@ -132,11 +150,13 @@ func runHandlerWriter(t *testing.T) {
 				return flushProbe{p}, p.calls
 			},
 			handle: func(w http.ResponseWriter) string {
-				w.(http.Flusher).Flush()
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
 
 				return fmt.Sprint(http.NewResponseController(w).Flush())
 			},
-			want:       "<nil>",
+			want:       nilText,
 			wantCalls:  []string{"flush", "flush"},
 			wantStatus: "200",
 		},
@@ -148,13 +168,21 @@ func runHandlerWriter(t *testing.T) {
 				return unwrapProbe{rec}, &[]string{}
 			},
 			handle: func(w http.ResponseWriter) string {
-				w.(http.Flusher).Flush()
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
 
 				return fmt.Sprint(http.NewResponseController(w).Flush())
 			},
-			want:       "<nil>",
+			want:       nilText,
 			wantStatus: "200",
 		},
+	}
+}
+
+// copyCases are the cases of [io.Copy] into the writer, and of the status.
+func copyCases() []writerCase {
+	return []writerCase{
 		{
 			name: "read from without support",
 			build: func() (http.ResponseWriter, *[]string) {
@@ -186,6 +214,41 @@ func runHandlerWriter(t *testing.T) {
 			},
 			want:       "5 <nil>",
 			wantCalls:  []string{"write"},
+			wantStatus: "200",
+			wantSize:   "5",
+		},
+		{
+			name: "read from with support",
+			build: func() (http.ResponseWriter, *[]string) {
+				p := newProbe()
+
+				return readFromProbe{p}, p.calls
+			},
+			handle: func(w http.ResponseWriter) string {
+				n, err := io.Copy(w, struct{ io.Reader }{strings.NewReader("hello")}) // no WriterTo: ReadFrom is used
+
+				return fmt.Sprint(n, err)
+			},
+			want:       "5 <nil>",
+			wantCalls:  []string{"readfrom"},
+			wantStatus: "200",
+			wantSize:   "5",
+		},
+		{
+			name: "hijack and read from",
+			build: func() (http.ResponseWriter, *[]string) {
+				p := newProbe()
+
+				return bothProbe{p}, p.calls
+			},
+			handle: func(w http.ResponseWriter) string {
+				_, hijacker := w.(http.Hijacker)
+				n, err := io.Copy(w, struct{ io.Reader }{strings.NewReader("hello")}) // no WriterTo: ReadFrom is used
+
+				return fmt.Sprint(hijacker, n, err)
+			},
+			want:       "true 5 <nil>",
+			wantCalls:  []string{"readfrom"},
 			wantStatus: "200",
 			wantSize:   "5",
 		},
@@ -222,6 +285,14 @@ func runHandlerWriter(t *testing.T) {
 			wantStatus: "99",
 		},
 	}
+}
+
+// runHandlerWriter checks the writer that the handler of the sampled request gets: the optional interfaces of the
+// writer below are there when it has them and only then, and the calls arrive below.
+func runHandlerWriter(t *testing.T) {
+	t.Helper()
+
+	tests := slices.Concat(hijackFlushCases(), copyCases())
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

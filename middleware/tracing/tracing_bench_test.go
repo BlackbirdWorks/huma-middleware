@@ -113,10 +113,10 @@ func BenchmarkTracingPanicPath(b *testing.B) {
 func BenchmarkHandler(b *testing.B) {
 	remoteUnsampled := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
 	tests := []struct {
-		name        string
 		sampler     sdktrace.Sampler
-		opts        []tracing.Option
+		name        string
 		traceparent string
+		opts        []tracing.Option
 	}{
 		{name: "bare"},
 		{

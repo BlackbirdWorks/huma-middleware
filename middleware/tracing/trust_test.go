@@ -210,7 +210,7 @@ func runClientAddressFromForwardedFor(t *testing.T) {
 				}
 				h := build(t, opts, func(http.ResponseWriter, *http.Request) {})
 				req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody)
-				req.Header["X-Forwarded-For"] = tt.lines
+				req.Header[headerXFF] = tt.lines
 				h.ServeHTTP(httptest.NewRecorder(), req)
 
 				spans := exp.GetSpans()
@@ -283,4 +283,4 @@ func runSamplerSeesTheClientAddressOfTheConnection(t *testing.T) {
 // xffFields is a propagator that names X-Forwarded-For among its fields: that must not make the header trusted.
 type xffFields struct{ propagation.TraceContext }
 
-func (xffFields) Fields() []string { return []string{"traceparent", "X-Forwarded-For"} }
+func (xffFields) Fields() []string { return []string{"traceparent", headerXFF} }

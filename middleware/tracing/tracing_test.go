@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -589,6 +590,10 @@ func TestHandler(t *testing.T) {
 		{name: "multipart and pattern", run: runHandlerGivesBackWhatItsCopyLearned},
 		{name: "read from", run: runHandlerKeepsReadFrom},
 		{name: "panic value", run: runHandlerKeepsThePanicValue},
+		{name: "bare request", run: runHandlerBareRequest},
+		{name: "tracer of the parent span", run: runHandlerTracerOfTheParent},
+		{name: "server name with port", run: runHandlerServerPortOnTheMetric},
+		{name: "instrument refused", run: runHandlerInstrumentRefused},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1211,4 +1216,101 @@ func runRecoveryOutsideTracing(t *testing.T) {
 			assert.Equal(t, tt.want500, code.AsInt64() == http.StatusInternalServerError)
 		})
 	}
+}
+
+// runHandlerBareRequest serves a request that has no URL and no method: the span is the one of a GET without a path.
+func runHandlerBareRequest(t *testing.T) {
+	t.Helper()
+
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	h := tracing.Handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
+		tracing.WithTracerProvider(tp), tracing.WithoutMetrics())
+	h.ServeHTTP(httptest.NewRecorder(), (&http.Request{}).WithContext(context.Background()))
+
+	spans := exp.GetSpans()
+	require.Len(t, spans, 1)
+	method, found := attr(spans[0].Attributes, "http.request.method")
+	require.True(t, found)
+	assert.Equal(t, "_OTHER", method.AsString())
+	_, found = attr(spans[0].Attributes, "url.path")
+	assert.False(t, found)
+}
+
+// runHandlerTracerOfTheParent starts the span with the provider of the span already in the request when no provider
+// was given.
+func runHandlerTracerOfTheParent(t *testing.T) {
+	t.Helper()
+
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	ctx, parent := tp.Tracer("test").Start(context.Background(), "parent")
+	h := tracing.Handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), tracing.WithoutMetrics())
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodGet, "/x", http.NoBody))
+	parent.End()
+
+	spans := exp.GetSpans()
+	require.Len(t, spans, 2)
+	assert.Equal(t, "GET", spans[0].Name)
+	assert.Equal(t, "parent", spans[1].Name)
+}
+
+// runHandlerServerPortOnTheMetric gives the port of the configured server name to the duration metric.
+func runHandlerServerPortOnTheMetric(t *testing.T) {
+	t.Helper()
+
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	h := tracing.Handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
+		tracing.WithTracerProvider(tracenoop.NewTracerProvider()),
+		tracing.WithMeterProvider(mp),
+		tracing.WithServerName("svc.example:8443"))
+	h.ServeHTTP(
+		httptest.NewRecorder(),
+		httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody),
+	)
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	require.Len(t, rm.ScopeMetrics, 1)
+	require.Len(t, rm.ScopeMetrics[0].Metrics, 1)
+	hist, ok := rm.ScopeMetrics[0].Metrics[0].Data.(metricdata.Histogram[float64])
+	require.True(t, ok)
+	require.Len(t, hist.DataPoints, 1)
+	port, found := hist.DataPoints[0].Attributes.Value("server.port")
+	require.True(t, found)
+	assert.Equal(t, int64(8443), port.AsInt64())
+}
+
+// refusingMeterProvider is a meter provider whose meters refuse to make the duration histogram.
+type refusingMeterProvider struct{ metricnoop.MeterProvider }
+
+func (refusingMeterProvider) Meter(string, ...metric.MeterOption) metric.Meter {
+	return refusingMeter{}
+}
+
+type refusingMeter struct{ metricnoop.Meter }
+
+func (refusingMeter) Float64Histogram(string, ...metric.Float64HistogramOption) (metric.Float64Histogram, error) {
+	return nil, errRefused
+}
+
+var errRefused = errors.New("instrument refused")
+
+// runHandlerInstrumentRefused keeps serving, and tracing, when the meter provider refuses the duration instrument.
+func runHandlerInstrumentRefused(t *testing.T) {
+	t.Helper()
+
+	exp := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
+	h := tracing.Handler(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) }),
+		tracing.WithTracerProvider(tp),
+		tracing.WithMeterProvider(refusingMeterProvider{}),
+	)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/x", http.NoBody))
+
+	assert.Equal(t, http.StatusTeapot, rec.Code)
+	assert.Len(t, exp.GetSpans(), 1)
 }
