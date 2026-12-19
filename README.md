@@ -149,7 +149,7 @@ the sampler has decided, and a service that samples few requests pays for spans 
   | never sampled, metrics on | -38% | 37 to 16 |
   | always sampled, metrics off | -44% | 40 to 18 |
 
-  That is about 60% less time when nothing is sampled and about 45% less when everything is.
+  That is about 60% less time when nothing is sampled and metrics are off, about 40% with metrics on, and about 45% when everything is sampled.
 - What stays the same: span name, kind, status, the attribute keys and values and the `http.server.request.duration`
   metric are equal to what `otelhttp` produces for the pinned OpenTelemetry versions. `TestDifferential`
   (`middleware/tracing/differential_test.go`) runs the same requests through an `otelhttp` handler and through this
