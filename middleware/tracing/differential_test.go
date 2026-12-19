@@ -432,7 +432,7 @@ func (e signalExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOn
 
 // diffRow is one request of the corpus. wantCode is the status that the span must carry and wantClient the one a real
 // client must read (both empty when the row only compares the two implementations); plain hides what the connection
-// can do (flush, hijack, read from) from the handler: the writer has the three methods of http.ResponseWriter.
+// can do (flush, hijack, read from) from the handler: the writer has the three methods of [http.ResponseWriter].
 type diffRow struct {
 	proto       [3]string
 	name        string
@@ -763,7 +763,10 @@ func connectionRows() []diffRow {
 			name: "real flush then status", target: "/flush-then-status", real: true,
 			wantCode: "200", wantClient: "200",
 		},
-		{name: "flush not supported then status", target: "/flush-then-status", handlerOnly: true, plain: true, wantCode: "500"},
+		{
+			name: "flush not supported then status", target: "/flush-then-status",
+			handlerOnly: true, plain: true, wantCode: "500",
+		},
 		{name: "real chunked", method: http.MethodPost, target: "/users/9?x=1", chunked: true, real: true},
 		{
 			name:    "real forwarded for trusted",
