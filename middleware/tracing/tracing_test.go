@@ -583,6 +583,7 @@ func TestHandler(t *testing.T) {
 		name string
 	}{
 		{name: "wrapper", run: runHandlerWrapper},
+		{name: "writer", run: runHandlerWriter},
 		{name: "no pattern", run: runHandlerNameFormatterWithoutPattern},
 		{name: "route on the span", run: runHandlerPutsTheRouteOnTheSpan},
 		{name: "multipart and pattern", run: runHandlerGivesBackWhatItsCopyLearned},

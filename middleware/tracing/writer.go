@@ -12,8 +12,9 @@ import (
 //
 // The optional interfaces of the writer it wraps are kept like this: Flush, FlushError and ReadFrom are always there
 // (they fall back to what the wrapped writer can do), Unwrap gives [http.ResponseController] the writer below, and
-// http.Hijacker and http.Pusher are only on the types that wrapWriter returns when the wrapped writer has them, so a
-// type assertion on the wrapper says the truth.
+// http.Hijacker is only on the type that wrapWriter returns when the wrapped writer has it, so a type assertion on the
+// wrapper says the truth. http.Pusher is not kept: HTTP/2 server push is deprecated, and the writer of the logging
+// layer below this one does not keep it either.
 type respWriter struct {
 	http.ResponseWriter
 	written int64
@@ -24,62 +25,23 @@ type respWriter struct {
 
 type hijackWriter struct{ respWriter }
 
-type pushWriter struct{ respWriter }
-
-type hijackPushWriter struct{ respWriter }
-
-// Hijack implements [http.Hijacker].
-func (w *hijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) { return hijack(w.ResponseWriter) }
-
-// Hijack implements [http.Hijacker].
-func (w *hijackPushWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) { return hijack(w.ResponseWriter) }
-
-// Push implements [http.Pusher].
-func (w *pushWriter) Push(target string, opts *http.PushOptions) error {
-	return push(w.ResponseWriter, target, opts)
-}
-
-// Push implements [http.Pusher].
-func (w *hijackPushWriter) Push(target string, opts *http.PushOptions) error {
-	return push(w.ResponseWriter, target, opts)
-}
-
-// hijack calls Hijack of w. wrapWriter only returns a type with Hijack when w has it.
-func hijack(w http.ResponseWriter) (net.Conn, *bufio.ReadWriter, error) {
-	h, _ := w.(http.Hijacker)
+// Hijack implements [http.Hijacker]. wrapWriter only returns this type when the wrapped writer has Hijack.
+func (w *hijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, _ := w.ResponseWriter.(http.Hijacker)
 
 	return h.Hijack()
 }
 
-// push calls Push of w. wrapWriter only returns a type with Push when w has it.
-func push(w http.ResponseWriter, target string, opts *http.PushOptions) error {
-	p, _ := w.(http.Pusher)
-
-	return p.Push(target, opts)
-}
-
 // wrapWriter wraps w and returns the wrapper to read the result from, and the writer to give to the handler.
 func wrapWriter(w http.ResponseWriter) (*respWriter, http.ResponseWriter) {
-	_, hijacker := w.(http.Hijacker)
-	_, pusher := w.(http.Pusher)
-	switch {
-	case hijacker && pusher:
-		x := &hijackPushWriter{respWriter{ResponseWriter: w, status: http.StatusOK}}
-
-		return &x.respWriter, x
-	case hijacker:
+	if _, ok := w.(http.Hijacker); ok {
 		x := &hijackWriter{respWriter{ResponseWriter: w, status: http.StatusOK}}
 
 		return &x.respWriter, x
-	case pusher:
-		x := &pushWriter{respWriter{ResponseWriter: w, status: http.StatusOK}}
-
-		return &x.respWriter, x
-	default:
-		x := &respWriter{ResponseWriter: w, status: http.StatusOK}
-
-		return x, x
 	}
+	x := &respWriter{ResponseWriter: w, status: http.StatusOK}
+
+	return x, x
 }
 
 // Unwrap returns the wrapped writer, for [http.ResponseController].
