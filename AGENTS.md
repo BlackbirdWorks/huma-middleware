@@ -7,8 +7,15 @@ The single place to read before changing this repository (contributors and codin
 
 Reusable, router-agnostic middleware for [huma v2](https://github.com/danielgtaylor/huma): `middleware/cleanpath` (a
 `net/http` middleware that cleans the path before routing), `middleware/tracing` (OpenTelemetry server span and metrics; `otelhttp` only in tests, as the reference of the differential test),
-`middleware/logging` (`log/slog` request logger), `middleware/accesslog` (the access log), `middleware/recovery` (panics) and
-`middleware/compression` (zstd, brotli, gzip). One Go module, MIT licensed.
+`middleware/logging` (`log/slog` request logger), `middleware/accesslog` (the access log), `middleware/recovery` (panics),
+`middleware/compression` (zstd, brotli, gzip), `middleware/metrics` (Prometheus request metrics), `middleware/etag` (ETag
+and `If-None-Match` validation), `middleware/cors` (explicit-origin CORS), and `middleware/nosniff`
+(`X-Content-Type-Options: nosniff`). One Go module, MIT licensed.
+
+## Documentation
+
+- `README.md` is a concise user guide for human readers (keep `TestReadme` passing with one exact `<!-- example: <pkg> <ExampleFunc> -->` snippet per package).
+- `ARCHITECTURE.md` holds deep design notes, trust defaults, allocation budgets, benchmarks, and migration guides. Put new deep technical or maintainer documentation there rather than bloating `README.md`.
 
 ## Design
 
